@@ -398,7 +398,9 @@ impl VerifyManifest {
         Ok(manifest)
     }
 
-    pub fn validate(&self, repo_root: &Path) -> Result<()> {
+    /// Validate schema, path syntax, duplicates, collisions, and cross-field
+    /// invariants without reading the filesystem.
+    pub fn validate_structure(&self) -> Result<()> {
         if self.schema != MANIFEST_SCHEMA {
             return Err(VerifyError::InvalidManifest(format!(
                 "unsupported schema {:?}, expected {MANIFEST_SCHEMA:?}",
@@ -416,7 +418,7 @@ impl VerifyManifest {
             None => None,
         };
 
-        let (_, tc_norm) = resolve_contained_file(repo_root, &self.toolchain_file, "toolchain_file")?;
+        let tc_norm = validate_rel_path(&self.toolchain_file, "toolchain_file")?;
 
         if self.copy_sources.is_empty() {
             return Err(VerifyError::InvalidManifest(
@@ -437,7 +439,7 @@ impl VerifyManifest {
         let mut seen_sources = BTreeSet::new();
         for (idx, src) in self.copy_sources.iter().enumerate() {
             let label = format!("copy_sources[{idx}]");
-            let (_, norm) = resolve_contained_file(repo_root, src, &label)?;
+            let norm = validate_rel_path(src, &label)?;
             if !seen_sources.insert(norm.clone()) {
                 return Err(VerifyError::InvalidManifest(format!(
                     "duplicate entry {norm:?} in copy_sources"
@@ -528,12 +530,32 @@ impl VerifyManifest {
                     audit.module
                 )));
             }
-            let _ =
-                resolve_contained_file(repo_root, &audit.expected_index, "audit.expected_index")?;
+            let _ = validate_rel_path(&audit.expected_index, "audit.expected_index")?;
             for ax in &audit.allowed_axioms {
                 if !STANDARD_AXIOMS.contains(&ax.as_str()) {
                     return Err(VerifyError::InvalidManifest(format!(
                         "audit.allowed_axioms contains non-standard axiom {ax:?}"
+                    )));
+                }
+            }
+            for reserved in [
+                "__brain_verify_proof_index.lean",
+                "__brain_verify_audit.lean",
+            ] {
+                let reserved_rel = match &work_subdir_norm {
+                    Some(sub) => format!("{sub}/{reserved}"),
+                    None => reserved.to_string(),
+                };
+                if seen_sources.contains(&reserved_rel) {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "copy_sources entry {reserved_rel:?} collides with engine audit driver"
+                    )));
+                }
+            }
+            for reserved_mod in ["__brain_verify_proof_index", "__brain_verify_audit"] {
+                if seen_modules.contains(reserved_mod) || audit.module == reserved_mod {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "module name {reserved_mod:?} is reserved for the engine audit driver"
                     )));
                 }
             }
@@ -584,8 +606,7 @@ impl VerifyManifest {
         }
 
         if let Some(comp) = &self.comparator {
-            let (comp_abs, comp_norm) =
-                resolve_contained_file(repo_root, &comp.config, "comparator.config")?;
+            let comp_norm = validate_rel_path(&comp.config, "comparator.config")?;
             if !seen_sources.contains(&comp_norm) {
                 return Err(VerifyError::InvalidManifest(format!(
                     "comparator.config {comp_norm:?} must be listed in copy_sources so comparator runs inside the immutable scratch snapshot"
@@ -620,10 +641,56 @@ impl VerifyManifest {
                     "comparator requires {lake_manifest:?} in copy_sources for Lake's read-only bwrap sandbox"
                 )));
             }
-            let cfg_bytes = fs::read(&comp_abs)?;
-            let _ = validate_comparator_config_bytes(&cfg_bytes)?;
+            let comp_tc_dest = if comp_dir.is_empty() {
+                "lean-toolchain".to_string()
+            } else {
+                format!("{comp_dir}/lean-toolchain")
+            };
+            if seen_sources.contains(&comp_tc_dest) && tc_norm != comp_tc_dest {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "toolchain_file {tc_norm:?} conflicts with comparator lean-toolchain {comp_tc_dest:?}"
+                )));
+            }
         }
 
+        Ok(())
+    }
+
+    /// Collect the deduplicated set of all repo-relative paths referenced by
+    /// this manifest (copy_sources, toolchain_file, audit.expected_index, comparator.config).
+    pub fn declared_input_paths(&self) -> Result<BTreeSet<String>> {
+        let mut paths = BTreeSet::new();
+        for src in &self.copy_sources {
+            paths.insert(validate_rel_path(src, "copy_sources")?);
+        }
+        paths.insert(validate_rel_path(&self.toolchain_file, "toolchain_file")?);
+        if let Some(audit) = &self.audit {
+            paths.insert(validate_rel_path(
+                &audit.expected_index,
+                "audit.expected_index",
+            )?);
+        }
+        if let Some(comp) = &self.comparator {
+            paths.insert(validate_rel_path(&comp.config, "comparator.config")?);
+        }
+        Ok(paths)
+    }
+
+    /// Validate structure and resolve/read every declared input once from `repo_root`.
+    pub fn validate(&self, repo_root: &Path) -> Result<()> {
+        self.validate_structure()?;
+        let paths = self.declared_input_paths()?;
+        let comp_norm = match &self.comparator {
+            Some(comp) => Some(validate_rel_path(&comp.config, "comparator.config")?),
+            None => None,
+        };
+        for rel in paths {
+            let (abs, norm) = resolve_contained_file(repo_root, Path::new(&rel), "input")?;
+            if comp_norm.as_deref() == Some(norm.as_str()) {
+                let cfg_bytes = fs::read(&abs)?;
+                let _ = validate_comparator_config_bytes(&cfg_bytes)?;
+            }
+        }
         Ok(())
     }
 

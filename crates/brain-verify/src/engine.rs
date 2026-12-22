@@ -136,10 +136,13 @@ pub struct ComparatorReport {
 
 /// Receipt emitted by [`replay_manifest`].
 ///
-/// Trust model: `receipt_sha256` is an unkeyed integrity digest detecting
-/// accidental corruption or inconsistent edits; it does not authenticate an
-/// untrusted producer. To verify untrusted proof claims, re-run
-/// [`replay_manifest`] locally.
+/// Trust model:
+/// - `receipt_sha256` is an unkeyed integrity digest detecting accidental
+///   corruption or inconsistent edits; it does not authenticate an untrusted
+///   producer.
+/// - `ProofIndex` audit runs an engine-controlled driver over the compiled
+///   trusted Lean environment; for untrusted proof submissions, require a
+///   reviewer-controlled `lake comparator --paranoid` run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VerificationReceipt {
     pub schema: String,
@@ -202,11 +205,13 @@ pub(crate) struct CmdOutcome {
     pub(crate) stderr: String,
     pub(crate) stdout_truncated: bool,
     pub(crate) stderr_truncated: bool,
+    pub(crate) pipes_open: bool,
 }
 
 struct Snapshot {
     manifest_rel: String,
     manifest_sha256: String,
+    copy_sources: BTreeSet<String>,
     toolchain_norm: String,
     toolchain_bytes: Vec<u8>,
     expected_index_bytes: Option<Vec<u8>>,
@@ -316,6 +321,14 @@ pub(crate) fn run_bounded_command(
     max_output_bytes: usize,
     step: &str,
 ) -> Result<CmdOutcome> {
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(timeout_secs))
+        .ok_or_else(|| {
+            VerifyError::Toolchain(format!(
+                "{step}: timeout_secs={timeout_secs} exceeds representable Instant deadline"
+            ))
+        })?;
+
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(cwd)
@@ -360,7 +373,6 @@ pub(crate) fn run_bounded_command(
         let _ = err_tx.send(res);
     });
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let mut out_res: Option<(Vec<u8>, bool)> = None;
     let mut err_res: Option<(Vec<u8>, bool)> = None;
     let mut timed_out = false;
@@ -456,12 +468,43 @@ pub(crate) fn run_bounded_command(
             detail: format!("waiting for {}: {e}", program.display()),
         })?,
     };
-    let _ = out_handle.join();
-    let _ = err_handle.join();
-    let (stdout_bytes, stdout_truncated) =
-        out_res.or_else(|| out_rx.try_recv().ok()).unwrap_or_default();
-    let (stderr_bytes, stderr_truncated) =
-        err_res.or_else(|| err_rx.try_recv().ok()).unwrap_or_default();
+
+    // Wait only up to KILL_GRACE_MS after termination for pipe EOF so a
+    // detached setsid descendant holding a pipe cannot block indefinitely.
+    let eof_deadline = Instant::now() + Duration::from_millis(KILL_GRACE_MS);
+    while out_res.is_none() || err_res.is_none() {
+        if out_res.is_none() {
+            if let Ok(v) = out_rx.try_recv() {
+                out_res = Some(v);
+            }
+        }
+        if err_res.is_none() {
+            if let Ok(v) = err_rx.try_recv() {
+                err_res = Some(v);
+            }
+        }
+        if out_res.is_some() && err_res.is_some() {
+            break;
+        }
+        if Instant::now() >= eof_deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
+    }
+
+    let pipes_open = out_res.is_none() || err_res.is_none();
+    if out_res.is_some() {
+        let _ = out_handle.join();
+    } else {
+        drop(out_handle);
+    }
+    if err_res.is_some() {
+        let _ = err_handle.join();
+    } else {
+        drop(err_handle);
+    }
+    let (stdout_bytes, stdout_truncated) = out_res.unwrap_or_default();
+    let (stderr_bytes, stderr_truncated) = err_res.unwrap_or_default();
 
     #[cfg(unix)]
     let (exit_code, killed_by_signal) = {
@@ -477,14 +520,15 @@ pub(crate) fn run_bounded_command(
     };
 
     Ok(CmdOutcome {
-        success: status.success() && !timed_out,
+        success: status.success() && !timed_out && !pipes_open,
         exit_code,
-        timed_out,
+        timed_out: timed_out || pipes_open,
         killed_by_signal,
         stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
         stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         stdout_truncated,
         stderr_truncated,
+        pipes_open,
     })
 }
 
@@ -718,63 +762,60 @@ fn acquire_manifest_bytes(canonical_root: &Path, manifest_path: &Path) -> Result
     acquire_contained_bytes(canonical_root, &rel, "manifest_path")
 }
 
-fn capture_snapshot(
-    manifest_path: &Path,
-    repo_root: &Path,
-) -> Result<(VerifyManifest, Snapshot)> {
-    let canonical_root = fs::canonicalize(repo_root).map_err(|e| {
-        VerifyError::PathViolation(format!(
-            "manifest: cannot canonicalize repo_root {}: {e}",
-            repo_root.display()
-        ))
-    })?;
-    let (manifest_rel, manifest_bytes) = acquire_manifest_bytes(&canonical_root, manifest_path)?;
+fn capture_snapshot_with_reader<F>(
+    manifest_rel: String,
+    manifest_bytes: Vec<u8>,
+    mut read_input: F,
+) -> Result<(VerifyManifest, Snapshot)>
+where
+    F: FnMut(&str) -> Result<Vec<u8>>,
+{
     let manifest_text = std::str::from_utf8(&manifest_bytes).map_err(|e| {
         VerifyError::InvalidManifest(format!("manifest is not valid UTF-8: {e}"))
     })?;
     let manifest: VerifyManifest = toml::from_str(manifest_text)?;
-    manifest.validate(&canonical_root)?;
+    manifest.validate_structure()?;
 
+    // Acquire every unique normalized input path EXACTLY ONCE across all roles.
+    let unique_paths = manifest.declared_input_paths()?;
     let mut files = BTreeMap::new();
     let mut source_shas = BTreeMap::new();
-
-    for (idx, rel) in manifest.copy_sources.iter().enumerate() {
-        let label = format!("copy_sources[{idx}]");
-        let (norm, bytes) = acquire_contained_bytes(&canonical_root, rel, &label)?;
+    for norm in unique_paths {
+        let bytes = read_input(&norm)?;
         source_shas.insert(norm.clone(), sha256_hex(&bytes));
         files.insert(norm, bytes);
     }
 
-    let (toolchain_norm, toolchain_bytes) =
-        acquire_contained_bytes(&canonical_root, &manifest.toolchain_file, "toolchain_file")?;
-    source_shas.insert(toolchain_norm.clone(), sha256_hex(&toolchain_bytes));
-    files
-        .entry(toolchain_norm.clone())
-        .or_insert_with(|| toolchain_bytes.clone());
+    let copy_sources: BTreeSet<String> = manifest
+        .copy_sources
+        .iter()
+        .map(|p| validate_rel_path(p, "copy_sources"))
+        .collect::<Result<_>>()?;
+
+    let toolchain_norm = validate_rel_path(&manifest.toolchain_file, "toolchain_file")?;
+    let toolchain_bytes = files
+        .get(&toolchain_norm)
+        .cloned()
+        .ok_or_else(|| VerifyError::InvalidManifest("missing captured toolchain_file".into()))?;
 
     let expected_index_bytes = if let Some(audit) = &manifest.audit {
-        let (idx_norm, idx_bytes) = acquire_contained_bytes(
-            &canonical_root,
-            &audit.expected_index,
-            "audit.expected_index",
-        )?;
-        source_shas.insert(idx_norm.clone(), sha256_hex(&idx_bytes));
-        files
-            .entry(idx_norm)
-            .or_insert_with(|| idx_bytes.clone());
-        Some(idx_bytes)
+        let idx_norm = validate_rel_path(&audit.expected_index, "audit.expected_index")?;
+        let bytes = files
+            .get(&idx_norm)
+            .cloned()
+            .ok_or_else(|| VerifyError::InvalidManifest("missing captured expected_index".into()))?;
+        let _ = parse_expected_index_claims(&bytes)?;
+        Some(bytes)
     } else {
         None
     };
 
     let (comparator_norm, comparator_axioms) = if let Some(comp) = &manifest.comparator {
-        let (cfg_norm, cfg_bytes) =
-            acquire_contained_bytes(&canonical_root, &comp.config, "comparator.config")?;
-        let axioms = validate_comparator_config_bytes(&cfg_bytes)?;
-        if !source_shas.contains_key(&cfg_norm) {
-            source_shas.insert(cfg_norm.clone(), sha256_hex(&cfg_bytes));
-            files.insert(cfg_norm.clone(), cfg_bytes);
-        }
+        let cfg_norm = validate_rel_path(&comp.config, "comparator.config")?;
+        let cfg_bytes = files
+            .get(&cfg_norm)
+            .ok_or_else(|| VerifyError::InvalidManifest("missing captured comparator.config".into()))?;
+        let axioms = validate_comparator_config_bytes(cfg_bytes)?;
         (Some(cfg_norm), axioms)
     } else {
         (None, Vec::new())
@@ -786,6 +827,7 @@ fn capture_snapshot(
         Snapshot {
             manifest_rel,
             manifest_sha256,
+            copy_sources,
             toolchain_norm,
             toolchain_bytes,
             expected_index_bytes,
@@ -797,13 +839,53 @@ fn capture_snapshot(
     ))
 }
 
+fn capture_snapshot(
+    manifest_path: &Path,
+    repo_root: &Path,
+) -> Result<(VerifyManifest, Snapshot)> {
+    let canonical_root = fs::canonicalize(repo_root).map_err(|e| {
+        VerifyError::PathViolation(format!(
+            "manifest: cannot canonicalize repo_root {}: {e}",
+            repo_root.display()
+        ))
+    })?;
+    let (manifest_rel, manifest_bytes) = acquire_manifest_bytes(&canonical_root, manifest_path)?;
+    capture_snapshot_with_reader(manifest_rel, manifest_bytes, |norm| {
+        let (_, bytes) = acquire_contained_bytes(&canonical_root, Path::new(norm), "input")?;
+        Ok(bytes)
+    })
+}
+
+fn write_verified_toolchain(dest: &Path, expected_bytes: &[u8], label: &str) -> Result<()> {
+    if dest.exists() {
+        let existing = fs::read(dest)?;
+        if existing != expected_bytes {
+            return Err(VerifyError::InvalidManifest(format!(
+                "{label} differs from declared toolchain_file"
+            )));
+        }
+    } else {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(dest, expected_bytes)?;
+    }
+    Ok(())
+}
+
 fn materialize_snapshot(
     snapshot: &Snapshot,
     manifest: &VerifyManifest,
     build_root: &Path,
     work_dir: &Path,
 ) -> Result<()> {
-    for (norm, bytes) in &snapshot.files {
+    // Only materialize copy_sources into scratch (keep expected_index outside
+    // execution inputs unless explicitly listed in copy_sources).
+    for norm in &snapshot.copy_sources {
+        let bytes = snapshot
+            .files
+            .get(norm)
+            .ok_or_else(|| VerifyError::InvalidManifest(format!("snapshot missing {norm:?}")))?;
         let dest = build_root.join(norm);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
@@ -812,34 +894,25 @@ fn materialize_snapshot(
     }
     fs::create_dir_all(work_dir)?;
 
-    // Always materialize the declared toolchain pin at work_dir/lean-toolchain
-    // so elan selects it even when toolchain_file has a custom name or location.
-    let tc_dest = build_root.join(&snapshot.toolchain_norm);
-    if !tc_dest.exists() {
-        if let Some(parent) = tc_dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&tc_dest, &snapshot.toolchain_bytes)?;
-    }
-    let work_tc = work_dir.join("lean-toolchain");
-    if work_tc.exists() {
-        let existing = fs::read(&work_tc)?;
-        if existing != snapshot.toolchain_bytes {
-            return Err(VerifyError::InvalidManifest(
-                "work_dir/lean-toolchain differs from declared toolchain_file".into(),
-            ));
-        }
-    } else {
-        fs::write(&work_tc, &snapshot.toolchain_bytes)?;
-    }
+    write_verified_toolchain(
+        &build_root.join(&snapshot.toolchain_norm),
+        &snapshot.toolchain_bytes,
+        "toolchain_file",
+    )?;
+    write_verified_toolchain(
+        &work_dir.join("lean-toolchain"),
+        &snapshot.toolchain_bytes,
+        "work_dir/lean-toolchain",
+    )?;
 
     if let Some(comp_norm) = &snapshot.comparator_norm {
         let comp_cfg = build_root.join(comp_norm);
         let comp_dir = comp_cfg.parent().unwrap_or(build_root);
-        let comp_tc = comp_dir.join("lean-toolchain");
-        if !comp_tc.exists() {
-            fs::write(&comp_tc, &snapshot.toolchain_bytes)?;
-        }
+        write_verified_toolchain(
+            &comp_dir.join("lean-toolchain"),
+            &snapshot.toolchain_bytes,
+            "comparator lean-toolchain",
+        )?;
     }
 
     if manifest.proof_index_helper == Some(true) {
@@ -1105,6 +1178,77 @@ fn audit_claims_and_compare(
     })
 }
 
+fn validate_theorem_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || !name.split('.').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'')
+        })
+    {
+        return Err(VerifyError::AuditFailed(format!(
+            "invalid theorem identifier {name:?} in expected_index"
+        )));
+    }
+    Ok(())
+}
+
+/// Write and execute an engine-controlled audit driver importing the embedded
+/// `ProofIndex` helper and the manifest's compiled proof modules, preventing
+/// arbitrary `audit.module` stdout from forging proof claims.
+fn run_engine_audit_driver(
+    manifest: &VerifyManifest,
+    work_dir: &Path,
+    lean_path_val: &str,
+    opts: &ReplayOptions,
+    expected_bytes: &[u8],
+) -> Result<CmdOutcome> {
+    let expected_claims = parse_expected_index_claims(expected_bytes)?;
+    let mut thm_literals = Vec::with_capacity(expected_claims.len());
+    for claim in &expected_claims {
+        validate_theorem_name(&claim.theorem)?;
+        thm_literals.push(format!("`{}", claim.theorem));
+    }
+
+    fs::write(
+        work_dir.join("__brain_verify_proof_index.lean"),
+        PROOF_INDEX_LEAN,
+    )?;
+    require_success(
+        run_lean_module(
+            "__brain_verify_proof_index",
+            true,
+            work_dir,
+            lean_path_val,
+            opts.timeout_secs,
+            opts.memory_mib,
+        )?,
+        "lean __brain_verify_proof_index",
+    )?;
+
+    let mut driver = String::from("import __brain_verify_proof_index\n");
+    for module in &manifest.lean_modules {
+        if module.emit_olean && module.name != "ProofIndex" {
+            driver.push_str(&format!("import {}\n", module.name));
+        }
+    }
+    driver.push_str(&format!(
+        "\nrun_cmd Lean.Elab.Command.liftTermElabM do\n  printProofIndex #[{}]\n",
+        thm_literals.join(", ")
+    ));
+    fs::write(work_dir.join("__brain_verify_audit.lean"), driver)?;
+
+    run_lean_module(
+        "__brain_verify_audit",
+        false,
+        work_dir,
+        lean_path_val,
+        opts.timeout_secs,
+        opts.memory_mib,
+    )
+}
+
 fn should_auto_compile_proof_index(manifest: &VerifyManifest) -> bool {
     manifest.proof_index_helper == Some(true)
         && !manifest.lean_modules.iter().any(|m| m.name == "ProofIndex")
@@ -1144,7 +1288,9 @@ fn run_lean_and_audit(
         )?;
     }
     if let Some(audit) = &manifest.audit {
-        let out = require_success(
+        // Compile the declared audit module for compatibility, but ignore its
+        // stdout; proof provenance comes solely from the engine-owned driver.
+        require_success(
             run_lean_module(
                 &audit.module,
                 false,
@@ -1158,6 +1304,10 @@ fn run_lean_and_audit(
         let expected = expected_index_bytes.ok_or_else(|| {
             VerifyError::AuditFailed("missing expected_index bytes during replay".into())
         })?;
+        let out = require_success(
+            run_engine_audit_driver(manifest, work_dir, lean_path_val, opts, expected)?,
+            "lean __brain_verify_audit",
+        )?;
         let parsed = audit_claims_and_compare(&out.stdout, audit, expected)?;
         return Ok(Some(parsed));
     }
@@ -1233,17 +1383,52 @@ pub(crate) fn has_exact_once(haystack: &str, needle: &str) -> bool {
 /// Classify whether a failed Lean invocation inside a negative-control run is
 /// a valid proof/typecheck rejection (`Ok(Some(combined_output))`), inconclusive
 /// infrastructure failure (`Err`), or unexpected success (`Ok(None)`).
+fn is_inconclusive_lean_diagnostic(combined: &str) -> bool {
+    const MARKERS: [&str; 12] = [
+        "(deterministic) timeout",
+        "maxHeartbeats",
+        "maximum recursion depth",
+        "deep recursion",
+        "out of memory",
+        "unknown module prefix",
+        "failed to read file",
+        "cannot open file",
+        "unknown package",
+        "bad import",
+        "PANIC",
+        "internal exception",
+    ];
+    if MARKERS.iter().any(|m| combined.contains(m)) {
+        return true;
+    }
+    if combined.contains("object file") && combined.contains("does not exist") {
+        return true;
+    }
+    if combined.to_ascii_lowercase().contains("segmentation fault") {
+        return true;
+    }
+    false
+}
+
+/// Classify whether a failed Lean invocation inside a negative-control run is
+/// a valid proof/typecheck rejection (`Ok(Some(combined_output))`), inconclusive
+/// infrastructure failure (`Err`), or unexpected success (`Ok(None)`).
 pub(crate) fn classify_negative_lean_outcome(
     neg_name: &str,
     step: &str,
     out: &CmdOutcome,
 ) -> Result<Option<String>> {
-    if out.timed_out || out.killed_by_signal || out.stdout_truncated || out.stderr_truncated {
+    if out.timed_out
+        || out.pipes_open
+        || out.killed_by_signal
+        || out.stdout_truncated
+        || out.stderr_truncated
+    {
         return Err(VerifyError::NegativeMismatch {
             name: neg_name.to_string(),
             detail: format!(
-                "{step} hit inconclusive infrastructure failure (exit={}, timed_out={}, killed={}, stdout_trunc={}, stderr_trunc={})",
-                out.exit_code, out.timed_out, out.killed_by_signal, out.stdout_truncated, out.stderr_truncated
+                "{step} hit inconclusive infrastructure failure (exit={}, timed_out={}, pipes_open={}, killed={}, stdout_trunc={}, stderr_trunc={})",
+                out.exit_code, out.timed_out, out.pipes_open, out.killed_by_signal, out.stdout_truncated, out.stderr_truncated
             ),
         });
     }
@@ -1259,25 +1444,37 @@ pub(crate) fn classify_negative_lean_outcome(
             ),
         });
     }
-    Ok(Some(format!("{}\n{}", out.stdout, out.stderr)))
+    let combined = format!("{}\n{}", out.stdout, out.stderr);
+    if is_inconclusive_lean_diagnostic(&combined) {
+        return Err(VerifyError::NegativeMismatch {
+            name: neg_name.to_string(),
+            detail: format!("{step} reported inconclusive Lean resource/import/internal failure:\n{combined}"),
+        });
+    }
+    if !combined.contains(": error") && !combined.contains("error:") {
+        return Err(VerifyError::NegativeMismatch {
+            name: neg_name.to_string(),
+            detail: format!("{step} failed without affirmative Lean error diagnostic:\n{combined}"),
+        });
+    }
+    Ok(Some(combined))
 }
 
 fn expected_manifest_input_keys(manifest: &VerifyManifest) -> Result<BTreeSet<String>> {
-    let mut keys = BTreeSet::new();
-    for src in &manifest.copy_sources {
-        keys.insert(validate_rel_path(src, "copy_sources")?);
+    manifest.declared_input_paths()
+}
+
+fn reconstruct_axioms_union(claims: &[ClaimRecord], comparator_axioms: &[String]) -> Vec<String> {
+    let mut union = BTreeSet::new();
+    for c in claims {
+        for ax in &c.axioms {
+            union.insert(ax.clone());
+        }
     }
-    keys.insert(validate_rel_path(&manifest.toolchain_file, "toolchain_file")?);
-    if let Some(audit) = &manifest.audit {
-        keys.insert(validate_rel_path(
-            &audit.expected_index,
-            "audit.expected_index",
-        )?);
+    for ax in comparator_axioms {
+        union.insert(ax.clone());
     }
-    if let Some(comp) = &manifest.comparator {
-        keys.insert(validate_rel_path(&comp.config, "comparator.config")?);
-    }
-    Ok(keys)
+    union.into_iter().collect()
 }
 
 /// Replay a `verify.toml` manifest inside a fresh disposable scratch directory
@@ -1382,7 +1579,7 @@ pub fn replay_manifest(
         opts,
         snapshot.expected_index_bytes.as_deref(),
     )?;
-    let (audit_lean_ver, claims, mut axioms_union) = match audit_result {
+    let (audit_lean_ver, claims, claim_axioms_union) = match audit_result {
         Some(res) => {
             if let Some(ref want) = expected_lean_ver {
                 if &res.lean_version != want {
@@ -1397,19 +1594,39 @@ pub fn replay_manifest(
         None => (None, Vec::new(), Vec::new()),
     };
 
-    if !snapshot.comparator_axioms.is_empty() {
-        let mut merged: BTreeSet<String> = axioms_union.into_iter().collect();
-        for ax in &snapshot.comparator_axioms {
-            merged.insert(ax.clone());
-        }
-        axioms_union = merged.into_iter().collect();
+    let mut axioms_set: BTreeSet<String> = claim_axioms_union.into_iter().collect();
+    for ax in &snapshot.comparator_axioms {
+        axioms_set.insert(ax.clone());
     }
+    let axioms_union: Vec<String> = axioms_set.into_iter().collect();
 
     let comparator_report = if let (Some(comp), Some(comp_norm)) =
         (&manifest.comparator, &snapshot.comparator_norm)
     {
         let scratch_cfg = build.path().join(comp_norm);
         let comp_cwd = scratch_cfg.parent().unwrap_or(build.path());
+        // Verify effective Lean version inside the comparator working directory as well.
+        let comp_lean_probe = probe_tool(Path::new("lean"), &["--version"], Some(comp_cwd));
+        if !comp_lean_probe.present || comp_lean_probe.version.is_none() {
+            return Err(VerifyError::Toolchain(format!(
+                "lean --version failed inside comparator directory: {:?}",
+                comp_lean_probe.error
+            )));
+        }
+        let comp_lean_ver = parse_lean_version_output(comp_lean_probe.version.as_deref().unwrap())
+            .ok_or_else(|| {
+                VerifyError::Toolchain(format!(
+                    "cannot parse comparator Lean version from {:?}",
+                    comp_lean_probe.version
+                ))
+            })?;
+        if let Some(ref want) = expected_lean_ver {
+            if &comp_lean_ver != want {
+                return Err(VerifyError::Toolchain(format!(
+                    "comparator Lean version {comp_lean_ver:?} does not match pinned toolchain_file {pinned_toolchain_file:?} (expected {want:?})"
+                )));
+            }
+        }
         let mut args = vec!["comparator".to_string()];
         if comp.paranoid {
             args.push("--paranoid".to_string());
@@ -1537,6 +1754,16 @@ pub fn replay_manifest(
                     opts.timeout_secs,
                     opts.memory_mib,
                 )?;
+                // Unchanged ProofIndex helper failure is always inconclusive, even when explicitly listed.
+                if module.name == "ProofIndex" {
+                    require_success(out, "mutant ProofIndex helper").map_err(|e| {
+                        VerifyError::NegativeMismatch {
+                            name: neg.name.clone(),
+                            detail: format!("unchanged ProofIndex helper failed: {e}"),
+                        }
+                    })?;
+                    continue;
+                }
                 if let Some(output) =
                     classify_negative_lean_outcome(&neg.name, &format!("lean {}", module.name), &out)?
                 {
@@ -1547,7 +1774,7 @@ pub fn replay_manifest(
 
             if caught_output.is_none() {
                 if let Some(audit) = &manifest.audit {
-                    let out = run_lean_module(
+                    let decl_out = run_lean_module(
                         &audit.module,
                         false,
                         &mut_work,
@@ -1558,23 +1785,40 @@ pub fn replay_manifest(
                     if let Some(output) = classify_negative_lean_outcome(
                         &neg.name,
                         &format!("lean {}", audit.module),
-                        &out,
+                        &decl_out,
                     )? {
                         caught_output = Some(output);
                     } else if let Some(expected) = snapshot.expected_index_bytes.as_deref() {
-                        match audit_claims_and_compare(&out.stdout, audit, expected) {
-                            Ok(_) => {}
-                            Err(AuditError::Malformed(msg)) => {
-                                return Err(VerifyError::NegativeMismatch {
-                                    name: neg.name.clone(),
-                                    detail: format!(
-                                        "inconclusive malformed audit output during mutant check: {msg}"
-                                    ),
-                                });
-                            }
-                            Err(AuditError::SemanticMismatch(msg)) => {
-                                caught_output =
-                                    Some(format!("{}\n{}\n{msg}", out.stdout, out.stderr));
+                        let drv_out = run_engine_audit_driver(
+                            &manifest,
+                            &mut_work,
+                            &mut_lp,
+                            opts,
+                            expected,
+                        )?;
+                        if let Some(output) = classify_negative_lean_outcome(
+                            &neg.name,
+                            "lean __brain_verify_audit",
+                            &drv_out,
+                        )? {
+                            caught_output = Some(output);
+                        } else {
+                            match audit_claims_and_compare(&drv_out.stdout, audit, expected) {
+                                Ok(_) => {}
+                                Err(AuditError::Malformed(msg)) => {
+                                    return Err(VerifyError::NegativeMismatch {
+                                        name: neg.name.clone(),
+                                        detail: format!(
+                                            "inconclusive malformed audit output during mutant check: {msg}"
+                                        ),
+                                    });
+                                }
+                                Err(AuditError::SemanticMismatch(msg)) => {
+                                    caught_output = Some(format!(
+                                        "{}\n{}\n{msg}",
+                                        drv_out.stdout, drv_out.stderr
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1773,19 +2017,25 @@ pub fn check_receipt_freshness_on_disk(
             }
         }
 
-        // Reconcile comparator binding.
+        // Reconcile comparator binding and capture its validated permitted_axioms.
+        let mut disk_comparator_axioms = Vec::new();
         match &m.comparator {
             Some(comp) => match validate_rel_path(&comp.config, "comparator.config") {
                 Ok(cfg_norm) => {
-                    let axioms_ok = live_bytes_by_path
+                    let comp_ok = match live_bytes_by_path
                         .get(&cfg_norm)
-                        .is_some_and(|bytes| validate_comparator_config_bytes(bytes).is_ok());
-                    let comp_ok = axioms_ok
-                        && receipt.comparator.as_ref().is_some_and(|rep| {
-                            rep.config == cfg_norm
-                                && rep.paranoid == comp.paranoid
-                                && rep.exit_code == 0
-                        });
+                        .map(|bytes| validate_comparator_config_bytes(bytes))
+                    {
+                        Some(Ok(axioms)) => {
+                            disk_comparator_axioms = axioms;
+                            receipt.comparator.as_ref().is_some_and(|rep| {
+                                rep.config == cfg_norm
+                                    && rep.paranoid == comp.paranoid
+                                    && rep.exit_code == 0
+                            })
+                        }
+                        _ => false,
+                    };
                     if !comp_ok {
                         bindings_ok = false;
                     }
@@ -1797,6 +2047,14 @@ pub fn check_receipt_freshness_on_disk(
                     bindings_ok = false;
                 }
             }
+        }
+
+        // Reconstruct expected axioms_union consistently: audited claims use
+        // audit.allowed_axioms, comparator uses permitted_axioms (both subsets
+        // of STANDARD_AXIOMS), and axioms_union equals their exact union.
+        let expected_union = reconstruct_axioms_union(&receipt.claims, &disk_comparator_axioms);
+        if receipt.axioms_union != expected_union {
+            bindings_ok = false;
         }
     }
 
@@ -1823,21 +2081,23 @@ pub fn check_receipt_freshness_on_disk(
             .as_ref()
             .is_some_and(|c| c.exit_code == 0);
     let verdict_proved = receipt.verdict == "proved" && has_proof_evidence;
-    let manifest_allowed: Option<BTreeSet<&str>> = disk_manifest
+    let audit_allowed: Option<BTreeSet<&str>> = disk_manifest
         .as_ref()
         .and_then(|m| m.audit.as_ref())
         .map(|a| a.allowed_axioms.iter().map(String::as_str).collect());
-    let axiom_ok = |ax: &str| {
-        STANDARD_AXIOMS.contains(&ax)
-            && manifest_allowed
-                .as_ref()
-                .is_none_or(|allowed| allowed.contains(ax))
-    };
-    let standard_axioms_only = receipt.axioms_union.iter().all(|ax| axiom_ok(ax))
+    let claims_axioms_ok = receipt.claims.iter().all(|c| {
+        c.axioms.iter().all(|ax| {
+            STANDARD_AXIOMS.contains(&ax.as_str())
+                && audit_allowed
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(ax.as_str()))
+        })
+    });
+    let standard_axioms_only = claims_axioms_ok
         && receipt
-            .claims
+            .axioms_union
             .iter()
-            .all(|c| c.axioms.iter().all(|ax| axiom_ok(ax)));
+            .all(|ax| STANDARD_AXIOMS.contains(&ax.as_str()));
     let negatives_match_disk = disk_manifest
         .as_ref()
         .is_none_or(|m| receipt.negatives_declared == m.negatives.len());
@@ -1909,57 +2169,115 @@ mod tests {
 
     #[test]
     fn classify_negative_separates_proof_failure_from_infra_failure() {
-        let ok = CmdOutcome {
-            success: true,
-            exit_code: 0,
-            timed_out: false,
-            killed_by_signal: false,
-            stdout: String::new(),
-            stderr: String::new(),
-            stdout_truncated: false,
-            stderr_truncated: false,
+        let mk = |success, exit_code, timed_out, pipes_open, stdout_truncated, stdout: &str| {
+            CmdOutcome {
+                success,
+                exit_code,
+                timed_out,
+                killed_by_signal: timed_out,
+                stdout: stdout.into(),
+                stderr: String::new(),
+                stdout_truncated,
+                stderr_truncated: false,
+                pipes_open,
+            }
         };
-        assert!(classify_negative_lean_outcome("m", "lean M", &ok)
+        assert!(classify_negative_lean_outcome("m", "lean M", &mk(true, 0, false, false, false, ""))
             .unwrap()
             .is_none());
-
-        let proof_err = CmdOutcome {
-            success: false,
-            exit_code: 1,
-            timed_out: false,
-            killed_by_signal: false,
-            stdout: "error: unsolved goals".into(),
-            stderr: String::new(),
-            stdout_truncated: false,
-            stderr_truncated: false,
-        };
-        assert!(classify_negative_lean_outcome("m", "lean M", &proof_err)
+        assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 1, false, false, false, "M.lean:3:2: error: unsolved goals"))
             .unwrap()
             .is_some());
+        assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 124, true, false, false, "")).is_err());
+        assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 1, true, true, false, "")).is_err());
+        assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 1, false, false, true, "error: x")).is_err());
+        // Lean 4.36 exit code 1 resource/import/missing-diagnostic failures MUST be inconclusive.
+        assert!(classify_negative_lean_outcome(
+            "m",
+            "lean M",
+            &mk(false, 1, false, false, false, "M.lean:2:0: error: (deterministic) timeout at 'simp', maximum number of heartbeats (200000) has been reached")
+        )
+        .is_err());
+        assert!(classify_negative_lean_outcome(
+            "m",
+            "lean M",
+            &mk(false, 1, false, false, false, "M.lean:1:0: error: unknown module prefix 'Bogus'")
+        )
+        .is_err());
+        assert!(classify_negative_lean_outcome(
+            "m",
+            "lean M",
+            &mk(false, 1, false, false, false, "something unexpected")
+        )
+        .is_err());
+    }
 
-        let timed_out = CmdOutcome {
-            success: false,
-            exit_code: 124,
-            timed_out: true,
-            killed_by_signal: false,
-            stdout: String::new(),
-            stderr: String::new(),
-            stdout_truncated: false,
-            stderr_truncated: false,
-        };
-        assert!(classify_negative_lean_outcome("m", "lean M", &timed_out).is_err());
+    #[test]
+    fn bounded_command_handles_max_timeout_and_setsid_pipe_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            run_bounded_command(u64::MAX, Path::new("true"), &[], dir.path(), &[], 128, "max-to"),
+            Err(VerifyError::Toolchain(_))
+        ));
 
-        let truncated = CmdOutcome {
-            success: false,
-            exit_code: 1,
-            timed_out: false,
-            killed_by_signal: false,
-            stdout: "x".into(),
-            stderr: String::new(),
-            stdout_truncated: true,
-            stderr_truncated: false,
-        };
-        assert!(classify_negative_lean_outcome("m", "lean M", &truncated).is_err());
+        let t0 = Instant::now();
+        let detached = run_bounded_command(
+            1,
+            Path::new("sh"),
+            &[
+                "-c".to_string(),
+                "setsid sh -c 'sleep 10' &".to_string(),
+            ],
+            dir.path(),
+            &[],
+            1024,
+            "setsid-pipe-holder",
+        )
+        .unwrap();
+        assert!(detached.timed_out && detached.pipes_open);
+        assert!(
+            t0.elapsed() < Duration::from_secs(4),
+            "setsid pipe holder blocked for {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn capture_snapshot_reads_each_unique_path_exactly_once() {
+        let manifest_toml = br#"
+schema = "brain-verify/manifest@1"
+name = "single-read"
+toolchain_file = "lean-toolchain"
+copy_sources = ["lean-toolchain", "comp/lakefile.toml", "comp/lake-manifest.json", "comp/config.json"]
+[comparator]
+config = "comp/config.json"
+"#;
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let (_, snap) = capture_snapshot_with_reader(
+            "verify.toml".into(),
+            manifest_toml.to_vec(),
+            |norm| {
+                let n = counts.entry(norm.to_string()).or_insert(0);
+                *n += 1;
+                if *n > 1 {
+                    return Ok(b"MUTATED_ON_SECOND_READ".to_vec());
+                }
+                Ok(match norm {
+                    "lean-toolchain" => b"leanprover/lean4:v4.36.0\n".to_vec(),
+                    "comp/lakefile.toml" => b"name = \"c\"\n".to_vec(),
+                    "comp/lake-manifest.json" => br#"{"version":"1.1.0","packages":[]}"#.to_vec(),
+                    "comp/config.json" => br#"{"challenge_module":"C","solution_module":"S","theorem_names":["t"],"permitted_axioms":["propext"]}"#.to_vec(),
+                    other => panic!("unexpected path {other}"),
+                })
+            },
+        )
+        .unwrap();
+        assert!(counts.values().all(|&c| c == 1), "read counts: {counts:?}");
+        assert_eq!(snap.comparator_axioms, vec!["propext"]);
+        assert_eq!(
+            snap.source_shas["comp/config.json"],
+            sha256_hex(&snap.files["comp/config.json"])
+        );
     }
 
     #[test]

@@ -135,7 +135,7 @@ fn manifest_validation_rejects_unsafe_and_invalid_specs() {
     symlink(repo.path().join("bad.olean"), repo.path().join("alias_olean.lean")).unwrap();
     write_file(&repo.path().join("ProofIndex.lean"), "import Lean\n");
 
-    let bad_manifests = [
+    let bad_manifests: [(&str, &str, &str); 21] = [
         (
             "invalid schema",
             r#"
@@ -145,6 +145,7 @@ copy_sources = ["bound.rs"]
 [rust_extract]
 entry = "bound.rs"
 "#,
+            "unsupported schema",
         ),
         (
             "empty pipeline",
@@ -153,6 +154,7 @@ schema = "brain-verify/manifest@1"
 name = "t"
 copy_sources = ["bound.rs"]
 "#,
+            "at least one verification step",
         ),
         (
             "absolute path",
@@ -163,6 +165,7 @@ copy_sources = ["/etc/passwd"]
 [rust_extract]
 entry = "bound.rs"
 "#,
+            "absolute path",
         ),
         (
             "parent traversal",
@@ -173,6 +176,7 @@ copy_sources = ["../secret.rs"]
 [rust_extract]
 entry = "bound.rs"
 "#,
+            "parent traversal",
         ),
         (
             "dot segment",
@@ -183,6 +187,7 @@ copy_sources = ["./bound.rs"]
 [rust_extract]
 entry = "bound.rs"
 "#,
+            "dot segment",
         ),
         (
             "interior dot segment",
@@ -193,6 +198,7 @@ copy_sources = ["sub/./bound.rs"]
 [rust_extract]
 entry = "sub/bound.rs"
 "#,
+            "dot segment",
         ),
         (
             "repeated separator",
@@ -203,6 +209,7 @@ copy_sources = ["sub//bound.rs"]
 [rust_extract]
 entry = "sub/bound.rs"
 "#,
+            "empty/repeated path separator",
         ),
         (
             "trailing separator",
@@ -213,26 +220,29 @@ copy_sources = ["bound.rs/"]
 [rust_extract]
 entry = "bound.rs"
 "#,
+            "trailing '/'",
         ),
         (
             "llbc input",
             r#"
 schema = "brain-verify/manifest@1"
 name = "t"
-copy_sources = ["bad.llbc"]
+copy_sources = ["bound.rs", "bad.llbc"]
 [rust_extract]
 entry = "bound.rs"
 "#,
+            "generated artifact '.llbc'",
         ),
         (
             "olean input",
             r#"
 schema = "brain-verify/manifest@1"
 name = "t"
-copy_sources = ["bad.olean"]
+copy_sources = ["bound.rs", "bad.olean"]
 [rust_extract]
 entry = "bound.rs"
 "#,
+            "generated artifact '.olean'",
         ),
         (
             "contained symlink to llbc",
@@ -243,6 +253,7 @@ copy_sources = ["bound.rs", "alias_llbc.rs"]
 [rust_extract]
 entry = "bound.rs"
 "#,
+            "resolves to forbidden generated artifact '.llbc'",
         ),
         (
             "contained symlink to olean",
@@ -253,6 +264,7 @@ copy_sources = ["bound.rs", "alias_olean.lean"]
 [rust_extract]
 entry = "bound.rs"
 "#,
+            "resolves to forbidden generated artifact '.olean'",
         ),
         (
             "comparator config not in copy_sources",
@@ -263,6 +275,7 @@ copy_sources = ["bound.rs"]
 [comparator]
 config = "comp/config.json"
 "#,
+            "must be listed in copy_sources",
         ),
         (
             "comparator missing lakefile",
@@ -273,6 +286,7 @@ copy_sources = ["bound.rs", "comp/config.json"]
 [comparator]
 config = "comp/config.json"
 "#,
+            "lakefile.toml",
         ),
         (
             "comparator missing lake-manifest.json",
@@ -283,6 +297,7 @@ copy_sources = ["bound.rs", "comp/config.json", "comp/lakefile.toml"]
 [comparator]
 config = "comp/config.json"
 "#,
+            "lake-manifest.json",
         ),
         (
             "comparator non-standard permitted_axioms",
@@ -293,6 +308,7 @@ copy_sources = ["bound.rs", "comp/bad_config.json", "comp/lakefile.toml", "comp/
 [comparator]
 config = "comp/bad_config.json"
 "#,
+            "sorryAx",
         ),
         (
             "toolchain_file conflicts with copy_sources lean-toolchain",
@@ -304,6 +320,7 @@ copy_sources = ["bound.rs", "lean-toolchain"]
 [rust_extract]
 entry = "bound.rs"
 "#,
+            "conflicts with copy_sources entry",
         ),
         (
             "duplicate source",
@@ -314,6 +331,7 @@ copy_sources = ["bound.rs", "bound.rs"]
 [rust_extract]
 entry = "bound.rs"
 "#,
+            "duplicate entry",
         ),
         (
             "symlink escape",
@@ -324,6 +342,7 @@ copy_sources = ["escape.rs"]
 [rust_extract]
 entry = "escape.rs"
 "#,
+            "outside repo_root",
         ),
         (
             "empty find in negative",
@@ -339,6 +358,7 @@ file = "bound.rs"
 find = ""
 replace = "x"
 "#,
+            "must not be empty",
         ),
         (
             "non-standard allowed axiom",
@@ -351,7 +371,21 @@ module = "Audit"
 expected_index = "index.json"
 allowed_axioms = ["propext", "sorryAx"]
 "#,
+            "sorryAx",
         ),
+    ];
+
+    for (label, toml_src, expected_sub) in bad_manifests {
+        let err = VerifyManifest::parse_and_validate(toml_src, repo.path())
+            .expect_err(&format!("expected rejection for case: {label}"))
+            .to_string();
+        assert!(
+            err.contains(expected_sub),
+            "case {label}: expected {expected_sub:?} in error {err:?}"
+        );
+    }
+
+    let extra_bad = [
         (
             "proof_index_helper collision",
             r#"
@@ -359,7 +393,10 @@ schema = "brain-verify/manifest@1"
 name = "t"
 copy_sources = ["bound.rs", "ProofIndex.lean"]
 proof_index_helper = true
+[rust_extract]
+entry = "bound.rs"
 "#,
+            "collides with copy_sources entry",
         ),
         (
             "audit module duplicated in lean_modules",
@@ -373,6 +410,7 @@ name = "Audit"
 module = "Audit"
 expected_index = "index.json"
 "#,
+            "must not duplicate",
         ),
         (
             "unknown field rejected",
@@ -380,14 +418,34 @@ expected_index = "index.json"
 schema = "brain-verify/manifest@1"
 name = "t"
 copy_sources = ["bound.rs"]
+[rust_extract]
+entry = "bound.rs"
 extra_field = 123
 "#,
+            "unknown field",
+        ),
+        (
+            "nested comparator toolchain conflict",
+            r#"
+schema = "brain-verify/manifest@1"
+name = "t"
+toolchain_file = "pins/custom.tc"
+copy_sources = ["bound.rs", "comp/config.json", "comp/lakefile.toml", "comp/lake-manifest.json", "comp/lean-toolchain"]
+[comparator]
+config = "comp/config.json"
+"#,
+            "conflicts with comparator lean-toolchain",
         ),
     ];
-
-    for (label, toml_src) in bad_manifests {
-        let res = VerifyManifest::parse_and_validate(toml_src, repo.path());
-        assert!(res.is_err(), "expected rejection for case: {label}");
+    write_file(&repo.path().join("comp/lean-toolchain"), "leanprover/lean4:v4.35.0\n");
+    for (label, toml_src, expected_sub) in extra_bad {
+        let err = VerifyManifest::parse_and_validate(toml_src, repo.path())
+            .expect_err(&format!("expected rejection for case: {label}"))
+            .to_string();
+        assert!(
+            err.contains(expected_sub),
+            "case {label}: expected {expected_sub:?} in error {err:?}"
+        );
     }
 
     // Valid manifest parses cleanly.
@@ -889,4 +947,164 @@ paranoid = false
     let r = check_receipt_freshness_on_disk(&receipt, repo.path()).unwrap();
     assert!(!r.fresh);
     assert!(r.drifted_files.contains(&"Solution.lean".to_string()));
+}
+
+#[test]
+fn forged_audit_stdout_rejected_and_combined_axiom_policies_stay_fresh() {
+    // 1. A fake Audit.lean printing expected_index verbatim without proving the theorem MUST fail.
+    let forge = tempfile::tempdir().unwrap();
+    write_file(
+        &forge.path().join("lean-toolchain"),
+        "leanprover/lean4:v4.36.0\n",
+    );
+    let fake_index = serde_json::to_string_pretty(&json!({
+        "lean": "4.36.0",
+        "claims": [{
+            "theorem": "ghost_theorem",
+            "statement": "False",
+            "axioms": [],
+            "directSelectedDependencies": []
+        }]
+    }))
+    .unwrap();
+    write_file(&forge.path().join("index.json"), &fake_index);
+    write_file(&forge.path().join("Empty.lean"), "def dummy : Nat := 0\n");
+    write_file(
+        &forge.path().join("Audit.lean"),
+        &format!(
+            "import Lean\n#eval IO.println {}\n",
+            serde_json::to_string(&fake_index).unwrap()
+        ),
+    );
+    write_file(
+        &forge.path().join("verify.toml"),
+        r#"
+schema = "brain-verify/manifest@1"
+name = "forge"
+copy_sources = ["Empty.lean", "Audit.lean"]
+[[lean_modules]]
+name = "Empty"
+[audit]
+module = "Audit"
+expected_index = "index.json"
+"#,
+    );
+    let err = replay_manifest(
+        &forge.path().join("verify.toml"),
+        forge.path(),
+        &ReplayOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, VerifyError::CommandFailed { .. }),
+        "expected engine audit driver failure for missing ghost_theorem, got {err:?}"
+    );
+
+    // 2. Combined audit (propext only) + comparator (all 3 standard axioms) stays fresh.
+    let combo = tempfile::tempdir().unwrap();
+    write_file(
+        &combo.path().join("lean-toolchain"),
+        "leanprover/lean4:v4.36.0\n",
+    );
+    write_file(
+        &combo.path().join("PropOnly.lean"),
+        "theorem prop_eq (P Q : Prop) (h : P ↔ Q) : P = Q := propext h\n",
+    );
+    write_file(
+        &combo.path().join("Audit.lean"),
+        "import ProofIndex\nimport PropOnly\nrun_cmd Lean.Elab.Command.liftTermElabM do\n  printProofIndex #[`prop_eq]\n",
+    );
+    write_file(
+        &combo.path().join("index.json"),
+        &serde_json::to_string_pretty(&json!({
+            "lean": "4.36.0",
+            "claims": [{
+                "theorem": "prop_eq",
+                "statement": "∀ (P Q : Prop), (P ↔ Q) → P = Q",
+                "axioms": ["propext"],
+                "directSelectedDependencies": []
+            }]
+        }))
+        .unwrap(),
+    );
+    write_file(
+        &combo.path().join("comp/lakefile.toml"),
+        concat!(
+            "name = \"combo\"\n",
+            "defaultTargets = [\"Challenge\", \"Solution\"]\n\n",
+            "[[lean_lib]]\nname = \"Challenge\"\n\n",
+            "[[lean_lib]]\nname = \"Solution\"\n",
+        ),
+    );
+    write_file(
+        &combo.path().join("comp/lake-manifest.json"),
+        r#"{"version":"1.1.0","packagesDir":".lake/packages","packages":[],"lakeDir":".lake"}"#,
+    );
+    write_file(
+        &combo.path().join("comp/Challenge.lean"),
+        "theorem add_comm_demo (a b : Nat) : a + b = b + a := by sorry\n",
+    );
+    write_file(
+        &combo.path().join("comp/Solution.lean"),
+        "theorem add_comm_demo (a b : Nat) : a + b = b + a := Nat.add_comm a b\n",
+    );
+    write_file(
+        &combo.path().join("comp/comparator.json"),
+        &serde_json::to_string_pretty(&json!({
+            "challenge_module": "Challenge",
+            "solution_module": "Solution",
+            "theorem_names": ["add_comm_demo"],
+            "definition_names": [],
+            "permitted_axioms": ["propext", "Quot.sound", "Classical.choice"]
+        }))
+        .unwrap(),
+    );
+    write_file(
+        &combo.path().join("verify.toml"),
+        r#"
+schema = "brain-verify/manifest@1"
+name = "combo-audit-comp"
+copy_sources = [
+  "PropOnly.lean",
+  "Audit.lean",
+  "comp/lakefile.toml",
+  "comp/lake-manifest.json",
+  "comp/Challenge.lean",
+  "comp/Solution.lean",
+  "comp/comparator.json",
+]
+proof_index_helper = true
+
+[[lean_modules]]
+name = "PropOnly"
+
+[audit]
+module = "Audit"
+expected_index = "index.json"
+allowed_axioms = ["propext"]
+
+[comparator]
+config = "comp/comparator.json"
+paranoid = false
+"#,
+    );
+    let receipt = replay_manifest(
+        &combo.path().join("verify.toml"),
+        combo.path(),
+        &ReplayOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(receipt.verdict, "proved");
+    assert_eq!(
+        receipt.axioms_union,
+        vec!["Classical.choice", "Quot.sound", "propext"]
+    );
+    assert!(check_receipt_freshness_on_disk(&receipt, combo.path()).unwrap().fresh);
+
+    // Tampering axioms_union (even with recomputed digests) MUST fail freshness.
+    let mut bad_union = receipt.clone();
+    bad_union.axioms_union = vec!["propext".into()];
+    recompute_receipt_digests(&mut bad_union);
+    let r = check_receipt_freshness_on_disk(&bad_union, combo.path()).unwrap();
+    assert!(!r.fresh && !r.obligation_matches);
 }

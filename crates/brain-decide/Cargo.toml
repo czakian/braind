@@ -1,0 +1,24 @@
+[package]
+name = "brain-decide"
+description = "Pluggable closed-set decision model abstraction (Gemini Decision 2, OpenAI-compatible, and deterministic fixtures)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64 = "0.22"
+indexmap = { version = "2", features = ["serde"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile = "3"
+toml.workspace = true

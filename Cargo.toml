@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/brain-core",
+    "crates/brain-decide",
     "crates/brain-embed",
     "crates/brain-store",
     "crates/brain-search",
@@ -35,6 +36,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = { version = "1", features = ["serde"] }
 
 brain-core = { path = "crates/brain-core" }
+brain-decide = { path = "crates/brain-decide" }
 brain-embed = { path = "crates/brain-embed" }
 brain-store = { path = "crates/brain-store" }
 brain-search = { path = "crates/brain-search" }

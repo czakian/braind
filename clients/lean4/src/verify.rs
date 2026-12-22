@@ -13,14 +13,18 @@ pub(super) fn verify(data: &Path) -> Result<()> {
     fs::create_dir(&tmp)?;
     // Copy only source inputs. No stale .olean or .llbc can satisfy this check.
     for file in [
+        "crates/brain-decide/src/budget_kernel.rs",
         "crates/brain-embed/src/maxsim.rs",
         "crates/brain-search/src/think/page.rs",
         "crates/brain-store/src/bus/advance.rs",
+        "crates/brain-verify/src/freshness_kernel.rs",
+        "crates/brain-verify/src/triage_kernel.rs",
         "verification/lean-toolchain",
         "verification/kernels.rs",
         "verification/Controls.lean",
         "verification/Partitions.lean",
         "verification/MaxSim.lean",
+        "verification/DecideVerify.lean",
         "verification/Audit.lean",
     ] {
         let dest = build.path().join(file);
@@ -57,6 +61,7 @@ pub(super) fn verify(data: &Path) -> Result<()> {
         "Controls",
         "Partitions",
         "MaxSim",
+        "DecideVerify",
         "ProofIndex",
         "Audit",
     ] {

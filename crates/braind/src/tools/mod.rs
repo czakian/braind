@@ -6,13 +6,16 @@
 
 mod attach;
 mod bus;
+mod decide;
 mod descriptors;
 mod exact;
 mod learn;
 mod plan;
 mod think;
+mod verify;
 
 pub(crate) use learn::{build_chunk_rows, chunk_body, embed_chunks};
+pub use verify::proof_evidence_refs;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -526,6 +529,8 @@ pub fn registry() -> Vec<Tool> {
     tools.extend(plan::tools());
     tools.extend(exact::tools());
     tools.extend(bus::tools());
+    tools.extend(decide::tools());
+    tools.extend(verify::tools());
     tools
 }
 
@@ -619,6 +624,16 @@ fn is_mutating(name: &str, args: &Value) -> bool {
             args.get("op").and_then(Value::as_str),
             Some("publish" | "delegate" | "resolve" | "pin" | "ack" | "read_ack")
         ),
+        "verify" => {
+            matches!(
+                args.get("op").and_then(Value::as_str),
+                Some("triage" | "replay")
+            ) && args
+                .get("brain")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        }
+        "decide" => false,
         _ => matches!(
             name,
             "learn" | "relearn" | "forget" | "plan" | "state" | "attach" | "detach" | "delete"
@@ -652,7 +667,7 @@ mod tests {
             names,
             [
                 "attach", "detach", "discover", "delete", "think", "learn", "relearn", "forget",
-                "plan", "state", "query", "bus"
+                "plan", "state", "query", "bus", "decide", "verify"
             ]
         );
         for t in &tools {
@@ -723,7 +738,7 @@ mod tests {
             kinds.sort();
             assert_eq!(
                 kinds,
-                ["command", "file", "notebook", "record", "transcript", "url"],
+                ["command", "file", "notebook", "proof", "record", "transcript", "url"],
                 "{tool}: {ty}"
             );
         }
@@ -993,6 +1008,13 @@ mod tests {
                             }
                             types.sort_by_key(|t| t.to_string());
                             branch.insert("type".into(), Value::Array(types));
+                            // In JSON Schema 2020-12, `enum` and `type` are independent
+                            // conjuncts: adding "null" to `type` also requires Null in `enum`.
+                            if let Some(Value::Array(vals)) = branch.get_mut("enum") {
+                                if !vals.contains(&Value::Null) {
+                                    vals.push(Value::Null);
+                                }
+                            }
                             for (k, x) in branch {
                                 out.entry(k).or_insert(x);
                             }
@@ -1049,7 +1071,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 12, "ref style lists every verb: {names:?}");
+        assert_eq!(names.len(), 14, "ref style lists every verb: {names:?}");
     }
 
     // M2 integration: every verb stays reachable while either list
@@ -1061,7 +1083,7 @@ mod tests {
 
         for style in [SchemaStyle::Inline, SchemaStyle::Ref] {
             let listed = schemas_with_style(style);
-            assert_eq!(listed.as_array().unwrap().len(), 12, "{style:?}");
+            assert_eq!(listed.as_array().unwrap().len(), 14, "{style:?}");
 
             let home = tempfile::tempdir().unwrap();
             let embedder = Arc::new(HashEmbedder::new(64));

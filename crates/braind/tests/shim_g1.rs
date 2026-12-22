@@ -407,7 +407,7 @@ async fn run_main_script(p: &mut EdgeProc, replies: &mut Vec<String>) {
         .await;
     assert_eq!(
         r["result"]["tools"].as_array().unwrap().len(),
-        12,
+        14,
         "{kind} tools/list"
     );
 
@@ -930,6 +930,8 @@ mod flaky {
                 "plan" => client.plan(req()).await,
                 "state" => client.state(req()).await,
                 "query" => client.query(req()).await,
+                "decide" => client.decide(req()).await,
+                "verify" => client.verify(req()).await,
                 other => panic!("test bug: no {other}"),
             }?;
             let (bytes, terminal) = collect(resp.into_inner()).await?;
@@ -963,6 +965,22 @@ mod flaky {
             request: Request<VerbRequest>,
         ) -> Result<Response<Self::BusStream>, Status> {
             self.forward("bus", request).await
+        }
+
+        type DecideStream = ReplyStream;
+        async fn decide(
+            &self,
+            request: Request<VerbRequest>,
+        ) -> Result<Response<Self::DecideStream>, Status> {
+            self.forward("decide", request).await
+        }
+
+        type VerifyStream = ReplyStream;
+        async fn verify(
+            &self,
+            request: Request<VerbRequest>,
+        ) -> Result<Response<Self::VerifyStream>, Status> {
+            self.forward("verify", request).await
         }
 
         type DetachStream = ReplyStream;

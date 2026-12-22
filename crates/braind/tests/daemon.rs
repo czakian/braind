@@ -2128,7 +2128,7 @@ async fn tools_list_serves_schemas_derived_from_the_arg_structs() {
         names,
         [
             "attach", "detach", "discover", "delete", "think", "learn", "relearn", "forget",
-            "plan", "state", "query", "bus"
+            "plan", "state", "query", "bus", "decide", "verify"
         ]
     );
     for t in tools {

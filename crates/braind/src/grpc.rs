@@ -1,5 +1,5 @@
 //! T1 (plan/braind-next item 5): the tonic `braind.v1` front-end —
-//! eleven server-streaming verb RPCs driving [`crate::tools::dispatch`],
+//! fourteen server-streaming verb RPCs driving [`crate::tools::dispatch`],
 //! the exact seam `mcp.rs` drives, so no verb handler changes. Dual-
 //! served beside `/mcp` in ONE `braind serve` process (see `main.rs`);
 //! one process remains the host's only writer. Feature-gated (`grpc`):
@@ -640,7 +640,7 @@ impl BraindService {
     /// `isError`; only transport failures become statuses.
     ///
     /// Durable receipts (T2b, item 28) wrap the dispatch when
-    /// `request_id` is non-empty, uniformly for all eleven verbs —
+    /// `request_id` is non-empty, uniformly for all fourteen verbs —
     /// reads included: a stored-result replay can be stale, which is
     /// accepted because a retry only ever follows a lost reply. The
     /// receipt is claimed BEFORE dispatch: a completed claim under
@@ -825,6 +825,22 @@ impl pb::braind_server::Braind for BraindService {
         request: Request<VerbRequest>,
     ) -> Result<Response<Self::BusStream>, Status> {
         self.verb("bus", request).await
+    }
+
+    type DecideStream = ReplyStream;
+    async fn decide(
+        &self,
+        request: Request<VerbRequest>,
+    ) -> Result<Response<Self::DecideStream>, Status> {
+        self.verb("decide", request).await
+    }
+
+    type VerifyStream = ReplyStream;
+    async fn verify(
+        &self,
+        request: Request<VerbRequest>,
+    ) -> Result<Response<Self::VerifyStream>, Status> {
+        self.verb("verify", request).await
     }
 
     type DetachStream = ReplyStream;

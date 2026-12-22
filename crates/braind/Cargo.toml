@@ -10,9 +10,11 @@ repository.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 brain-core.workspace = true
+brain-decide.workspace = true
 brain-embed.workspace = true
 brain-search.workspace = true
 brain-store.workspace = true
+brain-verify.workspace = true
 chrono.workspace = true
 indexmap = { version = "2", features = ["serde"] }
 prost = { version = "0.14", optional = true }

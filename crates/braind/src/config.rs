@@ -15,6 +15,48 @@ pub struct Config {
     pub origin: OriginConfig,
     pub grpc: GrpcConfig,
     pub bus: BusConfig,
+    pub decide: brain_decide::DecideConfig,
+    pub verify: VerifyConfig,
+}
+
+/// `[verify]` settings for local Charon/Aeneas/Lean replay (`verify` verb).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct VerifyConfig {
+    /// Maximum concurrent verification replays (default 1, >= 1).
+    pub max_concurrent_replays: usize,
+    /// Maximum per-step wall-clock timeout in seconds (default 180, >= 1).
+    pub replay_timeout_secs: u64,
+    /// Memory cap in MiB passed to Lean via `-M` (default 4200, >= 256).
+    pub memory_mib: u32,
+    /// Optional override for the pinned Lean4/Aeneas toolchain data dir.
+    pub data_dir: Option<std::path::PathBuf>,
+}
+
+impl Default for VerifyConfig {
+    fn default() -> Self {
+        VerifyConfig {
+            max_concurrent_replays: 1,
+            replay_timeout_secs: 180,
+            memory_mib: 4200,
+            data_dir: None,
+        }
+    }
+}
+
+impl VerifyConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_concurrent_replays < 1 {
+            return Err("[verify] max_concurrent_replays must be at least 1".into());
+        }
+        if self.replay_timeout_secs < 1 {
+            return Err("[verify] replay_timeout_secs must be at least 1".into());
+        }
+        if self.memory_mib < 256 {
+            return Err("[verify] memory_mib must be at least 256".into());
+        }
+        Ok(())
+    }
 }
 
 /// This host's origin (DESIGN-v1 §2): the first two segments of every
@@ -443,6 +485,19 @@ impl Config {
         }
     }
 
+    /// Validate `[bus]`, `[verify]`, and `[decide]` (fail fast on invalid profiles).
+    pub fn validate(&self) -> Result<(), String> {
+        self.validate_with_home(None)
+    }
+
+    pub fn validate_with_home(&self, home: Option<&Path>) -> Result<(), String> {
+        self.bus.validate()?;
+        self.verify.validate()?;
+        brain_decide::DecisionRegistry::from_config(&self.decide, home)
+            .map_err(|e| format!("[decide] {e}"))?;
+        Ok(())
+    }
+
     /// Load from `<home>/config.toml`; a missing file is the defaults, a
     /// malformed or unknown-keyed file is a loud error.
     pub fn load(home: &Path) -> Result<Config, String> {
@@ -453,8 +508,7 @@ impl Config {
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
         config
-            .bus
-            .validate()
+            .validate_with_home(Some(home))
             .map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(config)
     }
@@ -531,5 +585,30 @@ mod tests {
         assert!(zero.bus.validate().unwrap_err().contains("[bus] burst"));
         let over: Config = toml::from_str("[bus]\nmax_body_bytes = 65537\n").unwrap();
         assert!(over.bus.validate().is_err());
+    }
+
+    #[test]
+    fn verify_and_decide_config_defaults_and_validation() {
+        let d = Config::default();
+        assert_eq!(d.verify.max_concurrent_replays, 1);
+        assert_eq!(d.verify.replay_timeout_secs, 180);
+        assert_eq!(d.verify.memory_mib, 4200);
+        assert!(d.verify.data_dir.is_none());
+        assert!(d.validate().is_ok());
+
+        for bad_toml in [
+            "[verify]\nmax_concurrent_replays = 0\n",
+            "[verify]\nreplay_timeout_secs = 0\n",
+            "[verify]\nmemory_mib = 255\n",
+            "[verify]\nunknown_key = 1\n",
+            "[decide]\ndefault = \"nonexistent\"\n",
+            "[decide]\nunknown_key = 1\n",
+        ] {
+            let parsed: Result<Config, _> = toml::from_str(bad_toml);
+            match parsed {
+                Err(_) => {}
+                Ok(cfg) => assert!(cfg.validate().is_err(), "expected error for {bad_toml}"),
+            }
+        }
     }
 }

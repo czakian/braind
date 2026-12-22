@@ -56,6 +56,15 @@ USAGE:
                  | --revert <op> | --abandon <op> | ops-init [--ops-brain <brain>]
                                       install/uninstall/revert codex skills + agent (stage 1),
                                       SessionStart (stage 2) and Stop (stage 3) hooks in $CODEX_HOME
+  braind decide --request <file.json|-> [--profile <name>]
+                                      run a closed-set decision request (stateless, JSON stdout)
+  braind verify status                inspect pinned Lean 4 / Lake / Charon / Aeneas toolchain
+  braind verify triage --bundle <file.json|-> [--profile <name>]
+                                      classify a VerificationBundle via VERIFY_RUBRIC_V1
+  braind verify replay <manifest.toml> [--repo-root <dir>] [--no-negatives] [--timeout-secs <n>]
+                                      replay a verify.toml manifest in disposable scratch
+  braind verify freshness --receipt <file.json|-> [--repo-root <dir>]
+                                      check a VerificationReceipt against live files on disk
   braind help | --version
 
 ENVIRONMENT:
@@ -254,6 +263,8 @@ async fn main() {
             connect(home).await
         }
         "shim" => shim(home, args).await,
+        "decide" => decide_cli(home, args).await,
+        "verify" => verify_cli(home, args).await,
         "install" => braind::install::run(&args.rest)
             .await
             .unwrap_or_else(|e| die(e)),
@@ -863,5 +874,149 @@ async fn markdown(home: PathBuf, mut args: Args) {
                 Err(e) => die(e.to_string()),
             }
         }
+    }
+}
+
+fn read_json_input(path: &str, label: &str) -> String {
+    if path == "-" {
+        use std::io::Read as _;
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .unwrap_or_else(|e| die(format!("{label}: failed reading stdin: {e}")));
+        buf
+    } else {
+        std::fs::read_to_string(path).unwrap_or_else(|e| die(format!("{label}: {path}: {e}")))
+    }
+}
+
+async fn decide_cli(home: PathBuf, mut args: Args) {
+    let request_path = args
+        .value("--request")
+        .unwrap_or_else(|| die(format!("decide needs --request <file.json|->\n\n{USAGE}")));
+    let profile = args.value("--profile");
+    let extra = args.positional();
+    if !extra.is_empty() {
+        die(format!("unexpected arguments {extra:?}"));
+    }
+    let raw = read_json_input(&request_path, "decide --request");
+    let req: brain_decide::DecisionRequest =
+        serde_json::from_str(&raw).unwrap_or_else(|e| die(format!("invalid DecisionRequest: {e}")));
+    let config = load_config(&home);
+    let registry = brain_decide::DecisionRegistry::from_config(&config.decide, Some(&home))
+        .unwrap_or_else(|e| die(format!("[decide] {e}")));
+    let provider = registry
+        .get(profile.as_deref())
+        .unwrap_or_else(|e| die(e.to_string()));
+    let resp = provider
+        .decide(&req)
+        .await
+        .unwrap_or_else(|e| die(e.to_string()));
+    print_json(&resp);
+}
+
+async fn verify_cli(home: PathBuf, mut args: Args) {
+    let sub = args.rest.first().cloned();
+    match sub.as_deref() {
+        Some("status" | "triage" | "replay" | "freshness") => {
+            args.rest.remove(0);
+        }
+        _ => die(format!(
+            "verify takes status | triage | replay | freshness\n\n{USAGE}"
+        )),
+    }
+    let config = load_config(&home);
+    match sub.as_deref().unwrap() {
+        "status" => {
+            let extra = args.positional();
+            if !extra.is_empty() {
+                die(format!("unexpected arguments {extra:?}"));
+            }
+            let status = brain_verify::toolchain_status(config.verify.data_dir.as_deref());
+            print_json(&status);
+        }
+        "triage" => {
+            let bundle_path = args
+                .value("--bundle")
+                .unwrap_or_else(|| die("verify triage needs --bundle <file.json|->"));
+            let profile = args.value("--profile");
+            let extra = args.positional();
+            if !extra.is_empty() {
+                die(format!("unexpected arguments {extra:?}"));
+            }
+            let raw = read_json_input(&bundle_path, "verify triage --bundle");
+            let bundle: brain_verify::VerificationBundle = serde_json::from_str(&raw)
+                .unwrap_or_else(|e| die(format!("invalid VerificationBundle: {e}")));
+            let registry = brain_decide::DecisionRegistry::from_config(&config.decide, Some(&home))
+                .unwrap_or_else(|e| die(format!("[decide] {e}")));
+            let provider = registry
+                .get(profile.as_deref())
+                .unwrap_or_else(|e| die(e.to_string()));
+            let receipt = brain_verify::triage(provider.as_ref(), &bundle)
+                .await
+                .unwrap_or_else(|e| die(e.to_string()));
+            print_json(&receipt);
+        }
+        "replay" => {
+            let repo_root = args
+                .value("--repo-root")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|e| die(e)));
+            let no_negatives = args.flag("--no-negatives");
+            let timeout_secs = match args.value("--timeout-secs") {
+                Some(raw) => {
+                    let parsed: u64 = raw
+                        .parse()
+                        .unwrap_or_else(|_| die(format!("invalid --timeout-secs {raw:?}")));
+                    if parsed < 1 {
+                        die("--timeout-secs must be >= 1");
+                    }
+                    parsed
+                }
+                None => config.verify.replay_timeout_secs,
+            };
+            let pos = args.positional();
+            if pos.len() != 1 {
+                die("verify replay needs exactly one <manifest.toml>");
+            }
+            let manifest_arg = PathBuf::from(&pos[0]);
+            let manifest_path = if manifest_arg.is_absolute() {
+                manifest_arg
+            } else {
+                repo_root.join(manifest_arg)
+            };
+            let opts = brain_verify::ReplayOptions {
+                run_negatives: !no_negatives,
+                timeout_secs,
+                memory_mib: config.verify.memory_mib,
+                data_dir: config.verify.data_dir.clone(),
+            };
+            let receipt = brain_verify::replay_manifest(&manifest_path, &repo_root, &opts)
+                .unwrap_or_else(|e| die(e.to_string()));
+            let refs = braind::tools::proof_evidence_refs(&receipt);
+            let mut out = serde_json::to_value(&receipt).unwrap_or_else(|e| die(e));
+            out["proof_evidence_refs"] = serde_json::json!(refs);
+            print_json(&out);
+        }
+        "freshness" => {
+            let receipt_path = args
+                .value("--receipt")
+                .unwrap_or_else(|| die("verify freshness needs --receipt <file.json|->"));
+            let repo_root = args
+                .value("--repo-root")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|e| die(e)));
+            let extra = args.positional();
+            if !extra.is_empty() {
+                die(format!("unexpected arguments {extra:?}"));
+            }
+            let raw = read_json_input(&receipt_path, "verify freshness --receipt");
+            let receipt: brain_verify::VerificationReceipt = serde_json::from_str(&raw)
+                .unwrap_or_else(|e| die(format!("invalid VerificationReceipt: {e}")));
+            let report = brain_verify::check_receipt_freshness_on_disk(&receipt, &repo_root)
+                .unwrap_or_else(|e| die(e.to_string()));
+            print_json(&report);
+        }
+        _ => unreachable!(),
     }
 }

@@ -15,7 +15,16 @@ mod think;
 mod verify;
 
 pub(crate) use learn::{build_chunk_rows, chunk_body, embed_chunks};
-pub use verify::proof_evidence_refs;
+pub use verify::{proof_evidence_refs, validate_manifest_arg};
+
+/// Enforce local-only verb policy before gRPC durable receipt lookup so
+/// toggling `[grpc] allow_remote` cannot replay stale successes or refusals.
+pub(crate) fn check_remote_policy(state: &AppState, name: &str, args: &Value) -> Option<String> {
+    match name {
+        "verify" => verify::check_remote_policy(state, args),
+        _ => None,
+    }
+}
 
 use std::future::Future;
 use std::pin::Pin;

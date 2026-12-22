@@ -681,7 +681,11 @@ impl BraindService {
                 Status::invalid_argument(format!("args_json is not valid JSON: {e}"))
             })?
         };
-        let (result_json, is_error) = if req.request_id.is_empty() {
+        let (result_json, is_error) = if let Some(reason) =
+            crate::tools::check_remote_policy(&self.app, name, &args)
+        {
+            (json!({ "error": reason }).to_string(), true)
+        } else if req.request_id.is_empty() {
             self.run_dispatch(&req.session_id, name, args).await
         } else {
             let hash = receipt_payload_hash(name, &args);

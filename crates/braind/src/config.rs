@@ -49,6 +49,13 @@ impl VerifyConfig {
         if self.max_concurrent_replays < 1 {
             return Err("[verify] max_concurrent_replays must be at least 1".into());
         }
+        if self.max_concurrent_replays > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(format!(
+                "[verify] max_concurrent_replays ({}) exceeds tokio::sync::Semaphore::MAX_PERMITS ({})",
+                self.max_concurrent_replays,
+                tokio::sync::Semaphore::MAX_PERMITS
+            ));
+        }
         if self.replay_timeout_secs < 1 {
             return Err("[verify] replay_timeout_secs must be at least 1".into());
         }
@@ -56,6 +63,19 @@ impl VerifyConfig {
             return Err("[verify] memory_mib must be at least 256".into());
         }
         Ok(())
+    }
+
+    /// Resolve and validate a per-call replay timeout against `[verify] replay_timeout_secs`.
+    pub fn resolve_timeout_secs(&self, requested: Option<u64>) -> Result<u64, String> {
+        match requested {
+            None => Ok(self.replay_timeout_secs),
+            Some(0) => Err("verify replay timeout_secs must be >= 1".into()),
+            Some(t) if t > self.replay_timeout_secs => Err(format!(
+                "verify replay timeout_secs {t} exceeds [verify] replay_timeout_secs ({})",
+                self.replay_timeout_secs
+            )),
+            Some(t) => Ok(t),
+        }
     }
 }
 
@@ -595,6 +615,22 @@ mod tests {
         assert_eq!(d.verify.memory_mib, 4200);
         assert!(d.verify.data_dir.is_none());
         assert!(d.validate().is_ok());
+
+        let max_p = VerifyConfig {
+            max_concurrent_replays: tokio::sync::Semaphore::MAX_PERMITS,
+            ..VerifyConfig::default()
+        };
+        assert!(max_p.validate().is_ok());
+        let over_p = VerifyConfig {
+            max_concurrent_replays: tokio::sync::Semaphore::MAX_PERMITS + 1,
+            ..VerifyConfig::default()
+        };
+        assert!(over_p.validate().unwrap_err().contains("MAX_PERMITS"));
+
+        assert_eq!(d.verify.resolve_timeout_secs(None).unwrap(), 180);
+        assert_eq!(d.verify.resolve_timeout_secs(Some(180)).unwrap(), 180);
+        assert!(d.verify.resolve_timeout_secs(Some(0)).is_err());
+        assert!(d.verify.resolve_timeout_secs(Some(181)).is_err());
 
         for bad_toml in [
             "[verify]\nmax_concurrent_replays = 0\n",

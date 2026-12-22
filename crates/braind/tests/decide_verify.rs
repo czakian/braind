@@ -589,4 +589,321 @@ mod grpc_and_shim {
                 .unwrap();
         assert!(status_out["lean"].is_object());
     }
+
+    fn open_state_at(home_path: &std::path::Path, allow_remote: bool) -> Arc<AppState> {
+        let embedder = Arc::new(HashEmbedder::new(64));
+        let mut config = Config::default();
+        config.origin.user = Some("tester".into());
+        config.origin.host = Some("testhost".into());
+        config.grpc.allow_remote = allow_remote;
+        config.decide.default = "fixture".into();
+        AppState::open(
+            BraindHome::new(home_path),
+            config,
+            embedder.clone(),
+            embedder,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn grpc_remote_policy_blocks_stale_completed_and_refused_receipts() {
+        let home = tempfile::tempdir().unwrap();
+        let status_args = json!({ "op": "status" }).to_string();
+
+        // 1. Complete a local verify status receipt under allow_remote = false.
+        {
+            let state = open_state_at(home.path(), false);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = format!("http://{}", listener.local_addr().unwrap());
+            let srv = tokio::spawn(async move {
+                let _ = serve_with(state, listener, 512).await;
+            });
+            let mut client = connect(&addr).await.unwrap();
+            let resp = client
+                .verify(Request::new(VerbRequest {
+                    session_id: "restart-s1".into(),
+                    args_json: status_args.clone(),
+                    request_id: "req-local-ok".into(),
+                }))
+                .await
+                .unwrap();
+            let (_, term) = collect(resp.into_inner()).await.unwrap();
+            assert!(!term.is_error);
+            srv.abort();
+        }
+
+        // 2. Reopen SAME home with allow_remote = true:
+        //    - reusing req-local-ok MUST refuse despite completed receipt!
+        //    - fresh req-remote-refused MUST refuse without persisting a stale refusal receipt.
+        {
+            let state = open_state_at(home.path(), true);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = format!("http://{}", listener.local_addr().unwrap());
+            let srv = tokio::spawn(async move {
+                let _ = serve_with(state, listener, 512).await;
+            });
+            let mut client = connect(&addr).await.unwrap();
+            for rid in ["req-local-ok", "req-remote-refused"] {
+                let resp = client
+                    .verify(Request::new(VerbRequest {
+                        session_id: "restart-s1".into(),
+                        args_json: status_args.clone(),
+                        request_id: rid.into(),
+                    }))
+                    .await
+                    .unwrap();
+                let (bytes, term) = collect(resp.into_inner()).await.unwrap();
+                assert!(term.is_error, "{rid} must be refused in remote mode");
+                assert!(
+                    String::from_utf8_lossy(&bytes).contains("allow_remote"),
+                    "{rid}: {}",
+                    String::from_utf8_lossy(&bytes)
+                );
+            }
+            srv.abort();
+        }
+
+        // 3. Reopen SAME home with allow_remote = false:
+        //    req-remote-refused MUST now succeed (no stale refusal persisted).
+        {
+            let state = open_state_at(home.path(), false);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = format!("http://{}", listener.local_addr().unwrap());
+            let srv = tokio::spawn(async move {
+                let _ = serve_with(state, listener, 512).await;
+            });
+            let mut client = connect(&addr).await.unwrap();
+            let resp = client
+                .verify(Request::new(VerbRequest {
+                    session_id: "restart-s1".into(),
+                    args_json: status_args,
+                    request_id: "req-remote-refused".into(),
+                }))
+                .await
+                .unwrap();
+            let (bytes, term) = collect(resp.into_inner()).await.unwrap();
+            assert!(!term.is_error, "{}", String::from_utf8_lossy(&bytes));
+            srv.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn verify_replay_catalogue_guards_and_partial_success_and_manifest_refs() {
+    let (_home, state) = open_state(false);
+    dispatch(
+        &state,
+        "s1",
+        "attach",
+        json!({ "brains": ["cattest"], "create": true, "description": "catalogue guard test" }),
+    )
+    .await
+    .unwrap();
+
+    // Non-.toml or delimiter-containing manifest rejected upfront.
+    for bad in ["verify.txt", "bad#name.toml", "bad@name.toml", "C:/verify.toml"] {
+        let err = dispatch(
+            &state,
+            "s1",
+            "verify",
+            json!({
+                "op": "replay",
+                "repo_root": "/tmp",
+                "manifest": bad
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(".toml") || err.contains("reserved"),
+            "unexpected error for {bad}: {err}"
+        );
+    }
+
+    // Invalid explicit catalogue key MUST refuse before replay and leave zero collections.
+    let err = dispatch(
+        &state,
+        "s1",
+        "verify",
+        json!({
+            "op": "replay",
+            "repo_root": "/nonexistent-must-not-run",
+            "manifest": "verify.toml",
+            "brain": "cattest",
+            "key": "bad/key"
+        }),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("invalid verify key"), "{err}");
+    let cols = dispatch(
+        &state,
+        "s1",
+        "state",
+        json!({ "brain": "cattest", "op": "collections" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cols["collections"].as_array().unwrap().len(), 0, "{cols}");
+
+    // Post-replay upsert failure (pre-declared incompatible `verifications` schema)
+    // MUST preserve the full receipt and proof_evidence_refs with catalogued = false.
+    dispatch(
+        &state,
+        "s1",
+        "state",
+        json!({
+            "brain": "cattest",
+            "op": "declare",
+            "collection": "verifications",
+            "description": "incompatible schema",
+            "schema": {
+                "fields": [{ "name": "unrelated_required", "kind": "string", "required": true }]
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(repo.path().join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+    std::fs::write(
+        repo.path().join("Spec.lean"),
+        "namespace Demo\ntheorem double_ok (n : Nat) : n + n = 2 * n := by omega\nend Demo\n",
+    )
+    .unwrap();
+    std::fs::write(repo.path().join("Audit.lean"), "import Lean\n").unwrap();
+    std::fs::write(
+        repo.path().join("index.json"),
+        serde_json::to_string_pretty(&json!({
+            "lean": "4.36.0",
+            "claims": [{
+                "theorem": "Demo.double_ok",
+                "statement": "∀ (n : Nat), n + n = 2 * n",
+                "axioms": ["propext", "Quot.sound"],
+                "directSelectedDependencies": []
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.path().join("verify.toml"),
+        "schema = \"brain-verify/manifest@1\"\nname = \"partial\"\ncopy_sources = [\"Spec.lean\", \"Audit.lean\"]\n[[lean_modules]]\nname = \"Spec\"\n[audit]\nmodule = \"Audit\"\nexpected_index = \"index.json\"\n",
+    )
+    .unwrap();
+
+    let res = dispatch(
+        &state,
+        "s1",
+        "verify",
+        json!({
+            "op": "replay",
+            "repo_root": repo.path().display().to_string(),
+            "manifest": "verify.toml",
+            "brain": "cattest",
+            "key": "partial-key"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["verdict"], "proved", "{res}");
+    assert_eq!(res["catalogued"], false, "{res}");
+    assert!(res["catalogue_error"].as_str().is_some_and(|s| !s.is_empty()), "{res}");
+    assert_eq!(res["proof_evidence_refs"].as_array().unwrap().len(), 1, "{res}");
+}
+
+#[test]
+fn cli_verify_replay_relative_root_dot_root_and_timeout_cap() {
+    let bin = env!("CARGO_BIN_EXE_braind");
+    let home = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let proj = parent.path().join("project");
+    std::fs::create_dir_all(proj.join("project")).unwrap();
+    std::fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+    std::fs::write(
+        proj.join("Spec.lean"),
+        "namespace Demo\ntheorem ok (n : Nat) : n = n := rfl\nend Demo\n",
+    )
+    .unwrap();
+    std::fs::write(proj.join("Audit.lean"), "import Lean\n").unwrap();
+    std::fs::write(
+        proj.join("index.json"),
+        serde_json::to_string_pretty(&json!({
+            "lean": "4.36.0",
+            "claims": [{
+                "theorem": "Demo.ok",
+                "statement": "∀ (n : Nat), n = n",
+                "axioms": [],
+                "directSelectedDependencies": []
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("verify.toml"),
+        "schema = \"brain-verify/manifest@1\"\nname = \"rel-root\"\ncopy_sources = [\"Spec.lean\", \"Audit.lean\"]\n[[lean_modules]]\nname = \"Spec\"\n[audit]\nmodule = \"Audit\"\nexpected_index = \"index.json\"\n",
+    )
+    .unwrap();
+    // Decoy at project/project/verify.toml that must NEVER be selected.
+    std::fs::write(proj.join("project/verify.toml"), "INVALID TOML {{{{").unwrap();
+
+    // Relative repo_root = "project" with manifest = "verify.toml".
+    let out = std::process::Command::new(bin)
+        .current_dir(parent.path())
+        .env("BRAIND_HOME", home.path())
+        .args(["verify", "replay", "verify.toml", "--repo-root", "project"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["verdict"], "proved");
+    assert_eq!(v["manifest_path"], "verify.toml");
+
+    // Explicit repo_root = "." with manifest = "verify.toml".
+    let out = std::process::Command::new(bin)
+        .current_dir(&proj)
+        .env("BRAIND_HOME", home.path())
+        .args(["verify", "replay", "verify.toml", "--repo-root", "."])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // Timeout validation matches [verify] replay_timeout_secs (default 180).
+    for bad_to in ["0", "181"] {
+        let out = std::process::Command::new(bin)
+            .current_dir(&proj)
+            .env("BRAIND_HOME", home.path())
+            .args([
+                "verify",
+                "replay",
+                "verify.toml",
+                "--repo-root",
+                ".",
+                "--timeout-secs",
+                bad_to,
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected failure for --timeout-secs {bad_to}");
+    }
+    let out_max = std::process::Command::new(bin)
+        .current_dir(&proj)
+        .env("BRAIND_HOME", home.path())
+        .args([
+            "verify",
+            "replay",
+            "verify.toml",
+            "--repo-root",
+            ".",
+            "--timeout-secs",
+            "180",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_max.status.success(), "{}", String::from_utf8_lossy(&out_max.stderr));
 }

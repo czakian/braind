@@ -963,28 +963,21 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|e| die(e)));
             let no_negatives = args.flag("--no-negatives");
-            let timeout_secs = match args.value("--timeout-secs") {
-                Some(raw) => {
-                    let parsed: u64 = raw
-                        .parse()
-                        .unwrap_or_else(|_| die(format!("invalid --timeout-secs {raw:?}")));
-                    if parsed < 1 {
-                        die("--timeout-secs must be >= 1");
-                    }
-                    parsed
-                }
-                None => config.verify.replay_timeout_secs,
-            };
+            let timeout_secs = config
+                .verify
+                .resolve_timeout_secs(
+                    args.value("--timeout-secs").map(|raw| {
+                        raw.parse::<u64>()
+                            .unwrap_or_else(|_| die(format!("invalid --timeout-secs {raw:?}")))
+                    }),
+                )
+                .unwrap_or_else(|e| die(e));
             let pos = args.positional();
             if pos.len() != 1 {
                 die("verify replay needs exactly one <manifest.toml>");
             }
-            let manifest_arg = PathBuf::from(&pos[0]);
-            let manifest_path = if manifest_arg.is_absolute() {
-                manifest_arg
-            } else {
-                repo_root.join(manifest_arg)
-            };
+            let manifest_path = PathBuf::from(&pos[0]);
+            braind::tools::validate_manifest_arg(&pos[0]).unwrap_or_else(|e| die(e));
             let opts = brain_verify::ReplayOptions {
                 run_negatives: !no_negatives,
                 timeout_secs,
@@ -993,7 +986,7 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
             };
             let receipt = brain_verify::replay_manifest(&manifest_path, &repo_root, &opts)
                 .unwrap_or_else(|e| die(e.to_string()));
-            let refs = braind::tools::proof_evidence_refs(&receipt);
+            let refs = braind::tools::proof_evidence_refs(&receipt).unwrap_or_else(|e| die(e));
             let mut out = serde_json::to_value(&receipt).unwrap_or_else(|e| die(e));
             out["proof_evidence_refs"] = serde_json::json!(refs);
             print_json(&out);

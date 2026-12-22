@@ -90,7 +90,9 @@ fn hashed_file_ref(reference: &str) -> bool {
     }
 }
 
-fn validate_proof_ref(reference: &str) -> Result<(), String> {
+/// Validate an `EvidenceType::Proof` reference:
+/// `<rel-manifest.toml>#<Theorem>@<hex>=6`.
+pub fn validate_proof_ref(reference: &str) -> Result<(), String> {
     let Some((manifest_rel, rest)) = reference.split_once('#') else {
         return Err("missing '#' separating manifest path and theorem@sha".into());
     };
@@ -109,16 +111,26 @@ fn validate_proof_ref(reference: &str) -> Result<(), String> {
     if manifest_rel.contains('\\') {
         return Err("manifest path must not contain '\\'".into());
     }
+    if manifest_rel.contains('@') {
+        return Err("manifest path must not contain '@'".into());
+    }
+    if manifest_rel.contains(':') {
+        return Err("manifest path must not contain ':'".into());
+    }
     if manifest_rel.chars().any(char::is_control) {
         return Err("manifest path must not contain control characters".into());
     }
+    let mut last_seg = "";
     for seg in manifest_rel.split('/') {
         match seg {
             "" => return Err("manifest path must not contain '//'".into()),
             "." => return Err("manifest path must not contain '.' segment".into()),
             ".." => return Err("manifest path must not contain '..' segment".into()),
-            _ => {}
+            s => last_seg = s,
         }
+    }
+    if last_seg.len() <= ".toml".len() || !last_seg.ends_with(".toml") {
+        return Err("manifest path must name a .toml file with a non-empty stem".into());
     }
 
     let Some((theorem, sha)) = rest.split_once('@') else {
@@ -147,6 +159,14 @@ fn validate_proof_ref(reference: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Format and validate an `EvidenceType::Proof` reference using the shared
+/// grammar enforced by [`validate_proof_ref`].
+pub fn format_proof_ref(manifest_rel: &str, theorem: &str, sha_hex: &str) -> Result<String, String> {
+    let reference = format!("{manifest_rel}#{theorem}@{sha_hex}");
+    validate_proof_ref(&reference)?;
+    Ok(reference)
 }
 
 /// Check one record's stable parts against the standards. `Err` is a
@@ -329,8 +349,19 @@ mod tests {
             let v = check(Kind::Fact, "proved", &e, Policy { strict: true }).unwrap();
             assert!(!v.needs_evidence, "{valid}");
         }
+        assert_eq!(
+            format_proof_ref("verification/verify.toml", "Decide.budgetAdmit", "012345abcdef").unwrap(),
+            "verification/verify.toml#Decide.budgetAdmit@012345abcdef"
+        );
+        assert!(format_proof_ref("dir/a#b/verify.toml", "Demo.ok", "abcdef").is_err());
+        assert!(format_proof_ref("README", "Demo.ok", "abcdef").is_err());
         for invalid in [
             "verify.toml",
+            "README#Demo.ok@abcdef",
+            "source.rs#Demo.ok@abcdef",
+            ".toml#Demo.ok@abcdef",
+            "C:/verify.toml#Demo.ok@abcdef",
+            "dir/a@b/verify.toml#Demo.ok@abcdef",
             "a#b#c@abcdef",
             "#thm@abcdef",
             "/abs/verify.toml#thm@abcdef",

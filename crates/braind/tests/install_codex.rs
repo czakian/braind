@@ -12,10 +12,11 @@ use std::process::{Command, Output};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-const SKILLS: [&str; 9] = [
+const SKILLS: [&str; 10] = [
     "attach",
     "create-brain",
     "create-skill",
+    "decide",
     "detach",
     "discover",
     "forget",
@@ -144,8 +145,8 @@ fn fresh_install_writes_ten_files_and_a_live_shaped_manifest() {
     );
     let files = obj["files"].as_object().unwrap();
     let payload = payload();
-    assert_eq!(payload.len(), 10);
-    assert_eq!(files.len(), 10);
+    assert_eq!(payload.len(), 11);
+    assert_eq!(files.len(), 11);
     for (rel, bytes) in &payload {
         assert_eq!(&fs::read(s.home().join(rel)).unwrap(), bytes, "{rel}");
         assert_eq!(files[rel].as_str().unwrap(), sha(bytes), "digest of {rel}");
@@ -229,9 +230,9 @@ fn foreign_unrecorded_file_is_refused_without_a_manifest() {
     let o = s.install(&[]);
     assert!(!o.status.success());
     assert_eq!(fs::read(&learn).unwrap(), b"foreign learn\n");
-    // The other nine files still landed; the refused one is not claimed.
+    // The other ten files still landed; the refused one is not claimed.
     let files = manifest(&s.home())["files"].clone();
-    assert_eq!(files.as_object().unwrap().len(), 9);
+    assert_eq!(files.as_object().unwrap().len(), 10);
     assert!(files.get("skills/learn/SKILL.md").is_none());
 }
 
@@ -251,7 +252,7 @@ fn identical_unrecorded_copy_is_left_unowned_and_uninstall_keeps_it() {
         manifest(&s.home())["files"].get(&rel).is_none(),
         "left unowned"
     );
-    assert_eq!(manifest(&s.home())["files"].as_object().unwrap().len(), 9);
+    assert_eq!(manifest(&s.home())["files"].as_object().unwrap().len(), 10);
 
     ok(&s
         .cmd()
@@ -1687,13 +1688,13 @@ mod recorded {
             }
         };
 
-        // (a) Stage-1 fresh install (10 files + manifest = 11 writes).
+        // (a) Stage-1 fresh install (11 files + manifest = 12 writes).
         check_scenario(
             "stage1-install",
             &|h, _| seed_state_b(h),
             &[],
             &["--uninstall", "--stage", "1"],
-            11,
+            12,
         );
 
         // (b) --hooks on State A (stage 1 already installed so stage 2 has 2 writes: hooks.json + state;
@@ -1735,7 +1736,7 @@ mod recorded {
 
         // (e) --revert of each of (a), (b), (c), (d): fault after every k and converge.
         for (label, setup_then_op, op_argv, n_writes) in [
-            ("revert-stage1", "b", vec![], 11usize),
+            ("revert-stage1", "b", vec![], 12usize),
             ("revert-state-a", "a_s1", vec!["--hooks"], 2),
             ("revert-state-b", "b_s1", vec!["--hooks"], 2),
             (
@@ -2482,7 +2483,7 @@ mod recorded {
         assert_eq!(rows2.len(), 1, "same row settled");
         assert_eq!(rows2[0].0, op_id);
         assert_eq!(rows2[0].1["status"], "done");
-        assert_eq!(manifest(&h)["files"].as_object().unwrap().len(), 10);
+        assert_eq!(manifest(&h)["files"].as_object().unwrap().len(), 11);
         assert_eq!(cfg_bytes(&h), orig_cfg);
     }
 
@@ -3095,7 +3096,7 @@ mod stage3 {
             (k_ss, k_stop, cfg.into_bytes())
         };
 
-        // Uninterrupted reference run (hooks.json + state + 10 payload files + manifest = 13 writes).
+        // Uninterrupted reference run (hooks.json + state + 11 payload files + manifest = 14 writes).
         let ref_s = Scratch::new();
         let ref_h = ref_s.home();
         let ref_fh = ref_s.root.join("fh");
@@ -3104,7 +3105,7 @@ mod stage3 {
         let want_tree = tree_hash_without_cfg_and_lock(&ref_h);
         assert_eq!(cfg_bytes(&ref_h), Some(ref_cfg));
 
-        const N_WRITES: usize = 13; // 1: hooks.json, 2: state file, 3..=12: 10 payload files, 13: manifest
+        const N_WRITES: usize = 14; // 1: hooks.json, 2: state file, 3..=13: 11 payload files, 14: manifest
         for k in 1..=N_WRITES {
             let s = Scratch::new();
             let h = s.home();

@@ -145,6 +145,18 @@ async fn main() {
         eprintln!("brain-evals: --candle-exact requires --candle-ab");
         std::process::exit(2);
     }
+    if fixtures && live_decide {
+        eprintln!(
+            "brain-evals: --fixtures cannot be combined with --live-decide (fixture mode is strictly offline)"
+        );
+        std::process::exit(2);
+    }
+    if (decide_gate.is_some() || live_decide) && (ablate || candle_ab || candle_exact_probe) {
+        eprintln!(
+            "brain-evals: --decide-gate and --live-decide cannot be combined with --ablate, --candle-ab, or --candle-exact-probe"
+        );
+        std::process::exit(2);
+    }
     let root = find_root();
     println!("workspace root: {}", root.display());
 

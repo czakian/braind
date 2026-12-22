@@ -12,8 +12,8 @@ description: "Run calibrated closed-set boolean, choice, and rubric decisions ov
   `command_output`, `table`, `image`, `document`). Stateless; works with zero
   attached brains. For verification routing, prefer `verify` (`op: "triage"`).
 - **Tools:** the `brains` MCP server — `call_mcp_tool` with
-  `ServerName: brains` and `ToolName: decide` (or `verify` for triage/replay,
-  `think` to read the procedure). (`braind decide --request <file.json|-> [--profile <name>]`
+  `ServerName: brains` and `ToolName: decide` (or `ToolName: verify` for
+  triage/replay, `ToolName: think` to read the procedure). (`braind decide --request <file.json|-> [--profile <name>]`
   is the CLI equivalent.)
 - **Defaults:** keep `render_format` unset (`structured_xml`, `-16.5%` tokens
   vs `canonical_json`). Default profile is `gemini` (`gemini-decision-2`);

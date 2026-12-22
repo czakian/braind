@@ -85,12 +85,12 @@ The v1 design ([docs/DESIGN-v1.md](docs/DESIGN-v1.md)), revised 2026-09-07:
 | Verification triage & replay (`brain-verify`): `VERIFY_RUBRIC_V1` triage, disposable Charon→Aeneas→Lean 4.36 replay, `ProofIndex` audit, negative-control mutants, SHA-256 freshness receipts, `EvidenceType::Proof`, opt-in `verifications` collection | ✅ |
 | Seed corpora: skill playbooks + starter personas (`skills/`, `personas/`) | ✅ |
 | Claude Code plugin content: command stubs, braind-agent definition, dev-tooling hooks ([clients/claude-code/](clients/claude-code/)) | ✅ |
-| Muse client: the nine skills + aliases, serena skill, braind-agent overlay, dev hooks; `brains` + `serena` MCP auto-registered by `install.sh` ([clients/muse/](clients/muse/)) | ✅ |
+| Muse client: the ten skills + aliases, serena skill, braind-agent overlay, dev hooks; `brains` + `serena` MCP auto-registered by `install.sh` ([clients/muse/](clients/muse/)) | ✅ |
 | Reviewer skills for Claude Code, Codex, agy and Muse: one canonical `agent-review` skill (JSON request/result) with `codex-review` / `claude-review` / `gemini-review` / `muse-review` aliases, multi-turn headless runner, central config, `seeds/review` procedures (`install.sh --agents`; [clients/review/](clients/review/)) | ✅ |
 | Storage (SQLite + Lance), catalog, thin daemon runtime, plan ledger, collections + read-only SQL, view descriptors | ✅ v1 |
 | Shared global instructions: repo-root `AGENTS.md` installed to `~/.agents/AGENTS.md` on every `install.sh` run and symlinked into Muse/Claude Code (`~/.claude/CLAUDE.md`), Codex (`~/.codex/AGENTS.md`) and agy (`~/.gemini/config/AGENTS.md`) ([clients/agents/](clients/agents/)) | ✅ |
-| CLI: `braind migrate` (v0 import), `braind reembed`, `braind corpus import`; `install.sh`; `seeds/braind` procedures | ✅ v1 (P6) |
-| Client cutover: the nine skills, plugin pointed at the v1 daemon | 🔜 P7 |
+| CLI: `braind migrate` (v0 import), `braind reembed`, `braind corpus import`, standalone `braind decide` and `braind verify`; `install.sh`; `seeds/braind` procedures | ✅ v1 (P6) |
+| Client cutover: the ten skills, plugin pointed at the v1 daemon | 🔜 P7 |
 
 ## Development
 
@@ -104,15 +104,16 @@ into `~/.local`; set `PROTOC=` if it's not on PATH.
 candle: `cargo test -p brain-embed --features candle -- --ignored --test-threads=1`
 (downloads ~2.3GB of models) · evals: `cargo run -p brain-evals`
 (`-- --fixtures --gate 0.746 --nav-gate 1.0 --route-gate 0.916 --decide-gate 0.90` for the
-frozen retrieval floor plus the navigation, routing, and decision/triage suites —
-add `--live-decide` only when intentionally running the 14 probes live against
-`gemini-decision-2` under `BudgetLimits { max_total_tokens: 17_999 }`) · crates: `brain-core`
+frozen offline retrieval floor plus the navigation, routing, and decision/triage suites;
+run live probes separately without `--fixtures`:
+`cargo run -p brain-evals -- --live-decide --decide-gate 0.90`
+under `BudgetLimits { max_total_tokens: 17_999 }`; `--fixtures` refuses `--live-decide`) · crates: `brain-core`
 (record model including `EvidenceType::Proof`, chunker, names, pointers), `brain-decide`
 (typed closed-set decisions, providers, `BudgetGuard`), `brain-embed` (encoders +
 the f16 codec), `brain-store` (partitions + catalog), `brain-search`
 (the think pipeline: pool, rerank, blend, typed envelopes), `brain-verify`
 (verification triage, disposable replay, proof auditing, freshness), `braind`
-(the daemon, 14 MCP/gRPC/CLI verbs including `decide` and `verify`), `brain-evals` (eval harness).
+(the daemon exposing 14 MCP/gRPC wire verbs including `decide` and `verify`, plus standalone local CLI subcommands `braind decide` and `braind verify`), `brain-evals` (eval harness).
 
 Configure decision providers and local verification in `~/.braind/config.toml`
 (unknown keys refuse loudly):
@@ -130,13 +131,18 @@ memory_mib = 4200
 
 Proof workflow: commit `verify.toml`, `lean-toolchain`, handwritten `.lean`,
 `index.json`, and negative-control mutants alongside code (never `.llbc`,
-Aeneas `.lean`, or `.olean`). Triage with `braind verify triage --bundle <file.json|->`,
-replay with `braind verify replay verification/verify.toml` (local-only;
-`status`/`replay`/`freshness` refuse when `[grpc] allow_remote = true`), cite
+Aeneas `.lean`, or `.olean`). Triage with `brains.verify { op: "triage", bundle }` (or standalone `braind verify triage --bundle <file.json|->`),
+replay with `brains.verify { op: "replay", repo_root, manifest: "verify.toml" }`
+(or standalone `braind verify replay verification/verify.toml`), cite
 the resulting `proof_evidence_refs` as `EvidenceType::Proof`
 (`<rel-manifest.toml>#<Theorem>@<hex>`, ≥ 6 hex digits) in `learn`/`relearn`,
-optionally pass `brain` to catalogue receipts in `verifications`, and re-check
-drift with `braind verify freshness --receipt <file.json|->`.
+and re-check drift with `brains.verify { op: "freshness", repo_root, receipt }`
+(or standalone `braind verify freshness --receipt <file.json|->`).
+Note the daemon vs standalone CLI boundary: `[grpc] allow_remote = true` refusal
+on `status`/`replay`/`freshness` and opt-in `brain`/`key` cataloguing into the
+`verifications` collection apply to daemon (`brains.verify`) calls; the
+standalone `braind verify` CLI invokes `brain-verify` directly on the local host
+without `allow_remote` gating or `brain`/`key` cataloguing flags.
 
 Install (systemd user unit; refuses to replace anything it did not
 install): `./install.sh --help`. Every install run also installs the

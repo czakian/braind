@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # smoke.sh — sanity check for the braind Muse client.
 #
-# Static: bash -n on scripts, hooks/hooks.json is valid JSON, the nine
+# Static: bash -n on scripts, hooks/hooks.json is valid JSON, the ten
 # skill contracts plus the serena skill (frontmatter: name, description,
-# allowed-tools; the nine point at the skills/braind procedure), the
+# allowed-tools; the ten point at the skills/braind procedure), the
 # aliases are exactly what scripts/gen-aliases.sh writes, the agent
 # definition parses, and — when the muse CLI is present — every skill
 # validates with `muse skills validate`.
@@ -13,7 +13,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PASS=0 FAIL=0
-SKILLS=(create-brain create-skill attach detach learn relearn forget discover scheme)
+SKILLS=(create-brain create-skill attach detach learn relearn forget discover scheme decide)
 
 ok()  { printf '  ok  %s\n' "$*"; PASS=$((PASS + 1)); }
 fail(){ printf ' FAIL %s\n' "$*" >&2; FAIL=$((FAIL + 1)); }

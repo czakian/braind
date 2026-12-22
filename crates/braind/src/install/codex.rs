@@ -26,10 +26,11 @@ macro_rules! embed {
     ($($rel:literal),* $(,)?) => { [$(($rel, include_str!(concat!("../../../../clients/codex/", $rel)))),*] };
 }
 
-pub const PAYLOAD: [(&str, &str); 10] = embed![
+pub const PAYLOAD: [(&str, &str); 11] = embed![
     "skills/attach/SKILL.md",
     "skills/create-brain/SKILL.md",
     "skills/create-skill/SKILL.md",
+    "skills/decide/SKILL.md",
     "skills/detach/SKILL.md",
     "skills/discover/SKILL.md",
     "skills/forget/SKILL.md",

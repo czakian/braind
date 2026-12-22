@@ -17,14 +17,14 @@
 #   regression item 21 measures stage 1). The implicit-off knob
 #   (agents/openai.yaml policy.allow_implicit_invocation:false) exists but
 #   the "needs per-spelling dirs" half of the item-24 gate is unproven, so
-#   there is no gen-aliases.sh and skills/ holds exactly the nine.
+#   there is no gen-aliases.sh and skills/ holds exactly the ten.
 #
 # Exit nonzero on any failure.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PASS=0 FAIL=0
-SKILLS=(create-brain create-skill attach detach learn relearn forget discover scheme)
+SKILLS=(create-brain create-skill attach detach learn relearn forget discover scheme decide)
 
 ok()  { printf '  ok  %s\n' "$*"; PASS=$((PASS + 1)); }
 fail(){ printf ' FAIL %s\n' "$*" >&2; FAIL=$((FAIL + 1)); }
@@ -82,7 +82,7 @@ done
 
 dirs=("$ROOT"/skills/*/)
 if [[ ${#dirs[@]} -eq ${#SKILLS[@]} ]]; then
-  ok "skills/: exactly the nine (alias no-ship disposition)"
+  ok "skills/: exactly the ten (alias no-ship disposition)"
 else
   fail "skills/: ${#dirs[@]} dirs, expected ${#SKILLS[@]} (alias no-ship — see header)"
 fi

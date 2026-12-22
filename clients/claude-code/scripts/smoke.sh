@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # smoke.sh — sanity check for the braind Claude Code plugin.
 #
-# Static: bash -n on hook scripts, JSON manifests, the nine skill contracts
+# Static: bash -n on hook scripts, JSON manifests, the ten skill contracts
 # (frontmatter: name, description, allowed-tools), their aliases (exactly
 # what scripts/gen-aliases.sh writes), the agent definition.
 #
@@ -17,7 +17,7 @@ set -euo pipefail
 PLUGIN_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PASS=0
 FAIL=0
-SKILLS=(create-brain create-skill attach detach learn relearn forget discover scheme)
+SKILLS=(create-brain create-skill attach detach learn relearn forget discover scheme decide)
 
 ok()  { printf '  ok  %s\n' "$*"; PASS=$((PASS + 1)); }
 fail(){ printf ' FAIL %s\n' "$*" >&2; FAIL=$((FAIL + 1)); }
@@ -47,7 +47,7 @@ for field in name version description; do
 done
 
 echo
-echo "-- the nine skill contracts"
+echo "-- the ten skill contracts"
 # Frontmatter is parsed as YAML — what Claude Code does — so an unquoted
 # `: ` in a description fails here, not silently at load time.
 frontmatter() {

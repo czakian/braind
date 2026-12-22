@@ -53,15 +53,18 @@ name = "budget-off-by-one-tpm-boundary"
 file = "crates/brain-decide/src/budget_kernel.rs"
 find = "if tpm_used > tpm_cap || req_tokens > tpm_cap - tpm_used {"
 replace = "if tpm_used > tpm_cap || req_tokens >= tpm_cap - tpm_used {"
+expect_substring = "is not definitionally equal"
 
 [[negatives]]
 name = "triage-off-by-one-roi-downgrade"
 file = "crates/brain-verify/src/triage_kernel.rs"
 find = "if roi_bp < min_formal_roi_bp {"
 replace = "if roi_bp <= min_formal_roi_bp {"
+expect_substring = "unsolved goals"
 
 [[negatives]]
 name = "freshness-inverted-inputs-guard"
 file = "crates/brain-verify/src/freshness_kernel.rs"
 find = "if all_inputs_match {"
 replace = "if !all_inputs_match {"
+expect_substring = "Type mismatch"

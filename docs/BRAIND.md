@@ -48,7 +48,9 @@ Live `decide` and `verify` (`op: "triage"`) accept one `profile` (`"gemini"`,
 Providers preflight before reserving budget; OpenAI `gpt-6-luna` allows
 `1..=400` questions, `2..=10` rubric levels, `input_text`/`input_json`/`input_image`
 (up to `16,384` parts, no `document`). Outputs are probabilistic estimates —
-escalate on low confidence or divergence. Live calls need `~/.braind/gemini_api_key`
+escalate on low confidence, and check `unanimous_action` / `pair_consensus`
+for triage disagreement (`consensus_action` picks the stronger route when
+non-escalating routes diverge). Live calls need `~/.braind/gemini_api_key`
 /`GEMINI_API_KEY`, `~/.braind/openai_api_key`/`OPENAI_API_KEY`, or a local
 `openai_compat` model (`profile: "fixture"` is offline test data only; never
 commit keys or store them in records). Exact syntax lives in the ten skills

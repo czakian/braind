@@ -29,7 +29,7 @@ struct DecideArgs {
     blocks: Vec<brain_decide::InputBlock>,
     /// Closed-set questions keyed by caller-chosen IDs (1..=1000; OpenAI `gpt-6-luna` allows 1..=400 and 2..=10 rubric levels). Answers are probabilistic estimates; never treat them as formal proofs.
     questions: BTreeMap<String, brain_decide::DecisionQuestion>,
-    /// Optional serialization format override for structured blocks (`json`, `yaml`, or `toon`).
+    /// Optional serialization format override for structured blocks (`structured_xml` or `canonical_json`).
     #[serde(default)]
     render_format: Option<brain_decide::RenderFormat>,
 }

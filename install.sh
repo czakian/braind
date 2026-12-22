@@ -109,6 +109,7 @@ if [ "$CLIENT_ONLY" = 1 ]; then
   [ "$START" != 1 ] || { echo "install: --client-only cannot be combined with --start (no local daemon)" >&2; exit 2; }
   [ "$SEED" != 1 ] || { echo "install: --client-only cannot be combined with --seed (no local daemon)" >&2; exit 2; }
   [ "$LEAN4" != 1 ] || { echo "install: --client-only cannot be combined with --lean4 (use ./install.sh --lean4 standalone)" >&2; exit 2; }
+  [ "$CLIENT_SKILLS" != 1 ] || { echo "install: --client-only cannot be combined with --skills (no local daemon)" >&2; exit 2; }
   [ "$PORT_SET" = 0 ] || { echo "install: --client-only does not use --port; pass --remote http://<host>:<port>" >&2; exit 2; }
 fi
 if [ -n "$REMOTE_URL" ]; then
@@ -255,7 +256,7 @@ release_agents_lock() {
 # (--name braind-v1) registers under its own name.
 MUSE_BRAINS_NAME=brains
 [ "$NAME" = braind ] || MUSE_BRAINS_NAME="$NAME"
-muse_state() {  # muse_state <name> <envkey-or-empty> <command> [args...] -> absent|same|different|unknown
+muse_state() {  # muse_state <name> <envkey-or-empty> <expected-home-or-empty> <command> [args...] -> absent|same|different|unknown
   # `absent` is returned ONLY for a recognized successful list
   # response: a JSON object with no `error`, a `servers` list, and
   # every entry an object with a string `name`. A failed query, an
@@ -266,8 +267,8 @@ muse_state() {  # muse_state <name> <envkey-or-empty> <command> [args...] -> abs
   local out
   out="$(muse mcp list --user --json 2>/dev/null)" || { printf 'unknown\n'; return 0; }
   printf '%s' "$out" | python3 -c '
-import json, sys
-name, envkey, command, args = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+import json, os, sys
+name, envkey, expected_home, command, args = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:]
 allow_alt_shim = args == ["connect"]
 try:
     doc = json.load(sys.stdin)
@@ -279,18 +280,58 @@ servers = doc["servers"]
 for s in servers:
     if not isinstance(s, dict) or not isinstance(s.get("name"), str):
         print("unknown"); raise SystemExit
+
+def read_muse_settings_env(server_name, key):
+    cfg = os.path.join(os.environ.get("HOME", ""), ".config", "muse", "settings.json")
+    if not os.path.exists(cfg):
+        return ("missing", None)
+    try:
+        with open(cfg, "r", encoding="utf-8") as f:
+            sdoc = json.load(f)
+    except Exception:
+        return ("invalid", None)
+    if not isinstance(sdoc, dict):
+        return ("invalid", None)
+    if "mcpServers" in sdoc and not isinstance(sdoc["mcpServers"], dict):
+        return ("invalid", None)
+    ms = sdoc.get("mcpServers")
+    if not isinstance(ms, dict) or server_name not in ms:
+        return ("missing", None)
+    if not isinstance(ms[server_name], dict):
+        return ("invalid", None)
+    env = ms[server_name].get("env")
+    if not isinstance(env, dict) or key not in env or not isinstance(env[key], str):
+        return ("missing", None)
+    return ("ok", env[key])
+
 for s in servers:
     if s.get("name") == name:
-        got_args = s.get("args") or []
+        got_args = s.get("args")
+        if got_args is None:
+            got_args = []
+        if not isinstance(got_args, list) or not all(isinstance(x, str) for x in got_args):
+            print("different"); raise SystemExit
         args_ok = got_args == args or (allow_alt_shim and got_args == ["shim", "--harness", "muse"])
         disabled = s.get("disabled") is True or s.get("enabled") is False
         has_url = s.get("url") is not None or s.get("serverUrl") is not None
         env = s.get("env")
         same = (not disabled) and (not has_url) and s.get("command") == command and args_ok
-        if envkey:
-            same = same and isinstance(env, dict) and envkey in env
-        elif not args:
-            same = same and (env is None or (isinstance(env, dict) and not env))
+        if same and envkey:
+            if not isinstance(env, dict) or envkey not in env:
+                same = False
+            elif expected_home:
+                val = env.get(envkey)
+                if val == "[REDACTED]":
+                    st, real_val = read_muse_settings_env(name, envkey)
+                    if st == "invalid":
+                        print("unknown"); raise SystemExit
+                    same = st == "ok" and os.path.realpath(real_val) == os.path.realpath(expected_home)
+                elif isinstance(val, str):
+                    same = os.path.realpath(val) == os.path.realpath(expected_home)
+                else:
+                    same = False
+        elif same and not args:
+            same = (env is None or (isinstance(env, dict) and not env))
         print("same" if same else "different")
         raise SystemExit
 print("absent")
@@ -298,11 +339,13 @@ print("absent")
 }
 register_muse() {  # register_muse <name> <env-or-empty> <command> [args...]
   local name="$1" envkv="$2"; shift 2
+  local envkey="${envkv%%=*}" envval=""
+  [ -n "$envkv" ] && envval="${envkv#*=}"
   local add=(muse mcp add "$name" --user)
   [ -n "$envkv" ] && add+=(-e "$envkv")
   add+=(-- "$@")
   if [ "$DRY" = 1 ]; then echo "  would run: ${add[*]}"; return; fi
-  case "$(muse_state "$name" "${envkv%%=*}" "$@")" in
+  case "$(muse_state "$name" "$envkey" "$envval" "$@")" in
     same) say "muse: $name already registered" ;;
     absent) run "${add[@]}" ;;
     different)
@@ -310,7 +353,7 @@ register_muse() {  # register_muse <name> <env-or-empty> <command> [args...]
         run muse mcp remove "$name" --user
         run "${add[@]}"
       else
-        die "muse: an MCP server named $name already exists with a different command. Rerun with --replace to replace it."
+        die "muse: an MCP server named $name already exists with a different command or BRAIND_HOME. Rerun with --replace to replace it."
       fi ;;
     *)  # unknown: the query or its parse failed — never guess absent
       if [ "$REPLACE" = 1 ]; then
@@ -331,10 +374,10 @@ harness_config_path() {
   esac
 }
 
-harness_mcp_state() { # <harness> <cfg> <name> <cmd> <home-or-empty> <brains|lean4> -> absent|same|different|invalid
+harness_mcp_state() { # <harness> <cfg> <name> <cmd> <home-or-empty> <brains|lean4> <client-only:0|1> -> absent|same|different|invalid
   python3 - "$@" <<'PY'
 import json, os, sys
-harness, cfg, name, expected_cmd, expected_home, kind = sys.argv[1:7]
+harness, cfg, name, expected_cmd, expected_home, kind, client_only = sys.argv[1:8]
 if not os.path.exists(cfg):
     print("absent"); raise SystemExit
 try:
@@ -351,16 +394,16 @@ except Exception:
     print("invalid"); raise SystemExit
 if not isinstance(doc, dict):
     print("invalid"); raise SystemExit
-servers = doc.get(key)
-if servers is None:
+if key not in doc:
     print("absent"); raise SystemExit
+servers = doc[key]
 if not isinstance(servers, dict):
     print("invalid"); raise SystemExit
-row = servers.get(name)
-if row is None:
+if name not in servers:
     print("absent"); raise SystemExit
+row = servers[name]
 if not isinstance(row, dict):
-    print("different"); raise SystemExit
+    print("invalid"); raise SystemExit
 if row.get("disabled") is True or row.get("enabled") is False:
     print("different"); raise SystemExit
 if row.get("url") is not None or row.get("serverUrl") is not None:
@@ -373,9 +416,16 @@ if args is None:
 if not isinstance(args, list) or not all(isinstance(x, str) for x in args):
     print("different"); raise SystemExit
 if kind == "brains":
-    ok_args = args in (["shim", "--harness", harness], ["connect"])
+    if client_only == "1":
+        ok_args = args == ["shim", "--harness", harness]
+    else:
+        ok_args = args in (["shim", "--harness", harness], ["connect"])
     env = row.get("env")
-    ok_env = isinstance(env, dict) and env.get("BRAIND_HOME") == expected_home
+    ok_env = (
+        isinstance(env, dict)
+        and isinstance(env.get("BRAIND_HOME"), str)
+        and os.path.realpath(env["BRAIND_HOME"]) == os.path.realpath(expected_home)
+    )
     print("same" if ok_args and ok_env else "different")
 elif kind == "lean4":
     ok_args = len(args) == 0
@@ -420,7 +470,7 @@ register_harness() { # <harness> <name> <brains|lean4> <cmd> <home-or-empty> [ar
       ;;
   esac
   if [ "$DRY" = 1 ]; then echo "  would run: ${add[*]}"; return; fi
-  case "$(harness_mcp_state "$harness" "$cfg" "$name" "$cmd" "$env_home" "$kind")" in
+  case "$(harness_mcp_state "$harness" "$cfg" "$name" "$cmd" "$env_home" "$kind" "$CLIENT_ONLY")" in
     same) say "$harness: $name already registered" ;;
     absent) run "${add[@]}" ;;
     different)
@@ -433,6 +483,210 @@ register_harness() { # <harness> <name> <brains|lean4> <cmd> <home-or-empty> [ar
     *)
       die "$harness: cannot parse MCP config at $cfg; fix it before registering $name" ;;
   esac
+}
+
+CLIENT_DIGESTS="$HOME/.local/share/braind/client-digests.json"
+client_file_pairs() {
+  # Emits tab-separated "<src>\t<dst>" pairs for managed client files.
+  local src_agent="$REPO_ROOT/clients/claude-code/agents/braind-agent.md"
+  [ -f "$src_agent" ] && printf '%s\t%s\n' "$src_agent" "$HOME/.claude/agents/braind-agent.md"
+  if [ -d "$REPO_ROOT/clients/agy/skills" ]; then
+    local d s f rel
+    for d in "$REPO_ROOT/clients/agy/skills"/*/; do
+      [ -f "$d/SKILL.md" ] || continue
+      s="$(basename "$d")"
+      while IFS= read -r f; do
+        rel="${f#"$d"}"
+        printf '%s\t%s\n' "$f" "$HOME/.gemini/config/skills/$s/$rel"
+      done < <(find "$d" -type f | sort)
+    done
+  fi
+  if [ -d "$REPO_ROOT/clients/muse/skills" ] && command -v muse >/dev/null 2>&1; then
+    local d s f rel
+    for d in "$REPO_ROOT/clients/muse/skills"/*/; do
+      [ -f "$d/SKILL.md" ] || continue
+      s="$(basename "$d")"
+      while IFS= read -r f; do
+        rel="${f#"$d"}"
+        printf '%s\t%s\n' "$f" "$HOME/.config/muse/skills/$s/$rel"
+      done < <(find "$d" -type f | sort)
+    done
+  fi
+}
+
+check_client_file_conflicts() { # <replace:0|1> <backup:0|1> -> nonzero on conflict
+  local replace_flag="$1" backup_flag="$2"
+  local check_codex=0
+  if [ "$backup_flag" = 0 ] && command -v codex >/dev/null 2>&1; then
+    check_codex=1
+  fi
+  client_file_pairs | python3 -c '
+import hashlib, json, os, shutil, sys
+digests_path, replace_s, backup_s, repo_root, check_codex_s = sys.argv[1:6]
+replace = replace_s == "1"
+do_backup = backup_s == "1"
+check_codex = check_codex_s == "1"
+home_root = os.path.realpath(os.environ.get("HOME", ""))
+def sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+def ancestor_problem(dst, stop_root):
+    cur = os.path.dirname(dst)
+    stop_abs = os.path.abspath(stop_root) if stop_root else "/"
+    while cur and os.path.abspath(cur) != stop_abs:
+        if os.path.lexists(cur):
+            if os.path.islink(cur):
+                return f"{cur} (symlinked ancestor directory)"
+            if not os.path.isdir(cur):
+                return f"{cur} (non-directory ancestor)"
+        nxt = os.path.dirname(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return None
+digests = {}
+if os.path.isfile(digests_path):
+    try:
+        loaded = json.load(open(digests_path, "r", encoding="utf-8"))
+        if isinstance(loaded, dict):
+            digests = {k: v for k, v in loaded.items() if isinstance(k, str) and isinstance(v, str)}
+    except Exception:
+        pass
+conflicts = []
+for raw in sys.stdin:
+    raw = raw.rstrip("\n")
+    if not raw:
+        continue
+    src, dst = raw.split("\t", 1)
+    anc = ancestor_problem(dst, home_root)
+    if anc:
+        conflicts.append(anc)
+        continue
+    if not os.path.lexists(dst):
+        continue
+    if os.path.isdir(dst) and not os.path.islink(dst):
+        conflicts.append(f"{dst} (directory at file destination)")
+        continue
+    if os.path.islink(dst) or not os.path.isfile(dst):
+        if not replace:
+            conflicts.append(f"{dst} (non-regular file or symlink)")
+        elif do_backup and os.path.islink(dst):
+            os.unlink(dst)
+        continue
+    cur_sha = sha(dst)
+    src_sha = sha(src)
+    if cur_sha == src_sha or digests.get(dst) == cur_sha:
+        continue
+    if not replace:
+        conflicts.append(f"{dst} (unmanaged or locally edited)")
+    elif do_backup:
+        bak = dst + ".bak-braind"
+        if not os.path.lexists(bak):
+            shutil.copy2(dst, bak)
+if check_codex:
+    codex_home = os.environ.get("CODEX_HOME") or os.path.join(os.environ.get("HOME", ""), ".codex")
+    codex_manifest = {}
+    manifest_path = os.path.join(codex_home, ".braind-codex-manifest.json")
+    if os.path.isfile(manifest_path):
+        try:
+            loaded_m = json.load(open(manifest_path, "r", encoding="utf-8"))
+            if isinstance(loaded_m, dict) and isinstance(loaded_m.get("files"), dict):
+                codex_manifest = {k: v for k, v in loaded_m["files"].items() if isinstance(k, str) and isinstance(v, str)}
+        except Exception:
+            pass
+    codex_src = os.path.join(repo_root, "clients", "codex")
+    codex_rels = [
+        "skills/attach/SKILL.md",
+        "skills/create-brain/SKILL.md",
+        "skills/create-skill/SKILL.md",
+        "skills/decide/SKILL.md",
+        "skills/detach/SKILL.md",
+        "skills/discover/SKILL.md",
+        "skills/forget/SKILL.md",
+        "skills/learn/SKILL.md",
+        "skills/relearn/SKILL.md",
+        "skills/scheme/SKILL.md",
+        "agents/braind-agent.toml",
+    ]
+    for rel in codex_rels:
+        src = os.path.join(codex_src, rel)
+        if not os.path.isfile(src):
+            continue
+        dst = os.path.join(codex_home, rel)
+        anc = ancestor_problem(dst, codex_home)
+        if anc:
+            conflicts.append(anc)
+            continue
+        if not os.path.lexists(dst):
+            continue
+        if os.path.isdir(dst) and not os.path.islink(dst):
+            conflicts.append(f"{dst} (directory at file destination)")
+            continue
+        if os.path.islink(dst) or not os.path.isfile(dst):
+            if not replace:
+                conflicts.append(f"{dst} (non-regular file or symlink)")
+            continue
+        cur_sha = sha(dst)
+        src_sha = sha(src)
+        if cur_sha == src_sha or codex_manifest.get(rel) == cur_sha:
+            continue
+        if not replace:
+            conflicts.append(f"{dst} (unmanaged or locally edited)")
+if conflicts:
+    print("install: refusing to overwrite unmanaged or edited client files (rerun with --replace to back up and replace):", file=sys.stderr)
+    for c in conflicts[:10]:
+        print(f"  {c}", file=sys.stderr)
+    if len(conflicts) > 10:
+        print(f"  ... and {len(conflicts) - 10} more", file=sys.stderr)
+    raise SystemExit(1)
+' "$CLIENT_DIGESTS" "$replace_flag" "$backup_flag" "$REPO_ROOT" "$check_codex"
+}
+
+record_client_digests() {
+  client_file_pairs | python3 -c '
+import hashlib, json, os, sys, tempfile
+digests_path = sys.argv[1]
+def sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+digests = {}
+if os.path.isfile(digests_path):
+    try:
+        loaded = json.load(open(digests_path, "r", encoding="utf-8"))
+        if isinstance(loaded, dict):
+            digests = {k: v for k, v in loaded.items() if isinstance(k, str) and isinstance(v, str)}
+    except Exception:
+        pass
+for raw in sys.stdin:
+    raw = raw.rstrip("\n")
+    if not raw:
+        continue
+    _src, dst = raw.split("\t", 1)
+    if os.path.isfile(dst) and not os.path.islink(dst):
+        digests[dst] = sha(dst)
+parent = os.path.dirname(digests_path)
+os.makedirs(parent, exist_ok=True)
+fd, tmp = tempfile.mkstemp(dir=parent, prefix=".client-digests-", suffix=".tmp")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(digests, f, indent=2, sort_keys=True)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, digests_path)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+' "$CLIENT_DIGESTS"
 }
 
 detect_mcp_harnesses() { # prints comma-separated subset of claude,codex,agy
@@ -516,27 +770,71 @@ MUSE_BRAINS_CMD=("$BIN/$NAME" connect)
 if [ "$CLIENT_ONLY" = 1 ]; then
   MUSE_BRAINS_CMD=("$BIN/$NAME" shim --harness muse)
 fi
+LEAN4_CLIS_OK=1
+MISSING_LEAN_CLIS=""
+for _cli in codex agy claude muse; do
+  command -v "$_cli" >/dev/null 2>&1 || { LEAN4_CLIS_OK=0; MISSING_LEAN_CLIS="${MISSING_LEAN_CLIS:+$MISSING_LEAN_CLIS }$_cli"; }
+done
+LEAN4_WILL_INSTALL=0
+if [ "$LEAN4_RUN" = 1 ] && [ -f "$REPO_ROOT/clients/lean4/Cargo.toml" ]; then
+  if [ "$LEAN4_CLIS_OK" = 1 ]; then
+    LEAN4_WILL_INSTALL=1
+  elif [ "$LEAN4" = 1 ]; then
+    die "lean4 setup requires all four CLIs on PATH (missing: $MISSING_LEAN_CLIS); rerun with --no-lean4 to skip"
+  fi
+fi
+LEAN4_WILL_REGISTER=0
+if [ "$MCP_REGISTER" = 1 ] && [ "$NAME" = braind ] && { [ -x "$LEAN_BEAM_BIN" ] || [ "$LEAN4_WILL_INSTALL" = 1 ]; }; then
+  LEAN4_WILL_REGISTER=1
+fi
 if [ "$MCP_REGISTER" = 1 ] && [ "$DRY" = 0 ] && command -v muse >/dev/null && [ "$REPLACE" = 0 ]; then
   # Anything but a proven absent/same stops the run here: `different` is
   # a known conflict, `unknown` (query or parse failure) might hide one.
-  case "$(muse_state "$MUSE_BRAINS_NAME" BRAIND_HOME "${MUSE_BRAINS_CMD[@]}")" in
+  case "$(muse_state "$MUSE_BRAINS_NAME" BRAIND_HOME "$HOME_DIR" "${MUSE_BRAINS_CMD[@]}")" in
     absent|same) ;;
-    different) die "muse: an MCP server named $MUSE_BRAINS_NAME already exists with a different command. Rerun with --replace to replace it." ;;
+    different) die "muse: an MCP server named $MUSE_BRAINS_NAME already exists with a different command or BRAIND_HOME. Rerun with --replace to replace it." ;;
     *) die "muse: cannot determine whether an MCP server named $MUSE_BRAINS_NAME is already registered (the muse query failed or its output did not parse); nothing has been changed yet. Fix the muse CLI, or rerun with --replace to replace any such entry." ;;
   esac
-  if [ "$NAME" = braind ] && [ -x "$LEAN_BEAM_BIN" ]; then
-    case "$(muse_state lean4 "" "$LEAN_BEAM_BIN")" in
+  if [ "$LEAN4_WILL_REGISTER" = 1 ]; then
+    case "$(muse_state lean4 "" "" "$LEAN_BEAM_BIN")" in
       absent|same) ;;
       different) die "muse: an MCP server named lean4 already exists with a different command. Rerun with --replace to replace it." ;;
       *) die "muse: cannot determine whether an MCP server named lean4 is already registered (the muse query failed or its output did not parse); nothing has been changed yet. Fix the muse CLI, or rerun with --replace to replace any such entry." ;;
     esac
   fi
   if command -v uvx >/dev/null; then
-    case "$(muse_state serena "" uvx --from git+https://github.com/oraios/serena serena start-mcp-server)" in
+    case "$(muse_state serena "" "" uvx --from git+https://github.com/oraios/serena serena start-mcp-server)" in
       absent|same) ;;
       different) die "muse: an MCP server named serena already exists with a different command. Rerun with --replace to replace it." ;;
       *) die "muse: cannot determine whether an MCP server named serena is already registered (the muse query failed or its output did not parse); nothing has been changed yet. Fix the muse CLI, or rerun with --replace to replace any such entry." ;;
     esac
+  fi
+fi
+if [ "$SKILLS_RUN" = 1 ] && [ "$DRY" = 0 ]; then
+  if [ "$START_RUN" = 0 ] && [ "$CLIENT_SKILLS" = 1 ] && command -v codex >/dev/null; then
+    curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1 \
+      || die "codex skill install requires a running daemon at http://127.0.0.1:$PORT (drop --no-start, or pass --no-skills)"
+  fi
+  check_client_file_conflicts "$REPLACE" 0 || exit 1
+  if [ "$LEAN4_WILL_INSTALL" = 1 ]; then
+    _lean_target="$HOME/.local/share/braind/lean4/skill"
+    _hub_skill="$HOME/.agents/skills/lean4"
+    for _pair in \
+      "$_hub_skill:$_lean_target" \
+      "$HOME/.codex/skills/lean4:$_hub_skill" \
+      "$HOME/.gemini/config/skills/lean4:$_hub_skill" \
+      "$HOME/.claude/skills/lean4:$_hub_skill" \
+      "$HOME/.config/muse/skills/lean4:$_hub_skill"; do
+      _lp="${_pair%%:*}"; _lt="${_pair#*:}"
+      if [ -d "$_lp" ] && [ ! -L "$_lp" ]; then
+        die "refusing to replace directory at lean4 skill path $_lp; move it aside or rerun with --no-skills"
+      fi
+      if [ "$REPLACE" = 0 ] && { [ -e "$_lp" ] || [ -L "$_lp" ]; }; then
+        if [ ! -L "$_lp" ] || [ "$(readlink "$_lp")" != "$_lt" ]; then
+          die "unmanaged lean4 skill at $_lp (expected symlink -> $_lt); resolve it, pass --replace, or rerun with --no-skills"
+        fi
+      fi
+    done
   fi
 fi
 
@@ -562,13 +860,13 @@ if [ "$MCP_REGISTER" = 1 ]; then
       [ -n "$_h" ] || continue
       command -v "$_h" >/dev/null || continue
       _cfg="$(harness_config_path "$_h")"
-      case "$(harness_mcp_state "$_h" "$_cfg" "$MUSE_BRAINS_NAME" "$BIN/$NAME" "$HOME_DIR" brains)" in
+      case "$(harness_mcp_state "$_h" "$_cfg" "$MUSE_BRAINS_NAME" "$BIN/$NAME" "$HOME_DIR" brains "$CLIENT_ONLY")" in
         absent|same) ;;
         different) release_agents_lock; die "$_h: an MCP server named $MUSE_BRAINS_NAME already exists in $_cfg with a different command/config. Rerun with --replace to replace it." ;;
         *) release_agents_lock; die "$_h: cannot parse MCP config at $_cfg; nothing has been changed yet." ;;
       esac
-      if [ "$NAME" = braind ] && [ -x "$LEAN_BEAM_BIN" ]; then
-        case "$(harness_mcp_state "$_h" "$_cfg" lean4 "$LEAN_BEAM_BIN" "" lean4)" in
+      if [ "$LEAN4_WILL_REGISTER" = 1 ]; then
+        case "$(harness_mcp_state "$_h" "$_cfg" lean4 "$LEAN_BEAM_BIN" "" lean4 "$CLIENT_ONLY")" in
           absent|same) ;;
           different) release_agents_lock; die "$_h: an MCP server named lean4 already exists in $_cfg with a different command/config. Rerun with --replace to replace it." ;;
           *) release_agents_lock; die "$_h: cannot parse MCP config at $_cfg; nothing has been changed yet." ;;
@@ -732,26 +1030,24 @@ fi
 
 # --- Lean 4 / Charon / Aeneas / lean-beam-mcp (default-on for real user session) ---
 if [ "$LEAN4_RUN" = 1 ] && [ -f "$REPO_ROOT/clients/lean4/Cargo.toml" ]; then
-  missing_lean_clis=""
-  for _cli in codex agy claude muse; do
-    command -v "$_cli" >/dev/null 2>&1 || missing_lean_clis="${missing_lean_clis:+$missing_lean_clis }$_cli"
-  done
-  if [ -n "$missing_lean_clis" ]; then
-    if [ "$LEAN4" = 1 ]; then
-      die "lean4 setup requires all four CLIs on PATH (missing: $missing_lean_clis); rerun with --no-lean4 to skip"
-    fi
-    say "lean4: skipping automatic setup (missing CLI(s): $missing_lean_clis); run ./install.sh --lean4 once installed"
-  elif [ "$DRY" = 1 ]; then
-    echo "  would run: clients/lean4 --install"
+  if [ "$LEAN4_CLIS_OK" = 0 ]; then
+    say "lean4: skipping automatic setup (missing CLI(s): $MISSING_LEAN_CLIS); run ./install.sh --lean4 once installed"
   else
-    say "checking/installing Lean 4.36, Charon, Aeneas, lean-beam-mcp, and lean4 skill"
-    (
-      lean_build="$(mktemp -d "${TMPDIR:-/var/tmp}/braind-lean4.XXXXXXXX")"
-      trap 'rm -rf -- "$lean_build"' EXIT
-      export PATH="$HOME/.local/bin:$PATH" TMPDIR="$lean_build"
-      CARGO_PROFILE_DEV_DEBUG=0 CARGO_TARGET_DIR="$lean_build" \
-        cargo run --quiet --locked --manifest-path "$REPO_ROOT/clients/lean4/Cargo.toml" -- --install
-    )
+    lean_child_args=(--install --no-mcp)
+    [ "$SKILLS_RUN" = 0 ] && lean_child_args+=(--no-skills)
+    [ "$REPLACE" = 1 ] && lean_child_args+=(--replace)
+    if [ "$DRY" = 1 ]; then
+      echo "  would run: clients/lean4 ${lean_child_args[*]}"
+    else
+      say "checking/installing Lean 4.36, Charon, Aeneas, and lean-beam-mcp"
+      (
+        lean_build="$(mktemp -d "${TMPDIR:-/var/tmp}/braind-lean4.XXXXXXXX")"
+        trap 'rm -rf -- "$lean_build"' EXIT
+        export PATH="$HOME/.local/bin:$PATH" TMPDIR="$lean_build"
+        CARGO_PROFILE_DEV_DEBUG=0 CARGO_TARGET_DIR="$lean_build" \
+          cargo run --quiet --locked --manifest-path "$REPO_ROOT/clients/lean4/Cargo.toml" -- "${lean_child_args[@]}"
+      )
+    fi
   fi
 fi
 
@@ -768,7 +1064,7 @@ REGISTERED_HARNESSES=""
 if [ "$MCP_REGISTER" = 1 ]; then
   if command -v muse >/dev/null; then
     register_muse "$MUSE_BRAINS_NAME" "BRAIND_HOME=$HOME_DIR" "${MUSE_BRAINS_CMD[@]}"
-    if [ "$NAME" = braind ] && { [ -x "$LEAN_BEAM_BIN" ] || { [ "$DRY" = 1 ] && [ "$LEAN4_RUN" = 1 ]; }; }; then
+    if [ "$LEAN4_WILL_REGISTER" = 1 ] && { [ -x "$LEAN_BEAM_BIN" ] || [ "$DRY" = 1 ]; }; then
       register_muse lean4 "" "$LEAN_BEAM_BIN"
     fi
     if command -v uvx >/dev/null; then
@@ -789,7 +1085,7 @@ if [ "$MCP_REGISTER" = 1 ]; then
         continue
       fi
       register_harness "$_h" "$MUSE_BRAINS_NAME" brains "$BIN/$NAME" "$HOME_DIR" shim --harness "$_h"
-      if [ "$NAME" = braind ] && { [ -x "$LEAN_BEAM_BIN" ] || { [ "$DRY" = 1 ] && [ "$LEAN4_RUN" = 1 ]; }; }; then
+      if [ "$LEAN4_WILL_REGISTER" = 1 ] && { [ -x "$LEAN_BEAM_BIN" ] || [ "$DRY" = 1 ]; }; then
         register_harness "$_h" lean4 lean4 "$LEAN_BEAM_BIN" ""
       fi
       REGISTERED_HARNESSES="${REGISTERED_HARNESSES:+$REGISTERED_HARNESSES,}$_h"
@@ -799,11 +1095,23 @@ fi
 
 # --- Client skills & agent definitions (default-on for real user session) ---
 if [ "$SKILLS_RUN" = 1 ]; then
+  if [ "$DRY" = 0 ] && [ "$REPLACE" = 1 ]; then
+    check_client_file_conflicts 1 1 || exit 1
+  fi
   if [ -x "$REPO_ROOT/clients/agy/install.sh" ]; then
     if [ "$DRY" = 1 ]; then "$REPO_ROOT/clients/agy/install.sh" --dry-run; else "$REPO_ROOT/clients/agy/install.sh"; fi
   fi
   if command -v codex >/dev/null; then
-    run env BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" install codex
+    if [ "$DRY" = 1 ] || curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then
+      run env BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" install ops-init
+      codex_args=(install codex)
+      [ "$REPLACE" = 1 ] && codex_args+=(--force)
+      run env BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" "${codex_args[@]}"
+    elif [ "$CLIENT_SKILLS" = 1 ]; then
+      die "codex skill install requires a running daemon at http://127.0.0.1:$PORT (drop --no-start, or pass --no-skills)"
+    else
+      say "codex: daemon not running at http://127.0.0.1:$PORT — skipping recorded codex install (start daemon and run: BRAIND_HOME=$HOME_DIR $BIN/$NAME install ops-init && BRAIND_HOME=$HOME_DIR $BIN/$NAME install codex)"
+    fi
   fi
   if [ -x "$REPO_ROOT/clients/muse/install.sh" ] && command -v muse >/dev/null; then
     if [ "$DRY" = 1 ]; then "$REPO_ROOT/clients/muse/install.sh" --dry-run; else "$REPO_ROOT/clients/muse/install.sh"; fi
@@ -811,6 +1119,9 @@ if [ "$SKILLS_RUN" = 1 ]; then
   if [ -f "$REPO_ROOT/clients/claude-code/agents/braind-agent.md" ]; then
     run mkdir -p "$HOME/.claude/agents"
     run install -m644 "$REPO_ROOT/clients/claude-code/agents/braind-agent.md" "$HOME/.claude/agents/braind-agent.md"
+  fi
+  if [ "$DRY" = 0 ]; then
+    record_client_digests
   fi
 else
   command -v muse >/dev/null && say "muse: install the Muse skills with clients/muse/install.sh (rerun it after pulling skill changes)"

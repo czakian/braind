@@ -1437,19 +1437,23 @@ async fn mcp_initialize_and_tools_list_advertise_proving_guidance_and_caveats() 
     assert_eq!(http_json["result"]["instructions"], expected);
 
     // 2. Stdio `shim` `initialize` carries the exact same `result.instructions`.
-    let mut sc = braind::shim::ShimClient::new(
-        "http://127.0.0.1:1".into(),
-        braind::shim::ShimLabels::default(),
-    );
-    let input = format!("{init_body}\n");
-    let mut out = Vec::new();
-    braind::shim::shim(&mut sc, std::io::Cursor::new(input.into_bytes()), &mut out)
-        .await
-        .unwrap();
-    let shim_json: Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(shim_json["result"]["instructions"], expected);
+    #[cfg(feature = "grpc")]
+    {
+        let mut sc = braind::shim::ShimClient::new(
+            "http://127.0.0.1:1".into(),
+            braind::shim::ShimLabels::default(),
+        );
+        let input = format!("{init_body}\n");
+        let mut out = Vec::new();
+        braind::shim::shim(&mut sc, std::io::Cursor::new(input.into_bytes()), &mut out)
+            .await
+            .unwrap();
+        let shim_json: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(shim_json["result"]["instructions"], expected);
+    }
 
-    // 3. `tools/list` descriptions for `decide` and `verify` carry usage + caveats.
+    // 3. `tools/list` descriptions for `decide` and `verify` carry usage + caveats
+    //    and match the actual serialized enums/fields.
     let tools = braind::tools::schemas();
     let arr = tools.as_array().unwrap();
     let decide = arr.iter().find(|t| t["name"] == "decide").unwrap();
@@ -1457,10 +1461,22 @@ async fn mcp_initialize_and_tools_list_advertise_proving_guidance_and_caveats() 
     for needle in ["probabilistic", "fixture", "GEMINI_API_KEY", "OPENAI_API_KEY", "comparisons"] {
         assert!(d_desc.contains(needle), "decide desc missing {needle}: {d_desc}");
     }
+    let rf_desc = decide["inputSchema"]["properties"]["render_format"]["description"]
+        .as_str()
+        .unwrap();
+    for fmt in ["structured_xml", "canonical_json"] {
+        assert!(rf_desc.contains(fmt), "render_format desc missing {fmt}: {rf_desc}");
+    }
+    assert!(
+        !rf_desc.contains("yaml") && !rf_desc.contains("toon"),
+        "render_format desc advertises unsupported format: {rf_desc}"
+    );
     let verify = arr.iter().find(|t| t["name"] == "verify").unwrap();
     let v_desc = verify["description"].as_str().unwrap();
     for needle in [
         "VERIFY_RUBRIC_V1",
+        "unanimous_action",
+        "pair_consensus",
         "proof_evidence_refs",
         "index.json",
         "allow_remote",

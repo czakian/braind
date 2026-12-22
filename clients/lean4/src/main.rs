@@ -70,14 +70,27 @@ fn registered(config: &Path, expected: &Path) -> Result<bool> {
 }
 
 fn main() -> Result<()> {
-    let mode = env::args().nth(1).unwrap_or_else(|| "--install".into());
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut mode: Option<String> = None;
+    let mut no_mcp = false;
+    let mut no_skills = false;
+    let mut replace = false;
+    for arg in &args {
+        match arg.as_str() {
+            "--check" | "--install" | "--dry-run" | "--verify-braind" => {
+                ensure!(mode.is_none(), "multiple mode flags supplied");
+                mode = Some(arg.clone());
+            }
+            "--no-mcp" => no_mcp = true,
+            "--no-skills" => no_skills = true,
+            "--replace" => replace = true,
+            other => bail!("unknown flag {other}; use --check, --install [--no-mcp] [--no-skills] [--replace], --dry-run or --verify-braind"),
+        }
+    }
+    let mode = mode.unwrap_or_else(|| "--install".into());
     ensure!(
-        env::args().len() <= 2
-            && matches!(
-                mode.as_str(),
-                "--check" | "--install" | "--dry-run" | "--verify-braind"
-            ),
-        "use --check, --install, --dry-run or --verify-braind"
+        mode == "--install" || (!no_mcp && !no_skills && !replace),
+        "--no-mcp, --no-skills and --replace are only valid with --install"
     );
     let home = PathBuf::from(env::var_os("HOME").context("HOME required")?);
     ensure!(home.is_absolute(), "HOME must be absolute");
@@ -87,22 +100,30 @@ fn main() -> Result<()> {
         return verify::verify(&data);
     }
     let skill = home.join(".agents/skills/lean4");
-    let mut links = vec![(skill.clone(), data.join("skill"))];
+    let mut links = Vec::new();
+    if !no_skills {
+        links.push((skill.clone(), data.join("skill")));
+    }
     for (client, config, dir) in CLIENTS {
-        let installed = registered(&home.join(config), &beam)?;
-        println!(
-            "{client} lean4 {}",
-            if installed { "registered" } else { "absent" }
-        );
-        links.push((home.join(dir).join("lean4"), skill.clone()));
+        if !no_mcp {
+            let installed = registered(&home.join(config), &beam)?;
+            println!(
+                "{client} lean4 {}",
+                if installed { "registered" } else { "absent" }
+            );
+        }
+        if !no_skills {
+            links.push((home.join(dir).join("lean4"), skill.clone()));
+        }
     }
     for (path, target) in &links {
-        if fs::symlink_metadata(path).is_ok() {
-            ensure!(
-                fs::read_link(path).ok().as_ref() == Some(target),
-                "unmanaged skill {}",
-                path.display()
-            );
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                bail!("refusing to replace directory {}", path.display());
+            }
+            if fs::read_link(path).ok().as_ref() != Some(target) && !replace {
+                bail!("unmanaged skill {}", path.display());
+            }
         }
     }
     if mode == "--dry-run" {
@@ -111,21 +132,42 @@ fn main() -> Result<()> {
     }
     let tmp = tempfile::tempdir()?;
     if mode == "--install" {
-        for (client, _, _) in CLIENTS {
-            run(Command::new(client).arg("--version"))?;
+        if !no_mcp || !no_skills {
+            for (client, _, _) in CLIENTS {
+                run(Command::new(client).arg("--version"))?;
+            }
         }
         setup::install(&home, &data, tmp.path())?;
-        fs::create_dir_all(data.join("skill"))?;
-        fs::write(data.join("skill/SKILL.md"), include_str!("../SKILL.md"))?;
+        if !no_skills {
+            fs::create_dir_all(data.join("skill"))?;
+            fs::write(data.join("skill/SKILL.md"), include_str!("../SKILL.md"))?;
+            for (path, target) in links {
+                fs::create_dir_all(path.parent().unwrap())?;
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) => {
+                        if fs::read_link(&path).ok().as_ref() == Some(&target) {
+                            continue;
+                        }
+                        ensure!(replace, "unmanaged skill {}", path.display());
+                        if meta.is_dir() && !meta.file_type().is_symlink() {
+                            bail!("refusing to replace directory {}", path.display());
+                        }
+                        if !meta.file_type().is_symlink() {
+                            let bak = PathBuf::from(format!("{}.bak-braind", path.display()));
+                            if fs::symlink_metadata(&bak).is_err() {
+                                fs::copy(&path, &bak)?;
+                            }
+                        }
+                        fs::remove_file(&path)?;
+                        symlink(target, path)?;
+                    }
+                    Err(_) => symlink(target, path)?,
+                }
+            }
+        }
         fs::create_dir_all(data.join("example"))?;
         for (name, bytes) in smoke::EXAMPLE {
             fs::write(data.join("example").join(name), bytes)?
-        }
-        for (path, target) in links {
-            fs::create_dir_all(path.parent().unwrap())?;
-            if fs::symlink_metadata(&path).is_err() {
-                symlink(target, path)?;
-            }
         }
     }
     for (name, bytes) in smoke::EXAMPLE {
@@ -140,27 +182,37 @@ fn main() -> Result<()> {
         fs::write(data.join("b89ab1e/.cache-ready"), "within_spec\n")?;
     }
     for (client, config, dir) in CLIENTS {
-        let path = home.join(config);
-        if !registered(&path, &beam)? && mode == "--install" {
-            let mut cmd = Command::new(client);
-            cmd.args(["mcp", "add"]);
-            match client {
-                "codex" => cmd.args(["lean4", "--"]),
-                "agy" => cmd.arg("lean4"),
-                "claude" => cmd.args(["-s", "user", "lean4", "--"]),
-                "muse" => cmd.args(["lean4", "--user", "--"]),
-                _ => bail!("unsupported client"),
-            };
-            run(cmd.arg(&beam))?;
+        if !no_mcp {
+            let path = home.join(config);
+            if !registered(&path, &beam)? && mode == "--install" {
+                let mut cmd = Command::new(client);
+                cmd.args(["mcp", "add"]);
+                match client {
+                    "codex" => cmd.args(["lean4", "--"]),
+                    "agy" => cmd.arg("lean4"),
+                    "claude" => cmd.args(["-s", "user", "lean4", "--"]),
+                    "muse" => cmd.args(["lean4", "--user", "--"]),
+                    _ => bail!("unsupported client"),
+                };
+                run(cmd.arg(&beam))?;
+            }
+            ensure!(registered(&path, &beam)?, "{client} registration missing");
         }
-        ensure!(registered(&path, &beam)?, "{client} registration missing");
-        ensure!(
-            fs::read_to_string(home.join(dir).join("lean4/SKILL.md"))?
-                == include_str!("../SKILL.md"),
-            "{client} skill missing or stale"
-        );
-        smoke::mcp(client, &beam, tmp.path()).with_context(|| format!("{client} failed"))?;
-        println!("{client} configuration, skill and Beam proof check passed");
+        if !no_skills {
+            ensure!(
+                fs::read_to_string(home.join(dir).join("lean4/SKILL.md"))?
+                    == include_str!("../SKILL.md"),
+                "{client} skill missing or stale"
+            );
+        }
+        if !no_mcp {
+            smoke::mcp(client, &beam, tmp.path()).with_context(|| format!("{client} failed"))?;
+            println!("{client} configuration, skill and Beam proof check passed");
+        }
+    }
+    if no_mcp {
+        smoke::mcp("tools", &beam, tmp.path()).context("lean-beam-mcp check failed")?;
+        println!("lean4 tools and Beam proof check passed");
     }
     Ok(())
 }

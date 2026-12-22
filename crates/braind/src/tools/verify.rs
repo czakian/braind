@@ -23,7 +23,7 @@ const PROOF_SHA_PREFIX_LEN: usize = 12;
 pub(super) fn tools() -> Vec<Tool> {
     vec![tool!(
         "verify",
-        "Lean 4 / Aeneas verification ops: `status` -> `triage` -> `replay` -> `freshness`. `triage` runs probabilistic `VERIFY_RUBRIC_V1` routing (advisory only, never a proof; escalates on low confidence or cross-model divergence; live calls need an API key or local `openai_compat` model, `\"fixture\"` is offline test data only). `replay` executes `verify.toml` + negative-control mutants in a disposable scratch dir (commit `verify.toml`, `lean-toolchain`, handwritten `.lean`, `index.json`, and mutants; never `.llbc`/Aeneas `.lean`/`.olean`) and returns `proof_evidence_refs` for `learn`/`relearn` (`type: \"proof\"`). `freshness` checks proof receipts only (not triage receipts). Proofs cover only stated Lean theorems/extracted kernels under standard axioms — check `index.json`, opaque calls, I/O, and quantization separately. `status`, `replay`, and `freshness` are local-only and refuse when `[grpc] allow_remote = true`.",
+        "Lean 4 / Aeneas verification ops: `status` -> `triage` -> `replay` -> `freshness`. `triage` runs probabilistic `VERIFY_RUBRIC_V1` routing (advisory only, never a proof; missing evidence or low confidence escalates, while divergent non-escalating routes select the stronger route in `consensus_action` — inspect `unanimous_action` and optional `pair_consensus` for disagreement and review manually; live calls need an API key or local `openai_compat` model, `\"fixture\"` is offline test data only). `replay` executes `verify.toml` + negative-control mutants in a disposable scratch dir (commit `verify.toml`, `lean-toolchain`, handwritten `.lean`, `index.json`, and mutants; never `.llbc`/Aeneas `.lean`/`.olean`) and returns `proof_evidence_refs` for `learn`/`relearn` (`type: \"proof\"`). `freshness` checks proof receipts only (not triage receipts). Proofs cover only stated Lean theorems/extracted kernels under standard axioms — check `index.json`, opaque calls, I/O, and quantization separately. `status`, `replay`, and `freshness` are local-only and refuse when `[grpc] allow_remote = true`.",
         VerifyArgs,
         verify
     )]
@@ -34,7 +34,7 @@ pub(super) fn tools() -> Vec<Tool> {
 enum VerifyOp {
     /// Inspect local pinned Lean 4 / Lake / Charon / Aeneas toolchain status (local-only).
     Status,
-    /// Classify a VerificationBundle with VERIFY_RUBRIC_V1 and the triage kernel (advisory routing only; escalates on low confidence or disagreement; never a proof).
+    /// Classify a VerificationBundle with VERIFY_RUBRIC_V1 and the triage kernel (advisory routing only, never a proof; escalates on missing evidence/low confidence, picks stronger route on divergent non-escalating routes — check `unanimous_action` / `pair_consensus`).
     Triage,
     /// Replay a verify.toml manifest and negative-control mutants inside a disposable scratch directory (local-only); returns `proof_evidence_refs` for `learn`/`relearn` (`type: "proof"`).
     Replay,
@@ -105,7 +105,7 @@ struct VerifyArgs {
     /// triage: single decision provider profile (default: `[decide] default`; exclusive with `profiles`). Live profiles need an API key or local `openai_compat` model; `"fixture"` is offline test data only.
     #[serde(default)]
     profile: Option<String>,
-    /// triage: multiple decision provider profiles evaluated concurrently (e.g. `["gemini", "openai"]`; exclusive with `profile`). Escalate when `consensus_action` signals disagreement or low confidence.
+    /// triage: multiple decision provider profiles evaluated concurrently (e.g. `["gemini", "openai"]`; exclusive with `profile`). Escalations dominate `consensus_action`; divergent non-escalating routes pick the stronger route, so inspect `unanimous_action` and optional `pair_consensus` for disagreement.
     #[serde(default)]
     profiles: Option<Vec<String>>,
     /// replay / freshness: repository root directory (local-only; refused when `[grpc] allow_remote = true`).

@@ -3575,4 +3575,24 @@ mod stage3 {
             );
         }
     }
+
+    #[test]
+    fn fresh_stage1_codex_install_requires_ops_init_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let codex_home = dir.path().join(".codex");
+        let fake_home = dir.path().join("home");
+        fs::create_dir_all(&codex_home).unwrap();
+        fs::create_dir_all(&fake_home).unwrap();
+        let d = TestDaemon::start();
+
+        let o = d.codex(&codex_home, &fake_home, &[]);
+        assert!(!o.status.success(), "fresh codex install must refuse before ops-init");
+        assert!(text(&o).contains("ops-init"), "{}", text(&o));
+
+        ok(&d.ops_init(&fake_home, &[]));
+        ok(&d.codex(&codex_home, &fake_home, &[]));
+        ok(&d.ops_init(&fake_home, &[]));
+        ok(&d.codex(&codex_home, &fake_home, &[]));
+        assert!(codex_home.join("agents/braind-agent.toml").is_file());
+    }
 }

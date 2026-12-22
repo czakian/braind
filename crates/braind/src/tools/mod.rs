@@ -19,6 +19,7 @@ pub use verify::{proof_evidence_refs, validate_manifest_arg};
 
 /// Enforce local-only verb policy before gRPC durable receipt lookup so
 /// toggling `[grpc] allow_remote` cannot replay stale successes or refusals.
+#[cfg(feature = "grpc")]
 pub(crate) fn check_remote_policy(state: &AppState, name: &str, args: &Value) -> Option<String> {
     match name {
         "verify" => verify::check_remote_policy(state, args),
@@ -633,15 +634,7 @@ fn is_mutating(name: &str, args: &Value) -> bool {
             args.get("op").and_then(Value::as_str),
             Some("publish" | "delegate" | "resolve" | "pin" | "ack" | "read_ack")
         ),
-        "verify" => {
-            matches!(
-                args.get("op").and_then(Value::as_str),
-                Some("triage" | "replay")
-            ) && args
-                .get("brain")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty())
-        }
+        "verify" => verify::is_mutating(args),
         "decide" => false,
         _ => matches!(
             name,

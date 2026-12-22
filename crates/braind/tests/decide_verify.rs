@@ -687,10 +687,187 @@ mod grpc_and_shim {
             srv.abort();
         }
     }
+
+    #[tokio::test]
+    async fn grpc_verify_refuses_non_object_and_non_string_op_representations() {
+        let bad_cases = [
+            json!(["status"]),
+            json!(["triage", "fixture", sample_bundle()]),
+            json!({ "op": 0 }),
+            json!({ "op": { "status": null } }),
+        ];
+        for allow_remote in [false, true] {
+            let (_home, state) = open_state(allow_remote);
+            let addr = spawn_grpc(state).await;
+            let mut client = connect(&addr).await.unwrap();
+            for (idx, bad) in bad_cases.iter().enumerate() {
+                let resp = client
+                    .verify(Request::new(VerbRequest {
+                        session_id: format!("bad-shape-{allow_remote}"),
+                        args_json: bad.to_string(),
+                        request_id: format!("req-bad-{allow_remote}-{idx}"),
+                    }))
+                    .await
+                    .unwrap();
+                let (bytes, term) = collect(resp.into_inner()).await.unwrap();
+                assert!(
+                    term.is_error,
+                    "allow_remote={allow_remote} case {bad} must fail: {}",
+                    String::from_utf8_lossy(&bytes)
+                );
+                let msg = String::from_utf8_lossy(&bytes);
+                assert!(
+                    msg.contains("invalid arguments"),
+                    "allow_remote={allow_remote} case {bad}: {msg}"
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]
-async fn verify_replay_catalogue_guards_and_partial_success_and_manifest_refs() {
+async fn verify_refuses_non_object_and_non_string_op_representations() {
+    let (_home, state) = open_state(false);
+    let bad_cases = [
+        json!(["status"]),
+        json!(["triage", "fixture", sample_bundle()]),
+        json!({ "op": 0 }),
+        json!({ "op": { "status": null } }),
+    ];
+    for bad in bad_cases {
+        let err = dispatch(&state, "s1", "verify", bad.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("invalid arguments"),
+            "unexpected error for {bad}: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn verify_manifest_arg_checks_repo_relative_spelling_with_outer_at_dir() {
+    let outer = tempfile::tempdir().unwrap();
+    let repo = outer.path().join("agent@work").join("repo");
+    let inner_bad = repo.join("bad@inner");
+    std::fs::create_dir_all(&inner_bad).unwrap();
+    let abs_ok = repo.join("verify.toml");
+    std::fs::write(&abs_ok, "schema = \"brain-verify/manifest@1\"\n").unwrap();
+    let abs_bad_inner = inner_bad.join("verify.toml");
+    std::fs::write(&abs_bad_inner, "schema = \"brain-verify/manifest@1\"\n").unwrap();
+    let abs_bad_hash = repo.join("bad#name.toml");
+    std::fs::write(&abs_bad_hash, "schema = \"brain-verify/manifest@1\"\n").unwrap();
+
+    // Valid relative and contained absolute spellings pass even when an outer
+    // directory outside `repo_root` contains '@'.
+    assert!(braind::tools::validate_manifest_arg("verify.toml", &repo).is_ok());
+    assert!(
+        braind::tools::validate_manifest_arg(abs_ok.to_str().unwrap(), &repo).is_ok(),
+        "outer '@' outside repo_root must not fail validation"
+    );
+    // Relative/contained reserved delimiters still fail upfront (existing and missing).
+    assert!(
+        braind::tools::validate_manifest_arg(abs_bad_inner.to_str().unwrap(), &repo).is_err()
+    );
+    assert!(
+        braind::tools::validate_manifest_arg(abs_bad_hash.to_str().unwrap(), &repo).is_err()
+    );
+    assert!(
+        braind::tools::validate_manifest_arg(
+            repo.join("bad#missing.toml").to_str().unwrap(),
+            &repo
+        )
+        .is_err()
+    );
+    assert!(
+        braind::tools::validate_manifest_arg(repo.join("missing.toml").to_str().unwrap(), &repo)
+            .is_ok()
+    );
+
+    if !brain_verify::toolchain_status(None).lean.present {
+        eprintln!("skipping live Lean outer-'@' replay equivalence check: lean not present");
+        return;
+    }
+
+    std::fs::write(repo.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+    std::fs::write(
+        repo.join("Spec.lean"),
+        "namespace Demo\ntheorem ok (n : Nat) : n = n := rfl\nend Demo\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("Audit.lean"), "import Lean\n").unwrap();
+    std::fs::write(
+        repo.join("index.json"),
+        serde_json::to_string_pretty(&json!({
+            "lean": "4.36.0",
+            "claims": [{
+                "theorem": "Demo.ok",
+                "statement": "∀ (n : Nat), n = n",
+                "axioms": [],
+                "directSelectedDependencies": []
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &abs_ok,
+        "schema = \"brain-verify/manifest@1\"\nname = \"outer-at\"\ncopy_sources = [\"Spec.lean\", \"Audit.lean\"]\n[[lean_modules]]\nname = \"Spec\"\n[audit]\nmodule = \"Audit\"\nexpected_index = \"index.json\"\n",
+    )
+    .unwrap();
+
+    let (_home, state) = open_state(false);
+    let repo_root = repo.to_string_lossy().to_string();
+    let rel_res = dispatch(
+        &state,
+        "s1",
+        "verify",
+        json!({ "op": "replay", "repo_root": repo_root, "manifest": "verify.toml" }),
+    )
+    .await
+    .unwrap();
+    let abs_res = dispatch(
+        &state,
+        "s1",
+        "verify",
+        json!({
+            "op": "replay",
+            "repo_root": repo_root,
+            "manifest": abs_ok.to_str().unwrap()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rel_res["verdict"], "proved", "{rel_res}");
+    assert_eq!(abs_res["verdict"], "proved", "{abs_res}");
+    assert_eq!(rel_res["manifest_path"], "verify.toml");
+    assert_eq!(abs_res["manifest_path"], "verify.toml");
+    assert_eq!(rel_res["proof_evidence_refs"], abs_res["proof_evidence_refs"]);
+
+    // CLI absolute replay equivalence with outer '@'.
+    let bin = env!("CARGO_BIN_EXE_braind");
+    let cli_home = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(bin)
+        .current_dir(&repo)
+        .env("BRAIND_HOME", cli_home.path())
+        .args([
+            "verify",
+            "replay",
+            abs_ok.to_str().unwrap(),
+            "--repo-root",
+            repo.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["verdict"], "proved");
+    assert_eq!(v["manifest_path"], "verify.toml");
+}
+
+#[tokio::test]
+async fn verify_replay_catalogue_guards_reject_bad_manifest_and_key_upfront() {
     let (_home, state) = open_state(false);
     dispatch(
         &state,
@@ -748,6 +925,25 @@ async fn verify_replay_catalogue_guards_and_partial_success_and_manifest_refs() 
     .await
     .unwrap();
     assert_eq!(cols["collections"].as_array().unwrap().len(), 0, "{cols}");
+}
+
+#[tokio::test]
+async fn verify_replay_partial_success_preserves_receipt_on_catalogue_error() {
+    let status = brain_verify::toolchain_status(None);
+    if !status.lean.present {
+        eprintln!("skipping live Lean partial-success test: lean not present on host");
+        return;
+    }
+
+    let (_home, state) = open_state(false);
+    dispatch(
+        &state,
+        "s1",
+        "attach",
+        json!({ "brains": ["cattest"], "create": true, "description": "catalogue guard test" }),
+    )
+    .await
+    .unwrap();
 
     // Post-replay upsert failure (pre-declared incompatible `verifications` schema)
     // MUST preserve the full receipt and proof_evidence_refs with catalogued = false.
@@ -817,7 +1013,49 @@ async fn verify_replay_catalogue_guards_and_partial_success_and_manifest_refs() 
 }
 
 #[test]
-fn cli_verify_replay_relative_root_dot_root_and_timeout_cap() {
+fn cli_verify_replay_rejects_bad_manifest_and_timeout_bounds() {
+    let bin = env!("CARGO_BIN_EXE_braind");
+    let home = tempfile::tempdir().unwrap();
+    let proj = tempfile::tempdir().unwrap();
+
+    for bad_manifest in ["verify.txt", "bad#name.toml"] {
+        let out = std::process::Command::new(bin)
+            .current_dir(proj.path())
+            .env("BRAIND_HOME", home.path())
+            .args(["verify", "replay", bad_manifest, "--repo-root", "."])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected failure for manifest {bad_manifest}");
+    }
+
+    // Timeout validation matches [verify] replay_timeout_secs (default 180).
+    for bad_to in ["0", "181"] {
+        let out = std::process::Command::new(bin)
+            .current_dir(proj.path())
+            .env("BRAIND_HOME", home.path())
+            .args([
+                "verify",
+                "replay",
+                "verify.toml",
+                "--repo-root",
+                ".",
+                "--timeout-secs",
+                bad_to,
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected failure for --timeout-secs {bad_to}");
+    }
+}
+
+#[test]
+fn cli_verify_replay_relative_root_dot_root_and_timeout_max() {
+    let status = brain_verify::toolchain_status(None);
+    if !status.lean.present {
+        eprintln!("skipping live Lean CLI replay test: lean not present on host");
+        return;
+    }
+
     let bin = env!("CARGO_BIN_EXE_braind");
     let home = tempfile::tempdir().unwrap();
     let parent = tempfile::tempdir().unwrap();
@@ -873,24 +1111,7 @@ fn cli_verify_replay_relative_root_dot_root_and_timeout_cap() {
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 
-    // Timeout validation matches [verify] replay_timeout_secs (default 180).
-    for bad_to in ["0", "181"] {
-        let out = std::process::Command::new(bin)
-            .current_dir(&proj)
-            .env("BRAIND_HOME", home.path())
-            .args([
-                "verify",
-                "replay",
-                "verify.toml",
-                "--repo-root",
-                ".",
-                "--timeout-secs",
-                bad_to,
-            ])
-            .output()
-            .unwrap();
-        assert!(!out.status.success(), "expected failure for --timeout-secs {bad_to}");
-    }
+    // Timeout upper bound 180 is accepted.
     let out_max = std::process::Command::new(bin)
         .current_dir(&proj)
         .env("BRAIND_HOME", home.path())

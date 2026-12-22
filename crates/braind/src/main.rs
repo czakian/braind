@@ -977,7 +977,7 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
                 die("verify replay needs exactly one <manifest.toml>");
             }
             let manifest_path = PathBuf::from(&pos[0]);
-            braind::tools::validate_manifest_arg(&pos[0]).unwrap_or_else(|e| die(e));
+            braind::tools::validate_manifest_arg(&pos[0], &repo_root).unwrap_or_else(|e| die(e));
             let opts = brain_verify::ReplayOptions {
                 run_negatives: !no_negatives,
                 timeout_secs,

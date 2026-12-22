@@ -42,6 +42,58 @@ enum VerifyOp {
     Freshness,
 }
 
+impl VerifyOp {
+    fn as_str(self) -> &'static str {
+        match self {
+            VerifyOp::Status => "status",
+            VerifyOp::Triage => "triage",
+            VerifyOp::Replay => "replay",
+            VerifyOp::Freshness => "freshness",
+        }
+    }
+}
+
+/// Shared strict operation classifier for `verify`: enforces the published
+/// JSON Schema contract (JSON object with string-valued `op`) across
+/// pre-receipt policy checks, mutation detection, and handler dispatch.
+fn classify_verify_op(args: &Value) -> std::result::Result<VerifyOp, String> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| "invalid arguments: verify expects a JSON object".to_string())?;
+    let op = match obj.get("op") {
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => {
+            return Err(
+                "invalid arguments: verify 'op' must be a string (status | triage | replay | freshness)"
+                    .into(),
+            );
+        }
+        None => {
+            return Err("invalid arguments: verify requires string field 'op'".into());
+        }
+    };
+    match op {
+        "status" => Ok(VerifyOp::Status),
+        "triage" => Ok(VerifyOp::Triage),
+        "replay" => Ok(VerifyOp::Replay),
+        "freshness" => Ok(VerifyOp::Freshness),
+        other => Err(format!(
+            "invalid arguments: unknown verify 'op' {other:?} (expected status | triage | replay | freshness)"
+        )),
+    }
+}
+
+pub(super) fn is_mutating(args: &Value) -> bool {
+    matches!(
+        classify_verify_op(args),
+        Ok(VerifyOp::Triage | VerifyOp::Replay)
+    ) && args
+        .as_object()
+        .and_then(|obj| obj.get("brain"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct VerifyArgs {
@@ -137,11 +189,21 @@ pub fn proof_evidence_refs(receipt: &VerificationReceipt) -> std::result::Result
         .collect()
 }
 
-/// Reject manifest arguments upfront that cannot produce valid `EvidenceType::Proof`
-/// references (must end in `.toml` with non-empty stem, and contain no `#`, `@`, or `:`).
-pub fn validate_manifest_arg(manifest: &str) -> std::result::Result<(), String> {
-    let path = Path::new(manifest);
-    let file_name = path
+fn validate_rel_manifest_grammar(rel: &str) -> std::result::Result<(), String> {
+    brain_core::standards::format_proof_ref(rel, "Probe", "000000")
+        .map(|_| ())
+        .map_err(|e| {
+            format!("manifest relative path {rel:?} violates reserved proof-reference grammar: {e}")
+        })
+}
+
+/// Reject manifest arguments upfront whose repo-relative receipt spelling
+/// cannot produce valid `EvidenceType::Proof` references (must end in `.toml`
+/// with a non-empty stem, and the relative path inside `repo_root` must obey
+/// the shared `brain_core::standards::format_proof_ref` manifest grammar).
+pub fn validate_manifest_arg(manifest: &str, repo_root: &Path) -> std::result::Result<(), String> {
+    let mp = Path::new(manifest);
+    let file_name = mp
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| format!("manifest {manifest:?} must be a valid UTF-8 .toml filename"))?;
@@ -150,12 +212,36 @@ pub fn validate_manifest_arg(manifest: &str) -> std::result::Result<(), String> 
             "manifest {manifest:?} must end in .toml with a non-empty stem"
         ));
     }
-    if manifest.contains(['#', '@', ':']) {
-        return Err(format!(
-            "manifest {manifest:?} must not contain reserved proof-reference delimiters '#', '@', or ':'"
-        ));
+    if !mp.is_absolute() {
+        return validate_rel_manifest_grammar(manifest);
+    }
+    let rel_opt = match (std::fs::canonicalize(repo_root), std::fs::canonicalize(mp)) {
+        (Ok(root), Ok(abs_m)) => match abs_m.strip_prefix(&root) {
+            Ok(rel) => Some(rel.to_path_buf()),
+            Err(_) => return Ok(()), // let engine emit PathViolation containment error
+        },
+        (Ok(root), Err(_)) => mp
+            .strip_prefix(repo_root)
+            .or_else(|_| mp.strip_prefix(&root))
+            .ok()
+            .map(Path::to_path_buf),
+        (Err(_), _) => mp.strip_prefix(repo_root).ok().map(Path::to_path_buf),
+    };
+    if let Some(rel) = rel_opt {
+        let rel_str = rel
+            .to_str()
+            .ok_or_else(|| format!("manifest {manifest:?} must be valid UTF-8"))?;
+        return validate_rel_manifest_grammar(rel_str);
     }
     Ok(())
+}
+
+/// Strictly decode `VerifyArgs`, enforcing the published JSON Schema shape
+/// (JSON object with string-valued `op`) rather than accepting serde sequence
+/// or integer-enum representations.
+fn decode_verify_args(args: Value) -> Result<VerifyArgs> {
+    classify_verify_op(&args).map_err(refuse)?;
+    parse_args(args)
 }
 
 /// Enforce the local-only policy for `verify` before durable gRPC receipt
@@ -165,11 +251,12 @@ pub(super) fn check_remote_policy(state: &AppState, args: &Value) -> Option<Stri
     if !state.config.grpc.allow_remote {
         return None;
     }
-    match args.get("op").and_then(Value::as_str) {
-        Some(op @ ("status" | "replay" | "freshness")) => Some(format!(
-            "verify {op} is local-only and refused when [grpc] allow_remote = true"
+    match classify_verify_op(args) {
+        Ok(op @ (VerifyOp::Status | VerifyOp::Replay | VerifyOp::Freshness)) => Some(format!(
+            "verify {} is local-only and refused when [grpc] allow_remote = true",
+            op.as_str()
         )),
-        _ => None,
+        Ok(VerifyOp::Triage) | Err(_) => None,
     }
 }
 
@@ -328,7 +415,7 @@ async fn load_catalogued_receipt(
 }
 
 pub async fn verify(state: &AppState, _session_id: &str, args: Value) -> Result<Value> {
-    let a: VerifyArgs = parse_args(args)?;
+    let a: VerifyArgs = decode_verify_args(args)?;
     match a.op {
         VerifyOp::Status => {
             refuse_if_remote(state, "status")?;
@@ -390,7 +477,7 @@ pub async fn verify(state: &AppState, _session_id: &str, args: Value) -> Result<
             refuse_if_remote(state, "replay")?;
             let repo_root = need_non_empty(a.repo_root, "repo_root", "replay")?;
             let manifest = need_non_empty(a.manifest, "manifest", "replay")?;
-            validate_manifest_arg(&manifest).map_err(refuse)?;
+            validate_manifest_arg(&manifest, Path::new(&repo_root)).map_err(refuse)?;
             let timeout_secs = state
                 .config
                 .verify

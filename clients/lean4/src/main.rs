@@ -69,7 +69,44 @@ fn registered(config: &Path, expected: &Path) -> Result<bool> {
     Ok(true)
 }
 
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+fn client_paths(home: &Path, client: &str) -> (PathBuf, PathBuf) {
+    match client {
+        "codex" => {
+            let root = non_empty_env_path("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
+            (root.join("config.toml"), root.join("skills"))
+        }
+        "agy" => {
+            let cfg_dir = non_empty_env_path("AGY_CONFIG_DIR")
+                .unwrap_or_else(|| home.join(".gemini/config"));
+            let skills_dir =
+                non_empty_env_path("AGY_SKILLS_DIR").unwrap_or_else(|| cfg_dir.join("skills"));
+            (cfg_dir.join("mcp_config.json"), skills_dir)
+        }
+        "claude" => (home.join(".claude.json"), home.join(".claude/skills")),
+        "muse" => {
+            let xdg = non_empty_env_path("XDG_CONFIG_HOME")
+                .unwrap_or_else(|| home.join(".config"));
+            (
+                xdg.join("muse/settings.json"),
+                xdg.join("muse/skills"),
+            )
+        }
+        _ => unreachable!("unsupported client {client}"),
+    }
+}
+
 fn check_payload(path: &Path, expected: &[u8], marker: &Path, replace: bool) -> Result<()> {
+    if let Ok(mm) = fs::symlink_metadata(marker) {
+        ensure!(
+            mm.file_type().is_file(),
+            "invalid payload marker {}",
+            marker.display()
+        );
+    }
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -162,16 +199,17 @@ fn main() -> Result<()> {
         }
         links.push((skill.clone(), data.join("skill")));
     }
-    for (client, config, dir) in CLIENTS {
+    for (client, _, _) in CLIENTS {
+        let (cfg_path, skills_dir) = client_paths(&home, client);
         if !no_mcp {
-            let installed = registered(&home.join(config), &beam)?;
+            let installed = registered(&cfg_path, &beam)?;
             println!(
                 "{client} lean4 {}",
                 if installed { "registered" } else { "absent" }
             );
         }
         if !no_skills {
-            links.push((home.join(dir).join("lean4"), skill.clone()));
+            links.push((skills_dir.join("lean4"), skill.clone()));
         }
     }
     for (path, target) in &links {
@@ -238,9 +276,9 @@ fn main() -> Result<()> {
     if mode == "--install" {
         fs::write(data.join("b89ab1e/.cache-ready"), "within_spec\n")?;
     }
-    for (client, config, dir) in CLIENTS {
+    for (client, _, _) in CLIENTS {
+        let (path, skills_dir) = client_paths(&home, client);
         if !no_mcp {
-            let path = home.join(config);
             if !registered(&path, &beam)? && mode == "--install" {
                 let mut cmd = Command::new(client);
                 cmd.args(["mcp", "add"]);
@@ -257,7 +295,7 @@ fn main() -> Result<()> {
         }
         if !no_skills {
             ensure!(
-                fs::read_to_string(home.join(dir).join("lean4/SKILL.md"))?
+                fs::read_to_string(skills_dir.join("lean4/SKILL.md"))?
                     == include_str!("../SKILL.md"),
                 "{client} skill missing or stale"
             );
@@ -338,6 +376,15 @@ mod tests {
         assert!(!fs::symlink_metadata(&payload)?.file_type().is_symlink());
         assert_eq!(fs::read(&payload)?, b"v4");
         assert_eq!(fs::read(&target)?, b"keep-me");
+
+        // Symlinked marker is always refused (even with --replace).
+        let marker_target = dir.path().join("marker-outside");
+        fs::write(&marker_target, b"victim")?;
+        fs::remove_file(&marker)?;
+        symlink(&marker_target, &marker)?;
+        assert!(check_payload(&payload, b"v5", &marker, false).is_err());
+        assert!(write_payload(&payload, b"v5", &marker, true).is_err());
+        assert_eq!(fs::read(&marker_target)?, b"victim");
         Ok(())
     }
 }

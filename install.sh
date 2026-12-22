@@ -587,7 +587,7 @@ def ancestor_problem(dst, stop_root):
         cur = nxt
     return None
 digests = {}
-if os.path.isfile(digests_path):
+if os.path.isfile(digests_path) and not os.path.islink(digests_path):
     try:
         loaded = json.load(open(digests_path, "r", encoding="utf-8"))
         if isinstance(loaded, dict):
@@ -694,7 +694,7 @@ def sha(path):
             h.update(chunk)
     return h.hexdigest()
 digests = {}
-if os.path.isfile(digests_path):
+if os.path.isfile(digests_path) and not os.path.islink(digests_path):
     try:
         loaded = json.load(open(digests_path, "r", encoding="utf-8"))
         if isinstance(loaded, dict):
@@ -868,10 +868,10 @@ if [ "$SKILLS_RUN" = 1 ] && [ "$DRY" = 0 ]; then
     _hub_skill="$HOME/.agents/skills/lean4"
     for _pair in \
       "$_hub_skill:$_lean_target" \
-      "$HOME/.codex/skills/lean4:$_hub_skill" \
-      "$HOME/.gemini/config/skills/lean4:$_hub_skill" \
+      "$CODEX_HOME_EFF/skills/lean4:$_hub_skill" \
+      "$AGY_SKILLS_DIR_EFF/lean4:$_hub_skill" \
       "$HOME/.claude/skills/lean4:$_hub_skill" \
-      "$HOME/.config/muse/skills/lean4:$_hub_skill"; do
+      "$MUSE_SKILLS_DIR_EFF/lean4:$_hub_skill"; do
       _lp="${_pair%%:*}"; _lt="${_pair#*:}"
       if [ -d "$_lp" ] && [ ! -L "$_lp" ]; then
         die "refusing to replace directory at lean4 skill path $_lp; move it aside or rerun with --no-skills"

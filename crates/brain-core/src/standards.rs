@@ -50,6 +50,12 @@ pub enum Violation {
         reference: String,
         detail: String,
     },
+    #[error("evidence[{index}]: proof evidence must be <rel-manifest.toml>#<Theorem>@<hex> with at least {MIN_HASH_HEX} hex digits, got {reference:?}: {detail}")]
+    ProofEvidenceInvalid {
+        index: usize,
+        reference: String,
+        detail: String,
+    },
     #[error("evidence[{index}]: empty reference")]
     EmptyReference { index: usize },
 }
@@ -82,6 +88,65 @@ fn hashed_file_ref(reference: &str) -> bool {
         }
         None => false,
     }
+}
+
+fn validate_proof_ref(reference: &str) -> Result<(), String> {
+    let Some((manifest_rel, rest)) = reference.split_once('#') else {
+        return Err("missing '#' separating manifest path and theorem@sha".into());
+    };
+    if rest.contains('#') {
+        return Err("expected exactly one '#'".into());
+    }
+    if manifest_rel.is_empty() {
+        return Err("manifest path must not be empty".into());
+    }
+    if manifest_rel.starts_with('/') {
+        return Err("manifest path must be relative (no leading '/')".into());
+    }
+    if manifest_rel.ends_with('/') {
+        return Err("manifest path must not end with '/'".into());
+    }
+    if manifest_rel.contains('\\') {
+        return Err("manifest path must not contain '\\'".into());
+    }
+    if manifest_rel.chars().any(char::is_control) {
+        return Err("manifest path must not contain control characters".into());
+    }
+    for seg in manifest_rel.split('/') {
+        match seg {
+            "" => return Err("manifest path must not contain '//'".into()),
+            "." => return Err("manifest path must not contain '.' segment".into()),
+            ".." => return Err("manifest path must not contain '..' segment".into()),
+            _ => {}
+        }
+    }
+
+    let Some((theorem, sha)) = rest.split_once('@') else {
+        return Err("missing '@' separating theorem and sha hex".into());
+    };
+    if sha.contains('@') {
+        return Err("expected exactly one '@'".into());
+    }
+    if theorem.is_empty() {
+        return Err("theorem name must not be empty".into());
+    }
+    for seg in theorem.split('.') {
+        if seg.is_empty()
+            || !seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'')
+        {
+            return Err(format!(
+                "invalid theorem segment {seg:?}: expected non-empty [A-Za-z0-9_']+"
+            ));
+        }
+    }
+    if sha.len() < MIN_HASH_HEX || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "sha must be at least {MIN_HASH_HEX} ASCII hex digits"
+        ));
+    }
+    Ok(())
 }
 
 /// Check one record's stable parts against the standards. `Err` is a
@@ -125,6 +190,15 @@ pub fn check(
                     })
                 }
             },
+            EvidenceType::Proof => {
+                if let Err(detail) = validate_proof_ref(&e.reference) {
+                    return Err(Violation::ProofEvidenceInvalid {
+                        index,
+                        reference: e.reference.clone(),
+                        detail,
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -242,5 +316,47 @@ mod tests {
             check(Kind::Procedure, "x", &empty, Policy::default()).unwrap_err(),
             Violation::EmptyReference { index: 0 }
         ));
+    }
+
+    #[test]
+    fn proof_evidence_ref_validation() {
+        for valid in [
+            "verify.toml#ok@abcdef",
+            "verification/m5/verify.toml#Braind.Proof.theorem_1'@012345ABCDEF",
+            "a/b/c.toml#Foo.Bar@deadbeef1234",
+        ] {
+            let e = [ev(EvidenceType::Proof, valid)];
+            let v = check(Kind::Fact, "proved", &e, Policy { strict: true }).unwrap();
+            assert!(!v.needs_evidence, "{valid}");
+        }
+        for invalid in [
+            "verify.toml",
+            "a#b#c@abcdef",
+            "#thm@abcdef",
+            "/abs/verify.toml#thm@abcdef",
+            "dir/../verify.toml#thm@abcdef",
+            "dir/./verify.toml#thm@abcdef",
+            "./verify.toml#thm@abcdef",
+            "dir//verify.toml#thm@abcdef",
+            "dir\\verify.toml#thm@abcdef",
+            "dir/#thm@abcdef",
+            "dir/\nverify.toml#thm@abcdef",
+            "verify.toml#thm",
+            "verify.toml#thm@abc@abcdef",
+            "verify.toml#@abcdef",
+            "verify.toml#.thm@abcdef",
+            "verify.toml#thm.@abcdef",
+            "verify.toml#Foo..Bar@abcdef",
+            "verify.toml#bad-name@abcdef",
+            "verify.toml#thm@abcde",
+            "verify.toml#thm@abcdeg",
+        ] {
+            let e = [ev(EvidenceType::Proof, invalid)];
+            let err = check(Kind::Fact, "proved", &e, Policy::default()).unwrap_err();
+            assert!(
+                matches!(err, Violation::ProofEvidenceInvalid { index: 0, .. }),
+                "expected ProofEvidenceInvalid for {invalid:?}, got {err:?}"
+            );
+        }
     }
 }

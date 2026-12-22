@@ -162,9 +162,9 @@ mod grpc_tests {
             tools,
             [
                 "attach", "detach", "discover", "delete", "think", "learn", "relearn", "forget",
-                "plan", "state", "query", "bus"
+                "plan", "state", "query", "bus", "decide", "verify"
             ],
-            "tools/list is the closed twelve from the local registry"
+            "tools/list is the closed fourteen from the local registry"
         );
         assert_eq!(replies[2]["result"], json!({}), "ping");
         ok_body(&replies[3]); // attach
@@ -430,7 +430,7 @@ mod grpc_tests {
         }
         assert_eq!(
             replies[2]["result"]["tools"].as_array().unwrap().len(),
-            12,
+            14,
             "tools/list is answered locally even with the daemon down"
         );
     }

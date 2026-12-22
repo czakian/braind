@@ -129,6 +129,7 @@ impl Kind {
                     EvidenceType::Url,
                     EvidenceType::Command,
                     EvidenceType::Record,
+                    EvidenceType::Proof,
                 ],
                 compaction_ttl: None,
                 flagged_raw: false,
@@ -149,6 +150,7 @@ impl Kind {
                     EvidenceType::Url,
                     EvidenceType::Command,
                     EvidenceType::Record,
+                    EvidenceType::Proof,
                 ],
                 compaction_ttl: None,
                 flagged_raw: false,
@@ -156,7 +158,12 @@ impl Kind {
             Kind::Decision => KindSemantics {
                 decay_half_life: None,
                 auto_prunable: false,
-                evidence_contract: &[EvidenceType::File, EvidenceType::Url, EvidenceType::Record],
+                evidence_contract: &[
+                    EvidenceType::File,
+                    EvidenceType::Url,
+                    EvidenceType::Record,
+                    EvidenceType::Proof,
+                ],
                 compaction_ttl: None,
                 flagged_raw: false,
             },
@@ -175,6 +182,7 @@ impl Kind {
                     EvidenceType::Url,
                     EvidenceType::Command,
                     EvidenceType::Record,
+                    EvidenceType::Proof,
                 ],
                 compaction_ttl: Some(days(30)),
                 flagged_raw: false,
@@ -293,6 +301,9 @@ pub enum EvidenceType {
     // (`brain:entity#40-88`), or a row. Must resolve at write time.
     /// Brain pointer; must resolve.
     Record,
+    // A formal verification receipt pointer (`<rel-manifest.toml>#<Theorem>@<hex>=6`).
+    /// Formal proof receipt (`<rel-manifest>#<Theorem>@<hex>=6`).
+    Proof,
 }
 
 impl EvidenceType {
@@ -305,6 +316,7 @@ impl EvidenceType {
             EvidenceType::Notebook => "notebook",
             EvidenceType::Transcript => "transcript",
             EvidenceType::Record => "record",
+            EvidenceType::Proof => "proof",
         }
     }
 }
@@ -707,5 +719,34 @@ mod tests {
         }
         // Only episodes have a compaction TTL.
         assert!(Kind::Episode.semantics().compaction_ttl.is_some());
+    }
+
+    #[test]
+    fn proof_evidence_satisfies_expected_kinds_and_round_trips() {
+        let proof = vec![Evidence {
+            etype: EvidenceType::Proof,
+            reference: "verification/verify.toml#Pkg.theorem_ok@abcdef123456".into(),
+            note: None,
+            expect: None,
+            interactive_ok: false,
+        }];
+        assert_eq!(EvidenceType::Proof.as_str(), "proof");
+        assert_eq!(
+            serde_json::to_string(&EvidenceType::Proof).unwrap(),
+            "\"proof\""
+        );
+        assert_eq!(
+            serde_json::from_str::<EvidenceType>("\"proof\"").unwrap(),
+            EvidenceType::Proof
+        );
+        for k in [Kind::Fact, Kind::Insight, Kind::Decision, Kind::Episode] {
+            assert!(k.evidence_satisfied(&proof), "{k:?} should accept proof");
+        }
+        for k in [Kind::Procedure, Kind::Metric, Kind::Skill] {
+            assert!(
+                !k.evidence_satisfied(&proof),
+                "{k:?} should not accept proof alone"
+            );
+        }
     }
 }

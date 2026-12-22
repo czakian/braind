@@ -1,0 +1,420 @@
+//! `verify` — verification toolchain inspection, rubric triage, disposable
+//! Charon/Aeneas/Lean manifest replay, and receipt freshness checks
+//! (`brain-verify`).
+//!
+//! `status`, `replay`, and `freshness` inspect local paths/toolchains and
+//! refuse loudly when `[grpc] allow_remote = true`. `triage` and `replay`
+//! optionally catalogue their receipts into a brain's `verifications`
+//! collection (auto-declaring it with a generated view descriptor when absent).
+
+use std::path::{Path, PathBuf};
+
+use brain_store::{CollectionSchema, FieldKind, FieldSpec};
+use brain_verify::{ReplayOptions, VerificationBundle, VerificationReceipt};
+
+use super::*;
+
+pub(super) const VERIFICATIONS_COLLECTION: &str = "verifications";
+const VERIFICATIONS_DESCRIPTION: &str =
+    "Catalogued verification triage and formal proof replay receipts.";
+const KEY_MAX_BYTES: usize = 200;
+const PROOF_SHA_PREFIX_LEN: usize = 12;
+
+pub(super) fn tools() -> Vec<Tool> {
+    vec![tool!(
+        "verify",
+        "Verification ops: status | triage | replay | freshness (local-only ops refuse when allow_remote = true).",
+        VerifyArgs,
+        verify
+    )]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum VerifyOp {
+    /// Inspect local pinned Lean 4 / Lake / Charon / Aeneas toolchain status.
+    Status,
+    /// Classify a VerificationBundle using VERIFY_RUBRIC_V1 and the triage kernel.
+    Triage,
+    /// Replay a verify.toml manifest inside a disposable scratch directory.
+    Replay,
+    /// Verify a VerificationReceipt against live files under repo_root.
+    Freshness,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct VerifyArgs {
+    /// Operation: status | triage | replay | freshness.
+    op: VerifyOp,
+    /// triage: verification bundle to classify.
+    #[serde(default)]
+    bundle: Option<VerificationBundle>,
+    /// triage: decision provider profile (default: `[decide] default`).
+    #[serde(default)]
+    profile: Option<String>,
+    /// replay / freshness: repository root directory (local-only).
+    #[serde(default)]
+    repo_root: Option<String>,
+    /// replay: verify.toml path (relative to repo_root or contained absolute path).
+    #[serde(default)]
+    manifest: Option<String>,
+    /// replay: run negative-control mutants (default true).
+    #[serde(default)]
+    run_negatives: Option<bool>,
+    /// replay: per-step wall-clock timeout in seconds (1..=[verify] replay_timeout_secs).
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+    /// freshness: inline VerificationReceipt (exclusive with brain + key).
+    #[serde(default)]
+    receipt: Option<VerificationReceipt>,
+    /// triage / replay: opt-in brain to catalogue receipt in `verifications`; freshness: lookup brain.
+    #[serde(default)]
+    brain: Option<String>,
+    /// triage / replay: optional document key override; freshness: catalogued receipt key.
+    #[serde(default)]
+    key: Option<String>,
+}
+
+fn verifications_schema() -> CollectionSchema {
+    CollectionSchema {
+        fields: vec![
+            FieldSpec {
+                name: "kind".into(),
+                kind: FieldKind::String,
+                required: true,
+                indexed: true,
+                project: true,
+            },
+            FieldSpec {
+                name: "subject_or_manifest".into(),
+                kind: FieldKind::String,
+                required: true,
+                indexed: false,
+                project: true,
+            },
+            FieldSpec {
+                name: "verdict_or_action".into(),
+                kind: FieldKind::String,
+                required: true,
+                indexed: true,
+                project: true,
+            },
+            FieldSpec {
+                name: "obligation_or_request_digest".into(),
+                kind: FieldKind::String,
+                required: true,
+                indexed: true,
+                project: false,
+            },
+            FieldSpec {
+                name: "receipt_sha256".into(),
+                kind: FieldKind::String,
+                required: false,
+                indexed: true,
+                project: false,
+            },
+            FieldSpec {
+                name: "receipt_json".into(),
+                kind: FieldKind::Text,
+                required: true,
+                indexed: false,
+                project: false,
+            },
+        ],
+    }
+}
+
+/// Format `<manifest_path>#<theorem>@<receipt_sha256[..12]>` evidence refs
+/// matching `brain_core::standards`'s `EvidenceType::Proof` grammar.
+pub fn proof_evidence_refs(receipt: &VerificationReceipt) -> Vec<String> {
+    let sha_len = receipt.receipt_sha256.len().min(PROOF_SHA_PREFIX_LEN);
+    let sha_prefix = &receipt.receipt_sha256[..sha_len];
+    receipt
+        .claims
+        .iter()
+        .map(|c| format!("{}#{}@{sha_prefix}", receipt.manifest_path, c.theorem))
+        .collect()
+}
+
+fn sanitize_key_component(raw: &str) -> String {
+    raw.replace('/', "__")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn default_triage_key(bundle_digest: &str) -> String {
+    let len = bundle_digest.len().min(PROOF_SHA_PREFIX_LEN);
+    format!("triage-{}", &bundle_digest[..len])
+}
+
+fn default_replay_key(manifest_path: &str, receipt_sha256: &str) -> String {
+    let sha_len = receipt_sha256.len().min(PROOF_SHA_PREFIX_LEN);
+    let sha_prefix = &receipt_sha256[..sha_len];
+    let prefix = "replay-";
+    let suffix = format!("-{sha_prefix}");
+    let max_mid = KEY_MAX_BYTES.saturating_sub(prefix.len() + suffix.len());
+    let mut mid = sanitize_key_component(manifest_path);
+    if mid.len() > max_mid {
+        mid.truncate(max_mid);
+    }
+    if mid.is_empty() {
+        format!("replay-{sha_prefix}")
+    } else {
+        format!("{prefix}{mid}{suffix}")
+    }
+}
+
+fn refuse_if_remote(state: &AppState, op: &str) -> Result<()> {
+    if state.config.grpc.allow_remote {
+        return Err(refuse(format!(
+            "verify {op} is local-only and refused when [grpc] allow_remote = true"
+        )));
+    }
+    Ok(())
+}
+
+fn need_non_empty(value: Option<String>, what: &str, op: &str) -> Result<String> {
+    match value {
+        Some(v) if !v.trim().is_empty() => Ok(v),
+        Some(_) => Err(refuse(format!("verify {op} requires non-empty {what}"))),
+        None => Err(refuse(format!("verify {op} requires {what}"))),
+    }
+}
+
+async fn catalogue_receipt(
+    state: &AppState,
+    brain_name: &str,
+    key: String,
+    body: Value,
+) -> Result<(String, &'static str)> {
+    if brain_name.trim().is_empty() {
+        return Err(refuse("verify brain must not be empty"));
+    }
+    let name = parse_name(state, brain_name)?;
+    let brain = state.brain(&name).await?;
+    let _guard = brain.write_lock().await;
+    reconcile_if_dirty(state, &brain).await;
+    let collections = brain.partition.collections();
+    if collections.schema(VERIFICATIONS_COLLECTION)?.is_none() {
+        let schema = verifications_schema();
+        collections.declare(VERIFICATIONS_COLLECTION, &schema, VERIFICATIONS_DESCRIPTION)?;
+        let _desc = super::descriptors::describe_collection(
+            state,
+            &brain,
+            VERIFICATIONS_COLLECTION,
+            &schema,
+            VERIFICATIONS_DESCRIPTION,
+        )
+        .await;
+    }
+    let doc = collections.put(VERIFICATIONS_COLLECTION, &key, body)?;
+    let (schema, _) = collections
+        .schema(VERIFICATIONS_COLLECTION)?
+        .ok_or_else(|| refuse(format!("collection {VERIFICATIONS_COLLECTION:?} vanished")))?;
+    let text = schema.projection_text(&doc.body);
+    let row_ref = format!("{VERIFICATIONS_COLLECTION}:{key}");
+    let projection = project_deferred(state, &brain, &row_ref, text.as_deref()).await;
+    Ok((
+        Pointer::row(name, VERIFICATIONS_COLLECTION, key).to_string(),
+        projection,
+    ))
+}
+
+async fn load_catalogued_receipt(
+    state: &AppState,
+    brain_name: &str,
+    key: &str,
+) -> Result<VerificationReceipt> {
+    if brain_name.trim().is_empty() || key.trim().is_empty() {
+        return Err(refuse(
+            "verify freshness requires non-empty brain and key",
+        ));
+    }
+    let name = parse_name(state, brain_name)?;
+    let brain = state.brain(&name).await?;
+    let collections = brain.partition.collections();
+    if collections.schema(VERIFICATIONS_COLLECTION)?.is_none() {
+        return Err(StoreError::UnknownCollection(VERIFICATIONS_COLLECTION.to_string()).into());
+    }
+    let doc = collections
+        .get(VERIFICATIONS_COLLECTION, key)?
+        .ok_or_else(|| {
+            refuse(format!(
+                "no document {VERIFICATIONS_COLLECTION}:{key} in {name}"
+            ))
+        })?;
+    if doc.body.get("kind").and_then(Value::as_str) == Some("triage") {
+        return Err(refuse(format!(
+            "{VERIFICATIONS_COLLECTION}:{key} in {name} is a triage receipt, not a proof receipt"
+        )));
+    }
+    let raw = doc
+        .body
+        .get("receipt_json")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            refuse(format!(
+                "{VERIFICATIONS_COLLECTION}:{key} in {name} is missing receipt_json"
+            ))
+        })?;
+    serde_json::from_str::<VerificationReceipt>(raw).map_err(|e| {
+        refuse(format!(
+            "{VERIFICATIONS_COLLECTION}:{key} in {name} has invalid VerificationReceipt JSON: {e}"
+        ))
+    })
+}
+
+pub async fn verify(state: &AppState, _session_id: &str, args: Value) -> Result<Value> {
+    let a: VerifyArgs = parse_args(args)?;
+    match a.op {
+        VerifyOp::Status => {
+            refuse_if_remote(state, "status")?;
+            let data_dir = state.config.verify.data_dir.clone();
+            let status =
+                tokio::task::spawn_blocking(move || brain_verify::toolchain_status(data_dir.as_deref()))
+                    .await
+                    .map_err(|e| refuse(format!("verify status task failed: {e}")))?;
+            serde_json::to_value(&status).map_err(|e| refuse(e.to_string()))
+        }
+        VerifyOp::Triage => {
+            let bundle = a
+                .bundle
+                .ok_or_else(|| refuse("verify triage requires bundle"))?;
+            let provider = state
+                .decide
+                .get(a.profile.as_deref())
+                .map_err(|e| refuse(e.to_string()))?;
+            let receipt = brain_verify::triage(provider.as_ref(), &bundle)
+                .await
+                .map_err(|e| refuse(e.to_string()))?;
+            let mut out = serde_json::to_value(&receipt).map_err(|e| refuse(e.to_string()))?;
+            if let Some(brain_name) = a.brain.as_deref() {
+                let key = a
+                    .key
+                    .unwrap_or_else(|| default_triage_key(&receipt.bundle_digest));
+                let action_str = serde_json::to_value(receipt.action)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default();
+                let receipt_json =
+                    serde_json::to_string(&receipt).map_err(|e| refuse(e.to_string()))?;
+                let body = json!({
+                    "kind": "triage",
+                    "subject_or_manifest": bundle.question,
+                    "verdict_or_action": action_str,
+                    "obligation_or_request_digest": receipt.bundle_digest,
+                    "receipt_json": receipt_json,
+                });
+                let (catalogued_ref, projection) =
+                    catalogue_receipt(state, brain_name, key, body).await?;
+                out["catalogued_ref"] = json!(catalogued_ref);
+                out["projection"] = json!(projection);
+            }
+            Ok(out)
+        }
+        VerifyOp::Replay => {
+            refuse_if_remote(state, "replay")?;
+            let repo_root = need_non_empty(a.repo_root, "repo_root", "replay")?;
+            let manifest = need_non_empty(a.manifest, "manifest", "replay")?;
+            let max_timeout = state.config.verify.replay_timeout_secs;
+            let timeout_secs = match a.timeout_secs {
+                None => max_timeout,
+                Some(0) => {
+                    return Err(refuse("verify replay timeout_secs must be >= 1"));
+                }
+                Some(t) if t > max_timeout => {
+                    return Err(refuse(format!(
+                        "verify replay timeout_secs {t} exceeds [verify] replay_timeout_secs ({max_timeout})"
+                    )));
+                }
+                Some(t) => t,
+            };
+            let manifest_path = {
+                let mp = Path::new(&manifest);
+                if mp.is_absolute() {
+                    mp.to_path_buf()
+                } else {
+                    Path::new(&repo_root).join(mp)
+                }
+            };
+            let opts = ReplayOptions {
+                run_negatives: a.run_negatives.unwrap_or(true),
+                timeout_secs,
+                memory_mib: state.config.verify.memory_mib,
+                data_dir: state.config.verify.data_dir.clone(),
+            };
+            let permit = state
+                .verify_permits
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| refuse("verify concurrency semaphore closed"))?;
+            let root_path = PathBuf::from(&repo_root);
+            let receipt = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                brain_verify::replay_manifest(&manifest_path, &root_path, &opts)
+            })
+            .await
+            .map_err(|e| refuse(format!("verify replay task failed: {e}")))?
+            .map_err(|e| refuse(e.to_string()))?;
+
+            let refs = proof_evidence_refs(&receipt);
+            let mut out = serde_json::to_value(&receipt).map_err(|e| refuse(e.to_string()))?;
+            out["proof_evidence_refs"] = json!(refs);
+            if let Some(brain_name) = a.brain.as_deref() {
+                let key = a
+                    .key
+                    .unwrap_or_else(|| default_replay_key(&receipt.manifest_path, &receipt.receipt_sha256));
+                let receipt_json =
+                    serde_json::to_string(&receipt).map_err(|e| refuse(e.to_string()))?;
+                let body = json!({
+                    "kind": "proof",
+                    "subject_or_manifest": receipt.manifest_path,
+                    "verdict_or_action": receipt.verdict,
+                    "obligation_or_request_digest": receipt.obligation_digest,
+                    "receipt_sha256": receipt.receipt_sha256,
+                    "receipt_json": receipt_json,
+                });
+                let (catalogued_ref, projection) =
+                    catalogue_receipt(state, brain_name, key, body).await?;
+                out["catalogued_ref"] = json!(catalogued_ref);
+                out["projection"] = json!(projection);
+            }
+            Ok(out)
+        }
+        VerifyOp::Freshness => {
+            refuse_if_remote(state, "freshness")?;
+            let repo_root = need_non_empty(a.repo_root, "repo_root", "freshness")?;
+            let receipt = match (a.receipt, a.brain, a.key) {
+                (Some(r), None, None) => r,
+                (None, Some(b), Some(k)) => load_catalogued_receipt(state, &b, &k).await?,
+                (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+                    return Err(refuse(
+                        "verify freshness accepts either inline receipt or (brain, key), not both",
+                    ));
+                }
+                _ => {
+                    return Err(refuse(
+                        "verify freshness requires either receipt or both brain and key",
+                    ));
+                }
+            };
+            let root_path = PathBuf::from(&repo_root);
+            let report = tokio::task::spawn_blocking(move || {
+                brain_verify::check_receipt_freshness_on_disk(&receipt, &root_path)
+            })
+            .await
+            .map_err(|e| refuse(format!("verify freshness task failed: {e}")))?
+            .map_err(|e| refuse(e.to_string()))?;
+            serde_json::to_value(&report).map_err(|e| refuse(e.to_string()))
+        }
+    }
+}

@@ -61,7 +61,7 @@ fn tools_list_matches_the_golden_snapshot() {
         names,
         [
             "attach", "detach", "discover", "delete", "think", "learn", "relearn", "forget",
-            "plan", "state", "query", "bus"
+            "plan", "state", "query", "bus", "decide", "verify"
         ]
     );
 }

@@ -9,6 +9,7 @@ pub mod budget;
 pub mod budget_kernel;
 pub mod config;
 pub mod error;
+pub mod eval_cases;
 pub mod providers;
 pub mod render;
 pub mod types;

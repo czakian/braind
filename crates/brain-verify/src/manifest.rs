@@ -100,57 +100,69 @@ pub struct ComparatorSpec {
     pub paranoid: bool,
 }
 
-/// Validate a repo-relative path string and reject absolute paths, `..`, `.`,
-/// control characters, `.llbc`, and `.olean` artifacts.
+/// Check whether a path has a forbidden generated-artifact extension (`.llbc` or `.olean`).
+pub(crate) fn is_forbidden_artifact_path(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .filter(|lower| lower == "llbc" || lower == "olean")
+}
+
+/// Validate a repo-relative path string strictly against its raw spelling and
+/// reject absolute paths, `..`, `.`, empty/repeated/trailing separators,
+/// backslashes, control characters, `.llbc`, and `.olean` artifacts.
 pub fn validate_rel_path(path: &Path, label: &str) -> Result<String> {
-    if path.as_os_str().is_empty() {
+    let raw = path.to_str().ok_or_else(|| {
+        VerifyError::PathViolation(format!(
+            "{label}: path must be valid UTF-8: {}",
+            path.display()
+        ))
+    })?;
+    if raw.is_empty() {
         return Err(VerifyError::PathViolation(format!(
             "{label}: path must not be empty"
         )));
     }
-    if path.is_absolute() {
+    if path.is_absolute() || raw.starts_with('/') {
         return Err(VerifyError::PathViolation(format!(
-            "{label}: absolute path not allowed: {}",
-            path.display()
+            "{label}: absolute path not allowed: {raw}"
+        )));
+    }
+    if raw.contains('\\') {
+        return Err(VerifyError::PathViolation(format!(
+            "{label}: backslash separator not allowed: {raw}"
+        )));
+    }
+    if raw.ends_with('/') {
+        return Err(VerifyError::PathViolation(format!(
+            "{label}: trailing '/' not allowed: {raw}"
+        )));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(VerifyError::PathViolation(format!(
+            "{label}: control character not allowed in {raw:?}"
         )));
     }
 
     let mut segments = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(seg) => {
-                let s = seg.to_str().ok_or_else(|| {
-                    VerifyError::PathViolation(format!(
-                        "{label}: path must be valid UTF-8: {}",
-                        path.display()
-                    ))
-                })?;
-                if s.is_empty() || s.chars().any(char::is_control) {
-                    return Err(VerifyError::PathViolation(format!(
-                        "{label}: invalid path segment in {}",
-                        path.display()
-                    )));
-                }
-                segments.push(s);
-            }
-            Component::ParentDir => {
+    for seg in raw.split('/') {
+        match seg {
+            "" => {
                 return Err(VerifyError::PathViolation(format!(
-                    "{label}: parent traversal '..' not allowed: {}",
-                    path.display()
+                    "{label}: empty/repeated path separator not allowed: {raw}"
                 )));
             }
-            Component::CurDir => {
+            "." => {
                 return Err(VerifyError::PathViolation(format!(
-                    "{label}: redundant '.' segment not allowed: {}",
-                    path.display()
+                    "{label}: dot segment '.' not allowed: {raw}"
                 )));
             }
-            Component::RootDir | Component::Prefix(_) => {
+            ".." => {
                 return Err(VerifyError::PathViolation(format!(
-                    "{label}: non-relative path not allowed: {}",
-                    path.display()
+                    "{label}: parent traversal '..' not allowed: {raw}"
                 )));
             }
+            _ => segments.push(seg),
         }
     }
 
@@ -160,14 +172,28 @@ pub fn validate_rel_path(path: &Path, label: &str) -> Result<String> {
         )));
     }
 
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        let lower = ext.to_ascii_lowercase();
-        if lower == "llbc" || lower == "olean" {
-            return Err(VerifyError::PathViolation(format!(
-                "{label}: generated artifact '.{lower}' is forbidden as an input: {}",
-                path.display()
-            )));
+    // Confirm Path::components agrees identically (rejecting Windows prefixes, etc.).
+    let mut comp_count = 0usize;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => comp_count += 1,
+            _ => {
+                return Err(VerifyError::PathViolation(format!(
+                    "{label}: non-canonical path component in {raw}"
+                )));
+            }
         }
+    }
+    if comp_count != segments.len() {
+        return Err(VerifyError::PathViolation(format!(
+            "{label}: non-canonical path spelling {raw}"
+        )));
+    }
+
+    if let Some(lower) = is_forbidden_artifact_path(path) {
+        return Err(VerifyError::PathViolation(format!(
+            "{label}: generated artifact '.{lower}' is forbidden as an input: {raw}"
+        )));
     }
 
     Ok(segments.join("/"))
@@ -207,6 +233,12 @@ pub fn resolve_contained_file(
     if !canonical_candidate.is_file() {
         return Err(VerifyError::PathViolation(format!(
             "{label}: path {norm:?} is not a regular file"
+        )));
+    }
+    if let Some(lower) = is_forbidden_artifact_path(&canonical_candidate) {
+        return Err(VerifyError::PathViolation(format!(
+            "{label}: path {norm:?} resolves to forbidden generated artifact '.{lower}': {}",
+            canonical_candidate.display()
         )));
     }
     Ok((canonical_candidate, norm))
@@ -287,6 +319,64 @@ fn validate_module_name(name: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validate a `lake comparator` JSON configuration: must be a JSON object with
+/// string `challenge_module`, string `solution_module`, non-empty string array
+/// `theorem_names`, and string array `permitted_axioms` restricted to
+/// [`STANDARD_AXIOMS`]. Returns the sorted deduplicated permitted axiom names.
+pub fn validate_comparator_config_bytes(bytes: &[u8]) -> Result<Vec<String>> {
+    let val: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| {
+        VerifyError::InvalidManifest(format!("comparator.config is not valid JSON: {e}"))
+    })?;
+    let obj = val.as_object().ok_or_else(|| {
+        VerifyError::InvalidManifest("comparator.config must be a JSON object".into())
+    })?;
+    for key in ["challenge_module", "solution_module"] {
+        match obj.get(key).and_then(serde_json::Value::as_str) {
+            Some(s) if !s.trim().is_empty() => {}
+            _ => {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "comparator.config missing non-empty string {key:?}"
+                )));
+            }
+        }
+    }
+    match obj.get("theorem_names").and_then(serde_json::Value::as_array) {
+        Some(arr)
+            if !arr.is_empty()
+                && arr
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())) => {}
+        _ => {
+            return Err(VerifyError::InvalidManifest(
+                "comparator.config theorem_names must be a non-empty array of strings".into(),
+            ));
+        }
+    }
+    let axioms_arr = obj
+        .get("permitted_axioms")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            VerifyError::InvalidManifest(
+                "comparator.config missing permitted_axioms array".into(),
+            )
+        })?;
+    let mut permitted = BTreeSet::new();
+    for item in axioms_arr {
+        let ax = item.as_str().ok_or_else(|| {
+            VerifyError::InvalidManifest(
+                "comparator.config permitted_axioms entries must be strings".into(),
+            )
+        })?;
+        if !STANDARD_AXIOMS.contains(&ax) {
+            return Err(VerifyError::InvalidManifest(format!(
+                "comparator.config permitted_axioms contains non-standard axiom {ax:?}"
+            )));
+        }
+        permitted.insert(ax.to_string());
+    }
+    Ok(permitted.into_iter().collect())
+}
+
 impl VerifyManifest {
     /// Parse and strictly validate a `verify.toml` manifest against `repo_root`.
     pub fn load(manifest_path: &Path, repo_root: &Path) -> Result<(Self, String, Vec<u8>)> {
@@ -326,11 +416,21 @@ impl VerifyManifest {
             None => None,
         };
 
-        let _ = resolve_contained_file(repo_root, &self.toolchain_file, "toolchain_file")?;
+        let (_, tc_norm) = resolve_contained_file(repo_root, &self.toolchain_file, "toolchain_file")?;
 
         if self.copy_sources.is_empty() {
             return Err(VerifyError::InvalidManifest(
                 "copy_sources must contain at least one source file".into(),
+            ));
+        }
+
+        if self.rust_extract.is_none()
+            && self.lean_modules.is_empty()
+            && self.audit.is_none()
+            && self.comparator.is_none()
+        {
+            return Err(VerifyError::InvalidManifest(
+                "manifest must declare at least one verification step (rust_extract, lean_modules, audit, or comparator)".into(),
             ));
         }
 
@@ -343,6 +443,18 @@ impl VerifyManifest {
                     "duplicate entry {norm:?} in copy_sources"
                 )));
             }
+        }
+
+        // Prevent silent overwrite when toolchain_file is materialized as
+        // <work_dir>/lean-toolchain from a different file than a copied lean-toolchain.
+        let effective_tc_dest = match &work_subdir_norm {
+            Some(sub) => format!("{sub}/lean-toolchain"),
+            None => "lean-toolchain".to_string(),
+        };
+        if seen_sources.contains(&effective_tc_dest) && tc_norm != effective_tc_dest {
+            return Err(VerifyError::InvalidManifest(format!(
+                "toolchain_file {tc_norm:?} conflicts with copy_sources entry {effective_tc_dest:?}"
+            )));
         }
 
         if self.proof_index_helper == Some(true) {
@@ -472,7 +584,44 @@ impl VerifyManifest {
         }
 
         if let Some(comp) = &self.comparator {
-            let _ = resolve_contained_file(repo_root, &comp.config, "comparator.config")?;
+            let (comp_abs, comp_norm) =
+                resolve_contained_file(repo_root, &comp.config, "comparator.config")?;
+            if !seen_sources.contains(&comp_norm) {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "comparator.config {comp_norm:?} must be listed in copy_sources so comparator runs inside the immutable scratch snapshot"
+                )));
+            }
+            let comp_dir = match comp_norm.rsplit_once('/') {
+                Some((dir, _)) => dir.to_string(),
+                None => String::new(),
+            };
+            let lakefile_toml = if comp_dir.is_empty() {
+                "lakefile.toml".to_string()
+            } else {
+                format!("{comp_dir}/lakefile.toml")
+            };
+            let lakefile_lean = if comp_dir.is_empty() {
+                "lakefile.lean".to_string()
+            } else {
+                format!("{comp_dir}/lakefile.lean")
+            };
+            if !seen_sources.contains(&lakefile_toml) && !seen_sources.contains(&lakefile_lean) {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "comparator requires {lakefile_toml:?} or {lakefile_lean:?} in copy_sources"
+                )));
+            }
+            let lake_manifest = if comp_dir.is_empty() {
+                "lake-manifest.json".to_string()
+            } else {
+                format!("{comp_dir}/lake-manifest.json")
+            };
+            if !seen_sources.contains(&lake_manifest) {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "comparator requires {lake_manifest:?} in copy_sources for Lake's read-only bwrap sandbox"
+                )));
+            }
+            let cfg_bytes = fs::read(&comp_abs)?;
+            let _ = validate_comparator_config_bytes(&cfg_bytes)?;
         }
 
         Ok(())

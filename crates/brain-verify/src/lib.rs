@@ -17,9 +17,9 @@ pub use engine::{
 pub use error::{Result, VerifyError};
 pub use freshness_kernel::check_receipt_freshness;
 pub use manifest::{
-    resolve_contained_file, resolve_contained_manifest, validate_rel_path, AuditSpec,
-    ComparatorSpec, LeanModuleSpec, NegativeMutationSpec, RustExtractSpec, VerifyManifest,
-    MANIFEST_SCHEMA, PROOF_RECEIPT_SCHEMA, STANDARD_AXIOMS,
+    resolve_contained_file, resolve_contained_manifest, validate_comparator_config_bytes,
+    validate_rel_path, AuditSpec, ComparatorSpec, LeanModuleSpec, NegativeMutationSpec,
+    RustExtractSpec, VerifyManifest, MANIFEST_SCHEMA, PROOF_RECEIPT_SCHEMA, STANDARD_AXIOMS,
 };
 pub use triage::{
     build_triage_request, triage, verify_rubric_v1_questions, SubjectKind, TriageActionWire,

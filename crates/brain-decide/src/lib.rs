@@ -19,7 +19,7 @@ use async_trait::async_trait;
 pub use budget::{BudgetGuard, BudgetLimits, BudgetSnapshot};
 pub use config::{DecideConfig, DecisionRegistry, ProviderKind, ProviderProfileConfig};
 pub use error::{DecideError, Result};
-pub use providers::fixture::FixtureProvider;
+pub use providers::fixture::{validate_answers_for_request, FixtureProvider};
 pub use providers::gemini::{GeminiDecisionsConfig, GeminiDecisionsProvider};
 pub use providers::openai::{OpenAiCompatConfig, OpenAiCompatProvider};
 pub use types::{

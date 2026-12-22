@@ -506,4 +506,102 @@ async fn triage_rejects_malformed_provider_answers() {
     }
     let err = triage(&BadProvider(ans), &bundle).await.unwrap_err();
     assert!(matches!(err, VerifyError::ProviderWire(_)));
+
+    // Wrong input_digest
+    struct WrongDigestProvider(BTreeMap<String, DecisionAnswer>);
+    #[async_trait::async_trait]
+    impl DecisionProvider for WrongDigestProvider {
+        fn name(&self) -> &str { "wrong-digest" }
+        fn model(&self) -> &str { "wrong" }
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                max_questions: 100,
+                supports_images: false,
+                supports_documents: false,
+                zero_output_tokens: true,
+            }
+        }
+        async fn decide(&self, _request: &DecisionRequest) -> brain_decide::Result<DecisionResponse> {
+            Ok(DecisionResponse {
+                provider: self.name().into(),
+                model: self.model().into(),
+                calibration: CalibrationKind::DeterministicFixture,
+                render_format: brain_decide::RenderFormat::StructuredXml,
+                input_digest: "00".repeat(32),
+                answers: self.0.clone(),
+                usage: DecisionUsage::default(),
+            })
+        }
+    }
+    let valid_ans = make_answers(
+        false,
+        0.9,
+        [
+            (ROUTE_TESTS_ONLY, 0.05),
+            (ROUTE_BOUNDED_KANI, 0.05),
+            (ROUTE_PURE_LEAN4, 0.1),
+            (ROUTE_AENEAS_LEAN4, 0.75),
+            (ROUTE_AENEAS_PLUS_LEAN4, 0.05),
+        ],
+        0.8,
+    );
+    let err = triage(&WrongDigestProvider(valid_ans.clone()), &bundle)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VerifyError::ProviderWire(_)));
+
+    // Contradictory Boolean (prob=0.99, answer=false)
+    let mut bad = valid_ans.clone();
+    bad.insert(
+        Q_MISSING_EVIDENCE.to_string(),
+        DecisionAnswer::Boolean {
+            probability: 0.99,
+            answer: false,
+            confidence: 0.99,
+        },
+    );
+    assert!(matches!(
+        triage(&BadProvider(bad), &bundle).await.unwrap_err(),
+        VerifyError::ProviderWire(_)
+    ));
+
+    // Out-of-range confidence (1.2)
+    let mut bad = valid_ans.clone();
+    if let Some(DecisionAnswer::Choice { confidence, .. }) = bad.get_mut(Q_ROUTE) {
+        *confidence = 1.2;
+    }
+    assert!(matches!(
+        triage(&BadProvider(bad), &bundle).await.unwrap_err(),
+        VerifyError::ProviderWire(_)
+    ));
+
+    // Extra option in route choice
+    let mut bad = valid_ans.clone();
+    if let Some(DecisionAnswer::Choice { probabilities, .. }) = bad.get_mut(Q_ROUTE) {
+        probabilities.insert("bogus_route".into(), 0.0);
+    }
+    assert!(matches!(
+        triage(&BadProvider(bad), &bundle).await.unwrap_err(),
+        VerifyError::ProviderWire(_)
+    ));
+
+    // Unnormalized route distribution
+    let mut bad = valid_ans.clone();
+    if let Some(DecisionAnswer::Choice { probabilities, .. }) = bad.get_mut(Q_ROUTE) {
+        *probabilities.get_mut(ROUTE_AENEAS_LEAN4).unwrap() = 0.2;
+    }
+    assert!(matches!(
+        triage(&BadProvider(bad), &bundle).await.unwrap_err(),
+        VerifyError::ProviderWire(_)
+    ));
+
+    // Non-maximal selected route
+    let mut bad = valid_ans;
+    if let Some(DecisionAnswer::Choice { selected, .. }) = bad.get_mut(Q_ROUTE) {
+        *selected = ROUTE_TESTS_ONLY.into();
+    }
+    assert!(matches!(
+        triage(&BadProvider(bad), &bundle).await.unwrap_err(),
+        VerifyError::ProviderWire(_)
+    ));
 }

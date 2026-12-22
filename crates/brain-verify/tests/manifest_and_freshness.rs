@@ -125,6 +125,14 @@ fn manifest_validation_rejects_unsafe_and_invalid_specs() {
 
     write_file(&repo.path().join("bad.llbc"), "{}");
     write_file(&repo.path().join("bad.olean"), "");
+    write_file(&repo.path().join("sub/bound.rs"), "pub fn f() {}\n");
+    write_file(&repo.path().join("comp/config.json"), r#"{"challenge_module":"Challenge","solution_module":"Solution","theorem_names":["t"],"permitted_axioms":["propext"]}"#);
+    write_file(&repo.path().join("comp/bad_config.json"), r#"{"challenge_module":"Challenge","solution_module":"Solution","theorem_names":["t"],"permitted_axioms":["propext","sorryAx"]}"#);
+    write_file(&repo.path().join("comp/lakefile.toml"), "name = \"comp\"\n");
+    write_file(&repo.path().join("comp/lake-manifest.json"), r#"{"version":"1.1.0","packagesDir":".lake/packages","packages":[],"lakeDir":".lake"}"#);
+    write_file(&repo.path().join("pins/custom.tc"), "leanprover/lean4:v4.36.0\n");
+    symlink(repo.path().join("bad.llbc"), repo.path().join("alias_llbc.rs")).unwrap();
+    symlink(repo.path().join("bad.olean"), repo.path().join("alias_olean.lean")).unwrap();
     write_file(&repo.path().join("ProofIndex.lean"), "import Lean\n");
 
     let bad_manifests = [
@@ -132,6 +140,16 @@ fn manifest_validation_rejects_unsafe_and_invalid_specs() {
             "invalid schema",
             r#"
 schema = "wrong@0"
+name = "t"
+copy_sources = ["bound.rs"]
+[rust_extract]
+entry = "bound.rs"
+"#,
+        ),
+        (
+            "empty pipeline",
+            r#"
+schema = "brain-verify/manifest@1"
 name = "t"
 copy_sources = ["bound.rs"]
 "#,
@@ -142,6 +160,8 @@ copy_sources = ["bound.rs"]
 schema = "brain-verify/manifest@1"
 name = "t"
 copy_sources = ["/etc/passwd"]
+[rust_extract]
+entry = "bound.rs"
 "#,
         ),
         (
@@ -150,6 +170,8 @@ copy_sources = ["/etc/passwd"]
 schema = "brain-verify/manifest@1"
 name = "t"
 copy_sources = ["../secret.rs"]
+[rust_extract]
+entry = "bound.rs"
 "#,
         ),
         (
@@ -158,6 +180,38 @@ copy_sources = ["../secret.rs"]
 schema = "brain-verify/manifest@1"
 name = "t"
 copy_sources = ["./bound.rs"]
+[rust_extract]
+entry = "bound.rs"
+"#,
+        ),
+        (
+            "interior dot segment",
+            r#"
+schema = "brain-verify/manifest@1"
+name = "t"
+copy_sources = ["sub/./bound.rs"]
+[rust_extract]
+entry = "sub/bound.rs"
+"#,
+        ),
+        (
+            "repeated separator",
+            r#"
+schema = "brain-verify/manifest@1"
+name = "t"
+copy_sources = ["sub//bound.rs"]
+[rust_extract]
+entry = "sub/bound.rs"
+"#,
+        ),
+        (
+            "trailing separator",
+            r#"
+schema = "brain-verify/manifest@1"
+name = "t"
+copy_sources = ["bound.rs/"]
+[rust_extract]
+entry = "bound.rs"
 "#,
         ),
         (
@@ -166,6 +220,8 @@ copy_sources = ["./bound.rs"]
 schema = "brain-verify/manifest@1"
 name = "t"
 copy_sources = ["bad.llbc"]
+[rust_extract]
+entry = "bound.rs"
 "#,
         ),
         (
@@ -174,6 +230,79 @@ copy_sources = ["bad.llbc"]
 schema = "brain-verify/manifest@1"
 name = "t"
 copy_sources = ["bad.olean"]
+[rust_extract]
+entry = "bound.rs"
+"#,
+        ),
+        (
+            "contained symlink to llbc",
+            r#"
+schema = "brain-verify/manifest@1"
+name = "t"
+copy_sources = ["bound.rs", "alias_llbc.rs"]
+[rust_extract]
+entry = "bound.rs"
+"#,
+        ),
+        (
+            "contained symlink to olean",
+            r#"
+schema = "brain-verify/manifest@1"
+name = "t"
+copy_sources = ["bound.rs", "alias_olean.lean"]
+[rust_extract]
+entry = "bound.rs"
+"#,
+        ),
+        (
+            "comparator config not in copy_sources",
+            r#"
+schema = "brain-verify/manifest@1"
+name = "t"
+copy_sources = ["bound.rs"]
+[comparator]
+config = "comp/config.json"
+"#,
+        ),
+        (
+            "comparator missing lakefile",
+            r#"
+schema = "brain-verify/manifest@1"
+name = "t"
+copy_sources = ["bound.rs", "comp/config.json"]
+[comparator]
+config = "comp/config.json"
+"#,
+        ),
+        (
+            "comparator missing lake-manifest.json",
+            r#"
+schema = "brain-verify/manifest@1"
+name = "t"
+copy_sources = ["bound.rs", "comp/config.json", "comp/lakefile.toml"]
+[comparator]
+config = "comp/config.json"
+"#,
+        ),
+        (
+            "comparator non-standard permitted_axioms",
+            r#"
+schema = "brain-verify/manifest@1"
+name = "t"
+copy_sources = ["bound.rs", "comp/bad_config.json", "comp/lakefile.toml", "comp/lake-manifest.json"]
+[comparator]
+config = "comp/bad_config.json"
+"#,
+        ),
+        (
+            "toolchain_file conflicts with copy_sources lean-toolchain",
+            r#"
+schema = "brain-verify/manifest@1"
+name = "t"
+toolchain_file = "pins/custom.tc"
+copy_sources = ["bound.rs", "lean-toolchain"]
+[rust_extract]
+entry = "bound.rs"
 "#,
         ),
         (
@@ -182,6 +311,8 @@ copy_sources = ["bad.olean"]
 schema = "brain-verify/manifest@1"
 name = "t"
 copy_sources = ["bound.rs", "bound.rs"]
+[rust_extract]
+entry = "bound.rs"
 "#,
         ),
         (
@@ -190,6 +321,8 @@ copy_sources = ["bound.rs", "bound.rs"]
 schema = "brain-verify/manifest@1"
 name = "t"
 copy_sources = ["escape.rs"]
+[rust_extract]
+entry = "escape.rs"
 "#,
         ),
         (
@@ -521,4 +654,239 @@ expect_substring = "THIS_STRING_WILL_NEVER_APPEAR"
     )
     .unwrap_err();
     assert!(matches!(err, VerifyError::NegativeMismatch { .. }));
+}
+
+fn recompute_receipt_digests(receipt: &mut VerificationReceipt) {
+    use sha2::{Digest, Sha256};
+    let hex = |bytes: &[u8]| {
+        let mut h = Sha256::new();
+        h.update(bytes);
+        format!("{:x}", h.finalize())
+    };
+    let payload = json!({
+        "manifest_sha256": receipt.manifest_sha256,
+        "source_shas": receipt.source_shas,
+        "claims": receipt.claims,
+        "axioms_union": receipt.axioms_union,
+        "proof_index_helper_sha256": receipt.proof_index_helper_sha256,
+        "expected_index_sha256": receipt.expected_index_sha256,
+        "comparator_config": receipt.comparator.as_ref().map(|c| (&c.config, c.paranoid)),
+    });
+    receipt.obligation_digest = hex(&serde_json::to_vec(&payload).unwrap());
+    receipt.receipt_sha256.clear();
+    receipt.receipt_sha256 = hex(&serde_json::to_vec(receipt).unwrap());
+}
+
+#[test]
+fn non_proof_verdict_and_recomputed_tampered_receipts_and_crate_override() {
+    // 1. Extraction-only manifest cannot earn verdict="proved" or fresh=true.
+    let repo = minimal_repo();
+    write_file(
+        &repo.path().join("extract_only.toml"),
+        r#"
+schema = "brain-verify/manifest@1"
+name = "extract-only"
+copy_sources = ["bound.rs"]
+[rust_extract]
+entry = "bound.rs"
+edition = "2024"
+"#,
+    );
+    let ex_receipt = replay_manifest(
+        &repo.path().join("extract_only.toml"),
+        repo.path(),
+        &ReplayOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(ex_receipt.verdict, "extracted");
+    let ex_report = check_receipt_freshness_on_disk(&ex_receipt, repo.path()).unwrap();
+    assert!(!ex_report.fresh && !ex_report.verdict_proved);
+
+    // 2. Missing pinned binaries must fail loudly (no PATH fallback).
+    let err = replay_manifest(
+        &repo.path().join("extract_only.toml"),
+        repo.path(),
+        &ReplayOptions {
+            data_dir: Some(Path::new("/nonexistent/braind-lean4-pin").to_path_buf()),
+            ..ReplayOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, VerifyError::Toolchain(_)));
+
+    // 3. Explicit crate_name override + nested work_subdir + custom toolchain_file outside ancestors.
+    let repo2 = tempfile::tempdir().unwrap();
+    write_file(
+        &repo2.path().join("pins/custom.tc"),
+        "leanprover/lean4:v4.36.0\n",
+    );
+    write_file(
+        &repo2.path().join("proof/bound.rs"),
+        "pub fn within(actual: u32, limit: u32) -> bool {\n    actual <= limit\n}\n",
+    );
+    write_file(
+        &repo2.path().join("proof/BoundProof.lean"),
+        concat!(
+            "import AltBound\n",
+            "open Aeneas Aeneas.Std\n\n",
+            "theorem within_spec (x y : U32) :\n",
+            "    alt_bound.within x y = Result.ok true ↔ x.val ≤ y.val := by\n",
+            "  simp only [alt_bound.within, Result.ok.injEq, decide_eq_true_eq]\n",
+            "  rfl\n",
+        ),
+    );
+    write_file(
+        &repo2.path().join("proof/Audit.lean"),
+        concat!(
+            "import ProofIndex\n",
+            "import BoundProof\n\n",
+            "run_cmd Lean.Elab.Command.liftTermElabM do\n",
+            "  printProofIndex #[`within_spec]\n",
+        ),
+    );
+    write_file(
+        &repo2.path().join("proof/index.json"),
+        &serde_json::to_string_pretty(&json!({
+            "lean": "4.36.0",
+            "claims": [{
+                "theorem": "within_spec",
+                "statement": "∀ (x y : Aeneas.Std.U32), alt_bound.within x y = Aeneas.Std.Result.ok true ↔ ↑x ≤ ↑y",
+                "axioms": ["propext", "Classical.choice", "Quot.sound"],
+                "directSelectedDependencies": []
+            }]
+        }))
+        .unwrap(),
+    );
+    write_file(
+        &repo2.path().join("verify.toml"),
+        r#"
+schema = "brain-verify/manifest@1"
+name = "alt-crate"
+toolchain_file = "pins/custom.tc"
+work_subdir = "proof"
+copy_sources = ["proof/bound.rs", "proof/BoundProof.lean", "proof/Audit.lean"]
+proof_index_helper = true
+
+[rust_extract]
+entry = "bound.rs"
+edition = "2024"
+crate_name = "alt_bound"
+
+[[lean_modules]]
+name = "AltBound"
+
+[[lean_modules]]
+name = "BoundProof"
+
+[audit]
+module = "Audit"
+expected_index = "proof/index.json"
+
+[[negatives]]
+name = "flip_rust_le"
+file = "proof/bound.rs"
+find = "actual <= limit"
+replace = "actual < limit"
+"#,
+    );
+    let receipt = replay_manifest(
+        &repo2.path().join("verify.toml"),
+        repo2.path(),
+        &ReplayOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(receipt.verdict, "proved");
+    assert!(check_receipt_freshness_on_disk(&receipt, repo2.path()).unwrap().fresh);
+
+    // 4. Omitting an input and recomputing digests STILL fails freshness.
+    let mut omitted = receipt.clone();
+    omitted.source_shas.remove("proof/bound.rs");
+    recompute_receipt_digests(&mut omitted);
+    let r = check_receipt_freshness_on_disk(&omitted, repo2.path()).unwrap();
+    assert!(!r.fresh && !r.all_inputs_match);
+    assert!(r.missing_files.contains(&"proof/bound.rs".to_string()));
+
+    // 5. Mutating a claim and recomputing digests STILL fails freshness against expected_index.
+    let mut changed_claim = receipt.clone();
+    changed_claim.claims[0].statement = "True".into();
+    recompute_receipt_digests(&mut changed_claim);
+    let r = check_receipt_freshness_on_disk(&changed_claim, repo2.path()).unwrap();
+    assert!(!r.fresh && !r.obligation_matches);
+}
+
+#[test]
+fn comparator_runs_in_scratch_snapshot_and_detects_solution_drift() {
+    let repo = tempfile::tempdir().unwrap();
+    write_file(
+        &repo.path().join("lean-toolchain"),
+        "leanprover/lean4:v4.36.0\n",
+    );
+    write_file(
+        &repo.path().join("lakefile.toml"),
+        concat!(
+            "name = \"compdemo\"\n",
+            "defaultTargets = [\"Challenge\", \"Solution\"]\n\n",
+            "[[lean_lib]]\nname = \"Challenge\"\n\n",
+            "[[lean_lib]]\nname = \"Solution\"\n",
+        ),
+    );
+    write_file(
+        &repo.path().join("lake-manifest.json"),
+        r#"{"version":"1.1.0","packagesDir":".lake/packages","packages":[],"lakeDir":".lake"}"#,
+    );
+    write_file(
+        &repo.path().join("Challenge.lean"),
+        "theorem add_comm_demo (a b : Nat) : a + b = b + a := by sorry\n",
+    );
+    write_file(
+        &repo.path().join("Solution.lean"),
+        "theorem add_comm_demo (a b : Nat) : a + b = b + a := Nat.add_comm a b\n",
+    );
+    write_file(
+        &repo.path().join("comparator.json"),
+        &serde_json::to_string_pretty(&json!({
+            "challenge_module": "Challenge",
+            "solution_module": "Solution",
+            "theorem_names": ["add_comm_demo"],
+            "definition_names": [],
+            "permitted_axioms": ["propext", "Quot.sound", "Classical.choice"]
+        }))
+        .unwrap(),
+    );
+    write_file(
+        &repo.path().join("verify.toml"),
+        r#"
+schema = "brain-verify/manifest@1"
+name = "comp-demo"
+copy_sources = [
+  "lakefile.toml",
+  "lake-manifest.json",
+  "Challenge.lean",
+  "Solution.lean",
+  "comparator.json",
+]
+
+[comparator]
+config = "comparator.json"
+paranoid = false
+"#,
+    );
+
+    let receipt = replay_manifest(
+        &repo.path().join("verify.toml"),
+        repo.path(),
+        &ReplayOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(receipt.verdict, "proved");
+    assert_eq!(receipt.comparator.as_ref().unwrap().exit_code, 0);
+    assert!(check_receipt_freshness_on_disk(&receipt, repo.path()).unwrap().fresh);
+
+    write_file(
+        &repo.path().join("Solution.lean"),
+        "theorem add_comm_demo (a b : Nat) : a + b = b + a := by exact Nat.add_comm a b\n",
+    );
+    let r = check_receipt_freshness_on_disk(&receipt, repo.path()).unwrap();
+    assert!(!r.fresh);
+    assert!(r.drifted_files.contains(&"Solution.lean".to_string()));
 }

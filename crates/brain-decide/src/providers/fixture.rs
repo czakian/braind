@@ -49,7 +49,7 @@ impl FixtureProvider {
         answers: BTreeMap<String, DecisionAnswer>,
     ) -> Result<()> {
         request.validate()?;
-        validate_recorded_answers(self.name(), request, &answers)?;
+        validate_answers_for_request(self.name(), request, &answers)?;
         self.insert_recorded(request.request_digest(), answers);
         Ok(())
     }
@@ -59,13 +59,17 @@ fn validate_unit_f64(provider: &str, qid: &str, field: &str, v: f64) -> Result<(
     if !v.is_finite() || !(0.0..=1.0).contains(&v) {
         return Err(DecideError::ProviderWire {
             provider: provider.into(),
-            detail: format!("recorded fixture {qid:?}: {field} must be finite in [0, 1], got {v}"),
+            detail: format!("answer {qid:?}: {field} must be finite in [0, 1], got {v}"),
         });
     }
     Ok(())
 }
 
-fn validate_recorded_answers(
+/// Strictly validate a response answer map against its originating
+/// [`DecisionRequest`] (exact question set, unit ranges, normalized
+/// distributions, Boolean consistency, winning selections, rubric legend and
+/// expected/normalized score consistency).
+pub fn validate_answers_for_request(
     provider: &str,
     request: &DecisionRequest,
     answers: &BTreeMap<String, DecisionAnswer>,
@@ -299,7 +303,7 @@ impl DecisionProvider for FixtureProvider {
             .get(&request_digest)
             .cloned()
         {
-            validate_recorded_answers(self.name(), request, &answers)?;
+            validate_answers_for_request(self.name(), request, &answers)?;
             return Ok(DecisionResponse {
                 provider: self.name().to_string(),
                 model: self.model().to_string(),

@@ -485,8 +485,8 @@ impl DecisionProvider for GeminiDecisionsProvider {
                             let rep_out = u.total_output_tokens.unwrap_or(0);
                             let rep_in = u
                                 .total_input_tokens
-                                .or(u.initial_input_tokens)
                                 .or_else(|| u.total_tokens.map(|t| t.saturating_sub(rep_out)))
+                                .or(u.initial_input_tokens)
                                 .unwrap_or(est_tokens);
                             (rep_in, rep_out)
                         }

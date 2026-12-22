@@ -327,32 +327,19 @@ pub fn build_triage_request(bundle: &VerificationBundle) -> Result<DecisionReque
 }
 
 fn to_bp(value: f64, label: &str) -> Result<u16> {
-    if !value.is_finite() {
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
         return Err(VerifyError::ProviderWire(format!(
-            "non-finite value for {label}: {value}"
+            "value for {label} must be finite in [0, 1], got {value}"
         )));
     }
-    Ok((value.clamp(0.0, 1.0) * 10_000.0).round() as u16)
+    Ok((value * 10_000.0).round() as u16)
 }
 
 fn extract_rubric(answers: &BTreeMap<String, DecisionAnswer>, qid: &str) -> Result<f64> {
     match answers.get(qid) {
         Some(DecisionAnswer::Rubric {
-            normalized_score,
-            expected_score,
-            confidence,
-            ..
-        }) => {
-            if !normalized_score.is_finite()
-                || !expected_score.is_finite()
-                || !confidence.is_finite()
-            {
-                return Err(VerifyError::ProviderWire(format!(
-                    "rubric answer {qid:?} contains non-finite scores"
-                )));
-            }
-            Ok(*normalized_score)
-        }
+            normalized_score, ..
+        }) => Ok(*normalized_score),
         Some(_) => Err(VerifyError::ProviderWire(format!(
             "expected rubric answer for {qid:?}"
         ))),
@@ -380,19 +367,22 @@ pub async fn triage(
     let request = build_triage_request(bundle)?;
     let response = provider.decide(&request).await?;
 
+    let expected_input_digest = request.input_digest();
+    if response.input_digest != expected_input_digest {
+        return Err(VerifyError::ProviderWire(format!(
+            "provider response input_digest mismatch: expected {expected_input_digest}, got {}",
+            response.input_digest
+        )));
+    }
+    brain_decide::validate_answers_for_request(&response.provider, &request, &response.answers)
+        .map_err(|e| VerifyError::ProviderWire(e.to_string()))?;
+
     let (missing_evidence, missing_evidence_prob) = match response.answers.get(Q_MISSING_EVIDENCE) {
         Some(DecisionAnswer::Boolean {
             probability,
             answer,
-            confidence,
-        }) => {
-            if !probability.is_finite() || !confidence.is_finite() {
-                return Err(VerifyError::ProviderWire(
-                    "missing_evidence boolean answer contains non-finite values".into(),
-                ));
-            }
-            (*answer, *probability)
-        }
+            ..
+        }) => (*answer, *probability),
         Some(_) => {
             return Err(VerifyError::ProviderWire(
                 "expected boolean answer for missing_evidence".into(),
@@ -410,14 +400,7 @@ pub async fn triage(
             probabilities,
             confidence,
             ..
-        }) => {
-            if !confidence.is_finite() {
-                return Err(VerifyError::ProviderWire(
-                    "route choice answer contains non-finite confidence".into(),
-                ));
-            }
-            (confidence.clamp(0.0, 1.0), probabilities.clone())
-        }
+        }) => (*confidence, probabilities.clone()),
         Some(_) => {
             return Err(VerifyError::ProviderWire(
                 "expected choice answer for route".into(),
@@ -466,13 +449,13 @@ pub async fn triage(
         action: action.into(),
         scores: TriageScores {
             missing_evidence,
-            missing_evidence_prob: missing_evidence_prob.clamp(0.0, 1.0),
+            missing_evidence_prob,
             route_confidence,
             route_probabilities,
-            core_isolability: core_isolability.clamp(0.0, 1.0),
-            blast_radius: blast_radius.clamp(0.0, 1.0),
-            spec_clarity: spec_clarity.clamp(0.0, 1.0),
-            formal_roi: formal_roi.clamp(0.0, 1.0),
+            core_isolability,
+            blast_radius,
+            spec_clarity,
+            formal_roi,
             min_confidence: min_conf,
             min_formal_roi: min_roi,
         },

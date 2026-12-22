@@ -1061,7 +1061,7 @@ async fn gemini_normalizes_rounded_probs_reconciles_malformed_answer_and_redacts
                     "route": { "type": "choice", "choice": "aeneas_lean4", "probabilities": { "aeneas_lean4": 0.9, "tests_only": 0.1 }, "confidence": 0.9 },
                     "roi": { "type": "score", "score": 2.0, "probabilities": { "0": 0.0, "1": 0.0, "2": 1.0 }, "legend": {}, "confidence": 1.0 }
                 },
-                "usage": { "total_tokens": 500, "total_output_tokens": 100 }
+                "usage": { "total_tokens": 1000, "total_output_tokens": 100 }
             }))
         }),
     );
@@ -1074,8 +1074,37 @@ async fn gemini_normalizes_rounded_probs_reconciles_malformed_answer_and_redacts
     })
     .unwrap();
     let r_agg = p_agg.decide(&sample_request()).await.unwrap();
-    assert_eq!(r_agg.usage.input_tokens, 400);
+    assert_eq!(r_agg.usage.input_tokens, 900);
     assert_eq!(r_agg.usage.output_tokens, 100);
+    assert_eq!(p_agg.budget_guard().snapshot().total_tokens_used, 1000);
+
+    // Mixed fallback: when total_input_tokens is absent, prefer aggregate minus
+    // output over initial_input_tokens so telemetry matches reconciled usage.
+    let app_mix = Router::new().route(
+        "/v1beta/decisions",
+        post(|| async {
+            Json(json!({
+                "answers": {
+                    "is_pure": { "type": "noul", "noul": 0.9, "confidence": 0.9 },
+                    "route": { "type": "choice", "choice": "aeneas_lean4", "probabilities": { "aeneas_lean4": 0.9, "tests_only": 0.1 }, "confidence": 0.9 },
+                    "roi": { "type": "score", "score": 2.0, "probabilities": { "0": 0.0, "1": 0.0, "2": 1.0 }, "legend": {}, "confidence": 1.0 }
+                },
+                "usage": { "initial_input_tokens": 200, "total_tokens": 1000, "total_output_tokens": 0 }
+            }))
+        }),
+    );
+    let addr_mix = spawn_router(app_mix).await;
+    let p_mix = GeminiDecisionsProvider::new(GeminiDecisionsConfig {
+        endpoint: format!("http://{addr_mix}/v1beta/decisions"),
+        api_key_file: Some(kp_u.clone()),
+        api_key_env: None,
+        ..GeminiDecisionsConfig::default()
+    })
+    .unwrap();
+    let r_mix = p_mix.decide(&sample_request()).await.unwrap();
+    assert_eq!(r_mix.usage.input_tokens, 1000);
+    assert_eq!(r_mix.usage.output_tokens, 0);
+    assert_eq!(p_mix.budget_guard().snapshot().total_tokens_used, 1000);
 
     // 8. Usage JSON arrays MUST be rejected on both Gemini and OpenAI.
     let app_garr = Router::new().route(

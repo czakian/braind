@@ -47,11 +47,15 @@ enough to read at session start, with depth behind pointers.
 Live `decide` and `verify` (`op: "triage"`) calls accept either a single
 `profile` (`"gemini"`, `"openai"`, or a local `openai_compat` profile) returning
 `answers[qid]`, or `profiles: ["gemini", "openai"]` to compare models
-side-by-side returning `results[profile].answers[qid]`, `comparisons[qid]`, and
-`summary` (all selected providers prepare and reserve budget before any request
-is sent; OpenAI `gpt-6-luna` accepts `1..=400` questions, `2..=10` rubric
-levels, and `input_text`/`input_json`/`input_image` with no `document`). Live
-calls require **either** an
+side-by-side (`decide` returns `results[profile].answers[qid]`,
+`comparisons[qid]`, and `summary`; `verify` triage returns
+`receipts[profile].answers[qid]`, `consensus_action`, `unanimous_action`,
+optional `pair_consensus`, `total_input_tokens`, and `total_output_tokens`).
+All selected providers preflight before any budget reservation, then prepare
+and reserve budget before any request is sent. OpenAI `gpt-6-luna` accepts
+`1..=400` questions, `2..=10` rubric levels, and
+`input_text`/`input_json`/`input_image` (up to `16,384` rendered parts, no
+`document`). Live calls require **either** an
 API key (`~/.braind/gemini_api_key` `0600` / `GEMINI_API_KEY` for `gemini`;
 `~/.braind/openai_api_key` `0600` / `OPENAI_API_KEY` for `openai`) **or** a
 local `openai_compat` decision model configured in `~/.braind/config.toml`.

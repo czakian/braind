@@ -1211,3 +1211,256 @@ async fn openai_decisions_emits_native_input_json_enforces_bounds_and_normalizes
         DecideError::ProviderWire { .. }
     ));
 }
+
+#[tokio::test]
+async fn turn2_regressions_two_phase_preflight_malformed_usage_part_cap_and_overflow() {
+    use async_trait::async_trait;
+    use brain_decide::{BudgetGuard, DecisionResponse, DecisionUsage, RenderFormat};
+
+    // 1. Two-phase preflight: provider #2 MUST observe ZERO reservations on
+    //    provider #1's guard during its own preflight().
+    struct InspectFirstGuardProvider {
+        guard: Arc<BudgetGuard>,
+        observed_zero: Arc<std::sync::atomic::AtomicBool>,
+    }
+    #[async_trait]
+    impl DecisionProvider for InspectFirstGuardProvider {
+        fn name(&self) -> &str {
+            "inspector"
+        }
+        fn model(&self) -> &str {
+            "stub"
+        }
+        fn capabilities(&self) -> brain_decide::ProviderCapabilities {
+            brain_decide::ProviderCapabilities {
+                max_questions: 100,
+                supports_images: false,
+                supports_documents: false,
+                zero_output_tokens: true,
+            }
+        }
+        fn preflight(&self, _req: &DecisionRequest) -> brain_decide::Result<()> {
+            let snap = self.guard.snapshot();
+            self.observed_zero.store(
+                snap.rpm_used == 0
+                    && snap.tpm_used == 0
+                    && snap.rpd_used == 0
+                    && snap.total_tokens_used == 0,
+                Ordering::SeqCst,
+            );
+            Err(DecideError::MissingCredentials {
+                provider: "inspector".into(),
+                detail: "deliberate preflight failure".into(),
+            })
+        }
+        async fn decide(&self, _req: &DecisionRequest) -> brain_decide::Result<DecisionResponse> {
+            panic!("must never be dispatched")
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let gem_key = write_key_file(&dir, "gemini_api_key", "mock-gem");
+    let gem = Arc::new(
+        GeminiDecisionsProvider::new(GeminiDecisionsConfig {
+            profile_name: "gemini".into(),
+            endpoint: "http://127.0.0.1:1/v1beta/decisions".into(),
+            api_key_file: Some(gem_key),
+            ..GeminiDecisionsConfig::default()
+        })
+        .unwrap(),
+    );
+    let observed_zero = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let inspector = Arc::new(InspectFirstGuardProvider {
+        guard: gem.budget_arc(),
+        observed_zero: Arc::clone(&observed_zero),
+    });
+    assert!(matches!(
+        decide_many(vec![gem.clone(), inspector], &sample_request())
+            .await
+            .unwrap_err(),
+        DecideError::MissingCredentials { .. }
+    ));
+    assert!(
+        observed_zero.load(Ordering::SeqCst),
+        "provider #2 observed a reservation on provider #1 during preflight()"
+    );
+
+    // 2. Malformed OpenAI responses with usable token counts above reservation
+    //    must reconcile those counts before returning ProviderWire.
+    let oai_key = write_key_file(&dir, "openai_api_key", "mock-usage-key");
+    let malformed_cases = vec![
+        (
+            "bad_answers_container",
+            json!({
+                "model": "gpt-6-luna",
+                "answers": { "not": "an array" },
+                "usage": { "input_tokens": 9999, "output_tokens": 0, "total_tokens": 9999 }
+            }),
+        ),
+        (
+            "bad_output_tokens_sibling",
+            json!({
+                "model": "gpt-6-luna",
+                "answers": [],
+                "usage": { "input_tokens": 9999, "output_tokens": "oops", "total_tokens": 9999 }
+            }),
+        ),
+        (
+            "bad_cache_details",
+            json!({
+                "model": "gpt-6-luna",
+                "answers": [],
+                "usage": {
+                    "input_tokens": 9999,
+                    "output_tokens": 0,
+                    "total_tokens": 9999,
+                    "input_tokens_details": { "cached_tokens": "bad" }
+                }
+            }),
+        ),
+    ];
+    for (label, body) in malformed_cases {
+        let b_clone = body.clone();
+        let app = Router::new().route(
+            "/v1/decisions",
+            post(move || {
+                let v = b_clone.clone();
+                async move { Json(v) }
+            }),
+        );
+        let addr = spawn_router(app).await;
+        let provider = OpenAiDecisionsProvider::new(OpenAiDecisionsConfig {
+            endpoint: format!("http://{addr}/v1/decisions"),
+            api_key_file: Some(oai_key.clone()),
+            ..OpenAiDecisionsConfig::default()
+        })
+        .unwrap();
+        assert!(
+            matches!(
+                provider.decide(&sample_request()).await.unwrap_err(),
+                DecideError::ProviderWire { .. }
+            ),
+            "case {label} should fail ProviderWire"
+        );
+        assert_eq!(
+            provider.budget_guard().snapshot().total_tokens_used,
+            9999,
+            "case {label} dropped usable reported token usage"
+        );
+    }
+
+    // 3. Content-part cap: 16,384 passes preflight; 16,385 and mixed >16,384 fail.
+    let cap_provider = OpenAiDecisionsProvider::new(OpenAiDecisionsConfig {
+        endpoint: "http://127.0.0.1:1/v1/decisions".into(),
+        api_key_file: Some(oai_key.clone()),
+        ..OpenAiDecisionsConfig::default()
+    })
+    .unwrap();
+    let q_only: BTreeMap<String, DecisionQuestion> = [(
+        "q".into(),
+        DecisionQuestion::Boolean {
+            instructions: "ok?".into(),
+            true_description: None,
+            false_description: None,
+        },
+    )]
+    .into_iter()
+    .collect();
+    let mk_json_req = |count: usize, with_caption_on_first: bool| DecisionRequest {
+        blocks: (0..count)
+            .map(|i| InputBlock::Json {
+                label: if with_caption_on_first && i == 0 {
+                    Some("cap".into())
+                } else {
+                    None
+                },
+                data: json!({}),
+            })
+            .collect(),
+        questions: q_only.clone(),
+        render_format: Some(RenderFormat::StructuredXml),
+    };
+    assert!(cap_provider.preflight(&mk_json_req(16_384, false)).is_ok());
+    assert!(matches!(
+        cap_provider.preflight(&mk_json_req(16_385, false)),
+        Err(DecideError::InvalidRequest(ref m)) if m.contains("16384")
+    ));
+    // Caption on first JSON block creates an extra Text part -> 16,385 total parts.
+    assert!(matches!(
+        cap_provider.preflight(&mk_json_req(16_384, true)),
+        Err(DecideError::InvalidRequest(ref m)) if m.contains("16384")
+    ));
+
+    // 4. Token aggregation overflow in decide_many returns ProviderWire cleanly.
+    struct UsageStub {
+        name: &'static str,
+        in_tok: u64,
+        out_tok: u64,
+    }
+    #[async_trait]
+    impl DecisionProvider for UsageStub {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn model(&self) -> &str {
+            "stub"
+        }
+        fn capabilities(&self) -> brain_decide::ProviderCapabilities {
+            brain_decide::ProviderCapabilities {
+                max_questions: 100,
+                supports_images: false,
+                supports_documents: false,
+                zero_output_tokens: true,
+            }
+        }
+        async fn decide(&self, req: &DecisionRequest) -> brain_decide::Result<DecisionResponse> {
+            Ok(DecisionResponse {
+                provider: self.name.into(),
+                model: "stub".into(),
+                calibration: CalibrationKind::DeterministicFixture,
+                render_format: req.render_format.unwrap_or_default(),
+                input_digest: req.input_digest(),
+                answers: [(
+                    "q".into(),
+                    DecisionAnswer::Boolean {
+                        probability: 0.9,
+                        answer: true,
+                        confidence: 0.9,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                usage: DecisionUsage {
+                    input_tokens: self.in_tok,
+                    output_tokens: self.out_tok,
+                    latency_ms: 0,
+                },
+            })
+        }
+    }
+    let req_small = mk_json_req(1, false);
+    assert!(matches!(
+        decide_many(
+            vec![
+                Arc::new(UsageStub { name: "a", in_tok: u64::MAX, out_tok: 0 }),
+                Arc::new(UsageStub { name: "b", in_tok: 1, out_tok: 0 }),
+            ],
+            &req_small
+        )
+        .await
+        .unwrap_err(),
+        DecideError::ProviderWire { ref detail, .. } if detail.contains("input_tokens")
+    ));
+    assert!(matches!(
+        decide_many(
+            vec![
+                Arc::new(UsageStub { name: "a", in_tok: 0, out_tok: u64::MAX }),
+                Arc::new(UsageStub { name: "b", in_tok: 0, out_tok: 1 }),
+            ],
+            &req_small
+        )
+        .await
+        .unwrap_err(),
+        DecideError::ProviderWire { ref detail, .. } if detail.contains("output_tokens")
+    ));
+}

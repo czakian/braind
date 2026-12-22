@@ -31,6 +31,7 @@ pub const DEFAULT_OPENAI_DECISION_MODEL: &str = "gpt-6-luna";
 pub const MAX_OPENAI_DECISIONS_QUESTIONS: usize = 400;
 pub const MAX_OPENAI_SCORE_LEVELS: usize = 10;
 pub const MAX_PROMPT_CACHE_KEY_LEN: usize = 64;
+pub const MAX_OPENAI_CONTENT_PARTS: usize = 16_384;
 
 const PROB_SUM_TOLERANCE: f64 = 0.02;
 const CHOICE_MAX_TOLERANCE: f64 = 1e-3;
@@ -205,6 +206,13 @@ impl OpenAiDecisionsProvider {
         }
         let render_format = request.render_format.unwrap_or_default();
         let parts = render_blocks_openai(&request.blocks, render_format);
+        if parts.len() > MAX_OPENAI_CONTENT_PARTS {
+            return Err(DecideError::InvalidRequest(format!(
+                "provider {:?}: OpenAI Decisions supports at most {MAX_OPENAI_CONTENT_PARTS} rendered content parts per user message, got {}",
+                self.cfg.profile_name,
+                parts.len()
+            )));
+        }
         for part in &parts {
             match part {
                 OpenAiRenderedPart::Document { .. } => {
@@ -402,9 +410,11 @@ fn build_wire_request(
 #[derive(Debug, Deserialize)]
 struct WireEnvelope {
     #[serde(default)]
-    model: Option<String>,
-    answers: Vec<Value>,
-    usage: Value,
+    model: Option<Value>,
+    #[serde(default)]
+    answers: Option<Value>,
+    #[serde(default)]
+    usage: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -525,23 +535,32 @@ impl OpenAiDecisionsProvider {
                 ),
             })?;
 
-        // Usage must be a strict object with non-negative input/output/total tokens.
+        // Reconcile usable token counts BEFORE strictly validating usage details,
+        // `answers`, or `model` (matching gemini.rs and openai.rs).
         // cached_tokens and cache_write_tokens are already included in input_tokens.
-        if !envelope.usage.is_object() {
-            return Err(DecideError::ProviderWire {
-                provider: self.cfg.profile_name.clone(),
-                detail: "usage must be a JSON object".into(),
-            });
+        let usage_val = envelope.usage.ok_or_else(|| DecideError::ProviderWire {
+            provider: self.cfg.profile_name.clone(),
+            detail: "response omitted `usage`".into(),
+        })?;
+        let usage_obj = usage_val.as_object().ok_or_else(|| DecideError::ProviderWire {
+            provider: self.cfg.profile_name.clone(),
+            detail: "usage must be a JSON object".into(),
+        })?;
+        let u_in = usage_obj.get("input_tokens").and_then(Value::as_u64);
+        let u_out = usage_obj.get("output_tokens").and_then(Value::as_u64);
+        let u_tot = usage_obj.get("total_tokens").and_then(Value::as_u64);
+        if u_in.is_some() || u_out.is_some() || u_tot.is_some() {
+            let comp = u_in.unwrap_or(0).saturating_add(u_out.unwrap_or(0));
+            reservation.commit_actual(comp.max(u_tot.unwrap_or(0)));
         }
         let u: WireUsage =
-            serde_json::from_value(envelope.usage).map_err(|e| DecideError::ProviderWire {
+            serde_json::from_value(usage_val).map_err(|e| DecideError::ProviderWire {
                 provider: self.cfg.profile_name.clone(),
                 detail: format!(
                     "invalid usage object: {}",
                     sanitize_error_text(&e.to_string(), Some(&api_key))
                 ),
             })?;
-        let comp_total = u.input_tokens.saturating_add(u.output_tokens);
         if u.total_tokens < u.input_tokens {
             return Err(DecideError::ProviderWire {
                 provider: self.cfg.profile_name.clone(),
@@ -551,22 +570,34 @@ impl OpenAiDecisionsProvider {
                 ),
             });
         }
-        reservation.commit_actual(comp_total.max(u.total_tokens));
 
-        if envelope.answers.len() != request.questions.len() {
+        let answers_val = envelope.answers.ok_or_else(|| DecideError::ProviderWire {
+            provider: self.cfg.profile_name.clone(),
+            detail: "response omitted `answers`".into(),
+        })?;
+        let wire_answers: Vec<Value> =
+            serde_json::from_value(answers_val).map_err(|e| DecideError::ProviderWire {
+                provider: self.cfg.profile_name.clone(),
+                detail: format!(
+                    "invalid answers array: {}",
+                    sanitize_error_text(&e.to_string(), Some(&api_key))
+                ),
+            })?;
+
+        if wire_answers.len() != request.questions.len() {
             return Err(DecideError::ProviderWire {
                 provider: self.cfg.profile_name.clone(),
                 detail: format!(
                     "expected {} answers, got {}",
                     request.questions.len(),
-                    envelope.answers.len()
+                    wire_answers.len()
                 ),
             });
         }
 
         let prov = self.cfg.profile_name.as_str();
         let mut answers = BTreeMap::new();
-        for ((qid, q), raw_ans) in request.questions.iter().zip(envelope.answers.iter()) {
+        for ((qid, q), raw_ans) in request.questions.iter().zip(wire_answers.iter()) {
             let obj = raw_ans.as_object().ok_or_else(|| DecideError::ProviderWire {
                 provider: prov.into(),
                 detail: format!("answer for {qid:?} must be a JSON object"),
@@ -870,12 +901,17 @@ impl OpenAiDecisionsProvider {
             answers.insert(qid.clone(), parsed);
         }
 
-        let model = validate_response_model(
-            prov,
-            envelope.model.as_deref(),
-            &self.cfg.model,
-            &api_key,
-        )?;
+        let raw_model = match &envelope.model {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => {
+                return Err(DecideError::ProviderWire {
+                    provider: prov.into(),
+                    detail: "response contained invalid model identifier".into(),
+                });
+            }
+        };
+        let model = validate_response_model(prov, raw_model, &self.cfg.model, &api_key)?;
         validate_answers_for_request(prov, request, &answers)?;
         Ok(DecisionResponse {
             provider: self.cfg.profile_name.clone(),

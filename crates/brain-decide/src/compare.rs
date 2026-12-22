@@ -176,6 +176,15 @@ pub async fn decide_many(
     let profile_order: Vec<String> = providers.iter().map(|p| p.name().to_string()).collect();
     validate_profile_list(&profile_order)?;
 
+    // Phase 1: Validate ALL providers (request compatibility, modalities,
+    // endpoints, headers, credentials) BEFORE touching any budget guard.
+    for provider in &providers {
+        provider.preflight(request)?;
+    }
+
+    // Phase 2: Build payloads and reserve budgets across every provider before
+    // spawning any HTTP call; if admission fails, prior PreparedDecisions drop
+    // automatically and roll back their reservations.
     let mut prepared = Vec::with_capacity(providers.len());
     for provider in providers {
         let name = provider.name().to_string();
@@ -434,8 +443,22 @@ pub async fn decide_many(
         unanimous_count as f64 / questions_total as f64
     };
     let profiles_compared = results.len();
-    let total_input_tokens = results.values().map(|r| r.usage.input_tokens).sum();
-    let total_output_tokens = results.values().map(|r| r.usage.output_tokens).sum();
+    let mut total_input_tokens = 0u64;
+    let mut total_output_tokens = 0u64;
+    for (name, resp) in &results {
+        total_input_tokens = total_input_tokens
+            .checked_add(resp.usage.input_tokens)
+            .ok_or_else(|| DecideError::ProviderWire {
+                provider: name.clone(),
+                detail: "aggregated input_tokens overflowed u64".into(),
+            })?;
+        total_output_tokens = total_output_tokens
+            .checked_add(resp.usage.output_tokens)
+            .ok_or_else(|| DecideError::ProviderWire {
+                provider: name.clone(),
+                detail: "aggregated output_tokens overflowed u64".into(),
+            })?;
+    }
 
     Ok(MultiDecisionResponse {
         profile_order,

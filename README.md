@@ -7,12 +7,18 @@ by search.
 
 **The point is not storage — it is agentic search that compounds.**
 
-For optional [Lean 4 and Rust verification](clients/lean4/README.md), run
-`./install.sh --lean4` on a Linux x86-64 workstation with Codex, agy, Claude
-and Muse. This registers Lean Beam alongside Braind and installs a shared
-skill, Charon, Aeneas and a replayable proof. It publishes the same global
-[`AGENTS.md`](AGENTS.md) as a standard installation. Run `./install.sh --lean4 --check`
-to verify the installation without republishing the daemon.
+Running `./install.sh` (with no flags) on a Linux x86-64 workstation installs
+and starts `braind`, seeds `skills/braind`, `skills/review`, and `personas`,
+publishes global [`AGENTS.md`](AGENTS.md) and `BRAIND.md`, sets up
+[Lean 4 and Rust verification](clients/lean4/README.md) (Charon, Aeneas, Lean
+Beam, and the shared `lean4` skill when all four harness CLIs are present),
+registers both `brains` and `lean4` MCP servers across detected harnesses
+(Claude Code, Codex, agy, and Muse), and installs their client skills/agent
+definitions. Opt out individually with `--no-start`, `--no-seed`, `--no-mcp`,
+`--no-lean4`, or `--no-skills`.
+
+For standalone Lean 4 setup/verification without republishing the daemon, run
+`./install.sh --lean4` or `./install.sh --lean4 --check`.
 
 Run `./install.sh --lean4 --verify-braind` to re-extract and check the
 [bus cursor, cross-partition search, ColBERT, budget, consensus, triage, and freshness proofs](verification/README.md)

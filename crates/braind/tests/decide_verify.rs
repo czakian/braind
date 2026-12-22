@@ -1386,3 +1386,96 @@ async fn decide_and_verify_triage_support_multi_profile_comparison_and_preflight
     assert_eq!(kinds.get(key_ab), Some(&"triage_compare"));
     assert_eq!(kinds.get(key_ac), Some(&"triage_compare"));
 }
+
+#[tokio::test]
+async fn mcp_initialize_and_tools_list_advertise_proving_guidance_and_caveats() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (_home, state) = open_state(false);
+    let expected = braind::tools::MCP_SERVER_INSTRUCTIONS;
+    assert!(expected.contains("probabilistic"), "{expected}");
+    assert!(expected.contains("fixture"), "{expected}");
+    assert!(expected.contains("VERIFY_RUBRIC_V1"), "{expected}");
+    assert!(expected.contains("proof_evidence_refs"), "{expected}");
+    assert!(expected.contains("index.json"), "{expected}");
+    assert!(expected.contains("allow_remote"), "{expected}");
+
+    // 1. HTTP POST /mcp `initialize` carries `result.instructions`.
+    let app = braind::mcp::router(state.clone(), "tok-test".into());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let init_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-03-26" }
+    })
+    .to_string();
+    let raw_req = format!(
+        "POST /mcp HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Authorization: Bearer tok-test\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {init_body}",
+        init_body.len()
+    );
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    sock.write_all(raw_req.as_bytes()).await.unwrap();
+    let mut raw_resp = String::new();
+    sock.read_to_string(&mut raw_resp).await.unwrap();
+    srv.abort();
+    let (_head, body) = raw_resp
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("malformed HTTP response: {raw_resp:?}"));
+    let http_json: Value = serde_json::from_str(body)
+        .unwrap_or_else(|e| panic!("invalid JSON body ({e}): {body:?}"));
+    assert_eq!(http_json["result"]["instructions"], expected);
+
+    // 2. Stdio `shim` `initialize` carries the exact same `result.instructions`.
+    let mut sc = braind::shim::ShimClient::new(
+        "http://127.0.0.1:1".into(),
+        braind::shim::ShimLabels::default(),
+    );
+    let input = format!("{init_body}\n");
+    let mut out = Vec::new();
+    braind::shim::shim(&mut sc, std::io::Cursor::new(input.into_bytes()), &mut out)
+        .await
+        .unwrap();
+    let shim_json: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(shim_json["result"]["instructions"], expected);
+
+    // 3. `tools/list` descriptions for `decide` and `verify` carry usage + caveats.
+    let tools = braind::tools::schemas();
+    let arr = tools.as_array().unwrap();
+    let decide = arr.iter().find(|t| t["name"] == "decide").unwrap();
+    let d_desc = decide["description"].as_str().unwrap();
+    for needle in ["probabilistic", "fixture", "GEMINI_API_KEY", "OPENAI_API_KEY", "comparisons"] {
+        assert!(d_desc.contains(needle), "decide desc missing {needle}: {d_desc}");
+    }
+    let verify = arr.iter().find(|t| t["name"] == "verify").unwrap();
+    let v_desc = verify["description"].as_str().unwrap();
+    for needle in [
+        "VERIFY_RUBRIC_V1",
+        "proof_evidence_refs",
+        "index.json",
+        "allow_remote",
+        "fixture",
+        "triage receipts",
+    ] {
+        assert!(v_desc.contains(needle), "verify desc missing {needle}: {v_desc}");
+    }
+    let learn = arr.iter().find(|t| t["name"] == "learn").unwrap();
+    let ref_desc = learn["inputSchema"]["properties"]["evidence"]["items"]["properties"]["ref"]
+        ["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        ref_desc.contains("<rel-manifest.toml>#<Theorem>@<sha>"),
+        "Evidence.ref description missing proof format: {ref_desc}"
+    );
+}

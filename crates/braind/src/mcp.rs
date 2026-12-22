@@ -148,6 +148,7 @@ async fn handle_mcp(State(serve): State<Serve>, headers: HeaderMap, body: Bytes)
                     "protocolVersion": client_version,
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "braind", "version": env!("CARGO_PKG_VERSION") },
+                    "instructions": tools::MCP_SERVER_INSTRUCTIONS,
                 }
             });
             ([("Mcp-Session-Id", new_session)], axum::Json(result)).into_response()

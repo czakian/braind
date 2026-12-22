@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# braind v1 installer — build, install, and (optionally) start the daemon
-# as a systemd user unit, then seed the skills/braind procedures.
+# braind v1 installer — build, install, start, seed, set up Lean 4 tools,
+# register MCP servers (`brains` and `lean4`) across detected harnesses
+# (Claude Code, Codex, agy, Muse), and install client skills by default.
 #
 #   ./install.sh [options]
-#   ./install.sh --lean4 [--dry-run|--check]   standalone local proving tools
+#   ./install.sh --lean4 [--dry-run|--check|--verify-braind]  standalone Lean 4 tools
 #     --name <n>      binary + unit name            (default braind)
 #     --home <dir>    BRAIND_HOME                   (default ~/.braind)
 #     --port <p>      loopback port                 (default 27246)
@@ -13,37 +14,41 @@
 #     --client-only   install ONLY the lightweight gRPC client binary (no candle/cuda,
 #                     no local daemon or systemd unit) pointing at a remote server
 #     --remote <url>  remote gRPC endpoint for --client-only (e.g. http://100.x.y.z:27247)
-#     --start         enable + start the unit and wait for health
-#     --seed          import seeds/braind into skills/braind, seeds/review into
-#                     skills/review and personas/ into personas
-#                     (needs --start or a running daemon)
+#     --start         force enable + start the unit and wait for health (default: auto)
+#     --no-start      do not enable/start/restart the systemd user unit
+#     --seed          force importing seeds/braind, seeds/review, personas (default: auto)
+#     --no-seed       skip seeding skills/braind, skills/review, and personas
+#     --no-mcp        skip registering MCP servers in detected harnesses
+#     --lean4         force Lean 4/Charon/Aeneas setup (default: auto when real user session)
+#     --no-lean4      skip Lean 4/Charon/Aeneas setup
+#     --skills        force installing client skills/agents (default: auto)
+#     --no-skills     skip installing client skills/agents
 #     --agents        link the reviewer skills (codex-review, claude-review,
 #                     gemini-review, muse-review) into ~/.agents and each
 #                     harness: clients/review/install.sh, run inside the
 #                     same serialized section as the AGENTS.md publication
 #
-# Muse, when the `muse` CLI is on PATH, is always registered (no flag):
-# the `brains` stdio bridge and the `serena` MCP server are added to its
-# user settings (idempotent; a conflicting entry is refused unless
-# --replace). The Muse skills themselves install via clients/muse/install.sh.
+# By default, on a real systemd user session (when `systemctl --user`'s HOME
+# matches `$HOME`) for `--name braind`, this script starts the daemon, seeds
+# the built-in brains, runs Lean 4/Charon/Aeneas setup (when all four harness
+# CLIs are present), registers `brains` (plus `lean4` when `lean-beam-mcp` is
+# present) in Muse, Claude Code, Codex, and agy, and installs client skills.
+# Scratch-HOME runs keep auto-enabled session steps off automatically.
 # The repo-root AGENTS.md is installed on EVERY run (not behind --agents):
 # ~/.agents/AGENTS.md plus symlinks for Muse/Claude, Codex and agy —
 # clients/agents/install.sh (digest-safe; honours --dry-run/--replace).
 # So is docs/BRAIND.md, into the selected --home, with the home-pointer
 # hint printed (never written for you): clients/braind-md/install.sh.
-#     --replace       allow replacing a binary / unit / port this script did not install
+#     --replace       allow replacing a binary / unit / port / MCP entry not installed here
 #     --dry-run       print the plan; change nothing
 #
 # Side by side with another daemon:
 #   ./install.sh --name braind-v1 --home ~/.braind-v1 --port 27247 --start --seed
 #
 # Safety: an existing binary or unit WITHOUT this installer's marker, a home
-# that holds v0 brains, or a port another process listens on is refused
-# unless --replace — this script never executes an unknown binary to find
-# out what it is. v0 brains move into a v1 home with `braind migrate`.
-# The bearer token is never printed or stored in Claude Code's config: the
-# registration hint uses a headersHelper that reads it from the home each
-# time Claude Code connects.
+# that holds v0 brains, a port another process listens on, or a conflicting MCP
+# entry is refused unless --replace — this script never executes an unknown
+# binary to find out what it is. v0 brains move into a v1 home with `braind migrate`.
 set -euo pipefail
 
 # HOME is validated before it seeds any default or derived path (and
@@ -73,7 +78,8 @@ NAME=braind
 HOME_DIR="$HOME/.braind"
 PORT=27246
 PREFIX="$HOME/.local"
-GPU=auto START=0 SEED=0 AGENTS=0 REPLACE=0 DRY=0 PORT_SET=0 CLIENT_ONLY=0 REMOTE_URL=""
+GPU=auto START=auto SEED=auto AGENTS=0 REPLACE=0 DRY=0 PORT_SET=0 CLIENT_ONLY=0 REMOTE_URL=""
+MCP_REGISTER=1 LEAN4=auto CLIENT_SKILLS=auto
 while [ $# -gt 0 ]; do
   case "$1" in
     --name) NAME="$2"; shift 2 ;;
@@ -84,16 +90,25 @@ while [ $# -gt 0 ]; do
     --client-only) CLIENT_ONLY=1; shift ;;
     --remote) REMOTE_URL="$2"; shift 2 ;;
     --start) START=1; shift ;;
+    --no-start) START=0; shift ;;
     --seed) SEED=1; shift ;;
+    --no-seed) SEED=0; shift ;;
+    --no-mcp) MCP_REGISTER=0; shift ;;
+    --lean4) LEAN4=1; shift ;;
+    --no-lean4) LEAN4=0; shift ;;
+    --skills) CLIENT_SKILLS=1; shift ;;
+    --no-skills) CLIENT_SKILLS=0; shift ;;
     --agents) AGENTS=1; shift ;;
     --replace) REPLACE=1; shift ;;
     --dry-run) DRY=1; shift ;;
-    -h|--help) sed -n '2,38p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,51p' "$0"; exit 0 ;;
     *) echo "install: unknown option $1" >&2; exit 2 ;;
   esac
 done
 if [ "$CLIENT_ONLY" = 1 ]; then
-  [ "$START" = 0 ] || { echo "install: --client-only cannot be combined with --start (no local daemon)" >&2; exit 2; }
+  [ "$START" != 1 ] || { echo "install: --client-only cannot be combined with --start (no local daemon)" >&2; exit 2; }
+  [ "$SEED" != 1 ] || { echo "install: --client-only cannot be combined with --seed (no local daemon)" >&2; exit 2; }
+  [ "$LEAN4" != 1 ] || { echo "install: --client-only cannot be combined with --lean4 (use ./install.sh --lean4 standalone)" >&2; exit 2; }
   [ "$PORT_SET" = 0 ] || { echo "install: --client-only does not use --port; pass --remote http://<host>:<port>" >&2; exit 2; }
 fi
 if [ -n "$REMOTE_URL" ]; then
@@ -184,6 +199,30 @@ say() { printf '\033[1m[braind install]\033[0m %s\n' "$*"; }
 die() { echo "install: $*" >&2; exit 1; }
 run() { if [ "$DRY" = 1 ]; then echo "  would run: $*"; else "$@"; fi; }
 
+# Only auto-enable daemon start/seed, Lean 4 setup, and client skill installs
+# when systemd --user actually owns this HOME (never in scratch-HOME tests).
+systemd_user_owns_home() {
+  command -v systemctl >/dev/null 2>&1 || return 1
+  local env_out env_home
+  env_out="$(systemctl --user show-environment 2>/dev/null)" || return 1
+  env_home="$(printf '%s\n' "$env_out" | sed -n 's/^HOME=//p' | head -n 1)"
+  [ -n "$env_home" ] || return 1
+  [ "$(realpath -m -- "$env_home")" = "$(realpath -m -- "$HOME")" ]
+}
+REAL_USER_SESSION=0
+if systemd_user_owns_home; then
+  REAL_USER_SESSION=1
+fi
+START_RUN="$START"
+[ "$START_RUN" = auto ] && { [ "$CLIENT_ONLY" = 0 ] && [ "$REAL_USER_SESSION" = 1 ] && START_RUN=1 || START_RUN=0; }
+SEED_RUN="$SEED"
+[ "$SEED_RUN" = auto ] && { [ "$CLIENT_ONLY" = 0 ] && [ "$REAL_USER_SESSION" = 1 ] && [ "$START_RUN" = 1 ] && SEED_RUN=1 || SEED_RUN=0; }
+LEAN4_RUN="$LEAN4"
+[ "$LEAN4_RUN" = auto ] && { [ "$CLIENT_ONLY" = 0 ] && [ "$NAME" = braind ] && [ "$REAL_USER_SESSION" = 1 ] && LEAN4_RUN=1 || LEAN4_RUN=0; }
+SKILLS_RUN="$CLIENT_SKILLS"
+[ "$SKILLS_RUN" = auto ] && { [ "$CLIENT_ONLY" = 0 ] && [ "$NAME" = braind ] && [ "$REAL_USER_SESSION" = 1 ] && SKILLS_RUN=1 || SKILLS_RUN=0; }
+LEAN_BEAM_BIN="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean-beam-mcp"
+
 # The AGENTS/reviewer serialized section: flock the ~/.agents directory
 # descriptor itself (read-only, so acquiring it never truncates a file
 # or follows a lock-path alias), hold it across BOTH the AGENTS child
@@ -244,9 +283,14 @@ for s in servers:
     if s.get("name") == name:
         got_args = s.get("args") or []
         args_ok = got_args == args or (allow_alt_shim and got_args == ["shim", "--harness", "muse"])
-        same = s.get("command") == command and args_ok
+        disabled = s.get("disabled") is True or s.get("enabled") is False
+        has_url = s.get("url") is not None or s.get("serverUrl") is not None
+        env = s.get("env")
+        same = (not disabled) and (not has_url) and s.get("command") == command and args_ok
         if envkey:
-            same = same and envkey in (s.get("env") or {})
+            same = same and isinstance(env, dict) and envkey in env
+        elif not args:
+            same = same and (env is None or (isinstance(env, dict) and not env))
         print("same" if same else "different")
         raise SystemExit
 print("absent")
@@ -276,6 +320,139 @@ register_muse() {  # register_muse <name> <env-or-empty> <command> [args...]
         die "muse: cannot determine whether an MCP server named $name is already registered (the muse query failed or its output did not parse). Fix the muse CLI, or rerun with --replace to replace any such entry."
       fi ;;
   esac
+}
+
+harness_config_path() {
+  case "$1" in
+    claude) printf '%s\n' "$HOME/.claude.json" ;;
+    codex) printf '%s\n' "$HOME/.codex/config.toml" ;;
+    agy) printf '%s\n' "$HOME/.gemini/config/mcp_config.json" ;;
+    *) return 1 ;;
+  esac
+}
+
+harness_mcp_state() { # <harness> <cfg> <name> <cmd> <home-or-empty> <brains|lean4> -> absent|same|different|invalid
+  python3 - "$@" <<'PY'
+import json, os, sys
+harness, cfg, name, expected_cmd, expected_home, kind = sys.argv[1:7]
+if not os.path.exists(cfg):
+    print("absent"); raise SystemExit
+try:
+    if cfg.endswith(".toml"):
+        import tomllib
+        with open(cfg, "rb") as f:
+            doc = tomllib.load(f)
+        key = "mcp_servers"
+    else:
+        with open(cfg, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+        key = "mcpServers"
+except Exception:
+    print("invalid"); raise SystemExit
+if not isinstance(doc, dict):
+    print("invalid"); raise SystemExit
+servers = doc.get(key)
+if servers is None:
+    print("absent"); raise SystemExit
+if not isinstance(servers, dict):
+    print("invalid"); raise SystemExit
+row = servers.get(name)
+if row is None:
+    print("absent"); raise SystemExit
+if not isinstance(row, dict):
+    print("different"); raise SystemExit
+if row.get("disabled") is True or row.get("enabled") is False:
+    print("different"); raise SystemExit
+if row.get("url") is not None or row.get("serverUrl") is not None:
+    print("different"); raise SystemExit
+if row.get("command") != expected_cmd:
+    print("different"); raise SystemExit
+args = row.get("args")
+if args is None:
+    args = []
+if not isinstance(args, list) or not all(isinstance(x, str) for x in args):
+    print("different"); raise SystemExit
+if kind == "brains":
+    ok_args = args in (["shim", "--harness", harness], ["connect"])
+    env = row.get("env")
+    ok_env = isinstance(env, dict) and env.get("BRAIND_HOME") == expected_home
+    print("same" if ok_args and ok_env else "different")
+elif kind == "lean4":
+    ok_args = len(args) == 0
+    ok_env = True
+    for ek in ("env", "env_vars", "envVars"):
+        v = row.get(ek)
+        if v is None:
+            continue
+        if isinstance(v, dict) and not v:
+            continue
+        if isinstance(v, list) and not v:
+            continue
+        ok_env = False
+    print("same" if ok_args and ok_env else "different")
+else:
+    print("invalid")
+PY
+}
+
+register_harness() { # <harness> <name> <brains|lean4> <cmd> <home-or-empty> [args...]
+  local harness="$1" name="$2" kind="$3" cmd="$4" env_home="$5"; shift 5
+  local cfg add=() rm_cmd=()
+  cfg="$(harness_config_path "$harness")" || die "unsupported harness $harness"
+  case "$harness" in
+    claude)
+      add=(claude mcp add -s user "$name")
+      [ -n "$env_home" ] && add+=(-e "BRAIND_HOME=$env_home")
+      add+=(-- "$cmd" "$@")
+      rm_cmd=(claude mcp remove -s user "$name")
+      ;;
+    codex)
+      add=(codex mcp add "$name")
+      [ -n "$env_home" ] && add+=(--env "BRAIND_HOME=$env_home")
+      add+=(-- "$cmd" "$@")
+      rm_cmd=(codex mcp remove "$name")
+      ;;
+    agy)
+      add=(agy mcp add)
+      [ -n "$env_home" ] && add+=(--env "BRAIND_HOME=$env_home")
+      add+=("$name" -- "$cmd" "$@")
+      rm_cmd=(agy mcp remove "$name")
+      ;;
+  esac
+  if [ "$DRY" = 1 ]; then echo "  would run: ${add[*]}"; return; fi
+  case "$(harness_mcp_state "$harness" "$cfg" "$name" "$cmd" "$env_home" "$kind")" in
+    same) say "$harness: $name already registered" ;;
+    absent) run "${add[@]}" ;;
+    different)
+      if [ "$REPLACE" = 1 ]; then
+        run "${rm_cmd[@]}"
+        run "${add[@]}"
+      else
+        die "$harness: an MCP server named $name already exists in $cfg with a different command/config. Rerun with --replace to replace it."
+      fi ;;
+    *)
+      die "$harness: cannot parse MCP config at $cfg; fix it before registering $name" ;;
+  esac
+}
+
+detect_mcp_harnesses() { # prints comma-separated subset of claude,codex,agy
+  local list="" h
+  if [ -x "$REPO_ROOT/clients/review/install.sh" ]; then
+    list="$("$REPO_ROOT/clients/review/install.sh" --print-harnesses 2>/dev/null || true)"
+  else
+    [ -d "$HOME/.claude" ] && list="${list:+$list,}claude"
+    [ -d "$HOME/.codex" ] && list="${list:+$list,}codex"
+    [ -d "$HOME/.gemini" ] && list="${list:+$list,}agy"
+  fi
+  for h in claude codex agy; do
+    case ",$list," in (*",$h,"*) continue ;; esac
+    case "$h" in
+      claude) [ -f "$HOME/.claude.json" ] && list="${list:+$list,}claude" ;;
+      codex) [ -f "$HOME/.codex/config.toml" ] && list="${list:+$list,}codex" ;;
+      agy) [ -f "$HOME/.gemini/config/mcp_config.json" ] && list="${list:+$list,}agy" ;;
+    esac
+  done
+  printf '%s\n' "$list"
 }
 
 # --- refuse to clobber what this installer did not create ---------------
@@ -334,11 +511,12 @@ fi
 # probe runs the real CLI, so it is skipped in a dry run, where
 # nothing is at risk.)
 REVIEW_HARNESSES=
+MCP_HARNESSES=
 MUSE_BRAINS_CMD=("$BIN/$NAME" connect)
 if [ "$CLIENT_ONLY" = 1 ]; then
   MUSE_BRAINS_CMD=("$BIN/$NAME" shim --harness muse)
 fi
-if [ "$DRY" = 0 ] && command -v muse >/dev/null && [ "$REPLACE" = 0 ]; then
+if [ "$MCP_REGISTER" = 1 ] && [ "$DRY" = 0 ] && command -v muse >/dev/null && [ "$REPLACE" = 0 ]; then
   # Anything but a proven absent/same stops the run here: `different` is
   # a known conflict, `unknown` (query or parse failure) might hide one.
   case "$(muse_state "$MUSE_BRAINS_NAME" BRAIND_HOME "${MUSE_BRAINS_CMD[@]}")" in
@@ -346,6 +524,13 @@ if [ "$DRY" = 0 ] && command -v muse >/dev/null && [ "$REPLACE" = 0 ]; then
     different) die "muse: an MCP server named $MUSE_BRAINS_NAME already exists with a different command. Rerun with --replace to replace it." ;;
     *) die "muse: cannot determine whether an MCP server named $MUSE_BRAINS_NAME is already registered (the muse query failed or its output did not parse); nothing has been changed yet. Fix the muse CLI, or rerun with --replace to replace any such entry." ;;
   esac
+  if [ "$NAME" = braind ] && [ -x "$LEAN_BEAM_BIN" ]; then
+    case "$(muse_state lean4 "" "$LEAN_BEAM_BIN")" in
+      absent|same) ;;
+      different) die "muse: an MCP server named lean4 already exists with a different command. Rerun with --replace to replace it." ;;
+      *) die "muse: cannot determine whether an MCP server named lean4 is already registered (the muse query failed or its output did not parse); nothing has been changed yet. Fix the muse CLI, or rerun with --replace to replace any such entry." ;;
+    esac
+  fi
   if command -v uvx >/dev/null; then
     case "$(muse_state serena "" uvx --from git+https://github.com/oraios/serena serena start-mcp-server)" in
       absent|same) ;;
@@ -367,6 +552,31 @@ agents_args=()
 [ "$DRY" = 1 ] && agents_args+=(--dry-run)
 [ "$REPLACE" = 1 ] && agents_args+=(--replace)
 acquire_agents_lock
+# Snapshot non-Muse MCP harnesses BEFORE AGENTS.md creates any harness dirs,
+# and preflight their MCP configs before anything is written or built.
+if [ "$MCP_REGISTER" = 1 ]; then
+  MCP_HARNESSES="$(detect_mcp_harnesses)"
+  if [ "$DRY" = 0 ] && [ "$REPLACE" = 0 ] && [ -n "$MCP_HARNESSES" ]; then
+    IFS=',' read -r -a _mcp_list <<<"$MCP_HARNESSES"
+    for _h in "${_mcp_list[@]}"; do
+      [ -n "$_h" ] || continue
+      command -v "$_h" >/dev/null || continue
+      _cfg="$(harness_config_path "$_h")"
+      case "$(harness_mcp_state "$_h" "$_cfg" "$MUSE_BRAINS_NAME" "$BIN/$NAME" "$HOME_DIR" brains)" in
+        absent|same) ;;
+        different) release_agents_lock; die "$_h: an MCP server named $MUSE_BRAINS_NAME already exists in $_cfg with a different command/config. Rerun with --replace to replace it." ;;
+        *) release_agents_lock; die "$_h: cannot parse MCP config at $_cfg; nothing has been changed yet." ;;
+      esac
+      if [ "$NAME" = braind ] && [ -x "$LEAN_BEAM_BIN" ]; then
+        case "$(harness_mcp_state "$_h" "$_cfg" lean4 "$LEAN_BEAM_BIN" "" lean4)" in
+          absent|same) ;;
+          different) release_agents_lock; die "$_h: an MCP server named lean4 already exists in $_cfg with a different command/config. Rerun with --replace to replace it." ;;
+          *) release_agents_lock; die "$_h: cannot parse MCP config at $_cfg; nothing has been changed yet." ;;
+        esac
+      fi
+    done
+  fi
+fi
 # The reviewer harness set is snapshotted HERE — under the layout lock
 # (in a dry run the snapshot child takes the shared lock itself) and
 # before this run's AGENTS step creates any harness entry — so a
@@ -491,7 +701,7 @@ UNITFILE
   fi
 fi
 
-if [ "$START" = 1 ]; then
+if [ "$START_RUN" = 1 ]; then
   run systemctl --user daemon-reload
   run systemctl --user enable "$NAME.service"
   run systemctl --user restart "$NAME.service"
@@ -507,7 +717,7 @@ if [ "$START" = 1 ]; then
   fi
 fi
 
-if [ "$SEED" = 1 ]; then
+if [ "$SEED_RUN" = 1 ]; then
   # Evidence paths are recorded relative to where the import runs: the repo.
   (cd "$REPO_ROOT" && run env BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" corpus import seeds/braind \
     --brain skills/braind --create \
@@ -520,62 +730,119 @@ if [ "$SEED" = 1 ]; then
     --description "agent roles: mandate, constraints and focus for each persona")
 fi
 
+# --- Lean 4 / Charon / Aeneas / lean-beam-mcp (default-on for real user session) ---
+if [ "$LEAN4_RUN" = 1 ] && [ -f "$REPO_ROOT/clients/lean4/Cargo.toml" ]; then
+  missing_lean_clis=""
+  for _cli in codex agy claude muse; do
+    command -v "$_cli" >/dev/null 2>&1 || missing_lean_clis="${missing_lean_clis:+$missing_lean_clis }$_cli"
+  done
+  if [ -n "$missing_lean_clis" ]; then
+    if [ "$LEAN4" = 1 ]; then
+      die "lean4 setup requires all four CLIs on PATH (missing: $missing_lean_clis); rerun with --no-lean4 to skip"
+    fi
+    say "lean4: skipping automatic setup (missing CLI(s): $missing_lean_clis); run ./install.sh --lean4 once installed"
+  elif [ "$DRY" = 1 ]; then
+    echo "  would run: clients/lean4 --install"
+  else
+    say "checking/installing Lean 4.36, Charon, Aeneas, lean-beam-mcp, and lean4 skill"
+    (
+      lean_build="$(mktemp -d "${TMPDIR:-/var/tmp}/braind-lean4.XXXXXXXX")"
+      trap 'rm -rf -- "$lean_build"' EXIT
+      export PATH="$HOME/.local/bin:$PATH" TMPDIR="$lean_build"
+      CARGO_PROFILE_DEV_DEBUG=0 CARGO_TARGET_DIR="$lean_build" \
+        cargo run --quiet --locked --manifest-path "$REPO_ROOT/clients/lean4/Cargo.toml" -- --install
+    )
+  fi
+fi
+
 # (The --agents reviewer links were published above, inside the
 # serialized AGENTS section, not here.)
 
-# --- Muse: always registered when the CLI is present ---------------------
-# Muse has no headersHelper, so it gets the same stdio bridge as codex/agy
-# (the token stays in $HOME_DIR, never in Muse's settings). Idempotent: an
-# existing entry with the same command and args is kept; a different entry
-# under the same name is refused unless --replace. The default daemon
-# registers as `brains` (the name the skills and reviewer config use); a
-# side-by-side daemon (--name braind-v1) registers under its own name so it
-# never clobbers the main registration. Serena is daemon-independent: the
-# same `uvx ... serena start-mcp-server` Claude's plugin runs.
-# (Helpers are defined near the top, for the preflight there.)
-if command -v muse >/dev/null; then
-  register_muse "$MUSE_BRAINS_NAME" "BRAIND_HOME=$HOME_DIR" "${MUSE_BRAINS_CMD[@]}"
-  if command -v uvx >/dev/null; then
-    register_muse serena "" uvx --from git+https://github.com/oraios/serena serena start-mcp-server
+# --- MCP registration across Muse, Claude Code, Codex, and agy -----------
+# Default-on (opt out with --no-mcp). Muse keeps `connect` for standard local
+# installs (`shim --harness muse` for --client-only); Claude/Codex/agy register
+# `shim --harness <h>`. Default daemon registers as `brains` (side-by-side
+# `--name` registers under its own name). `lean4` is registered whenever
+# `lean-beam-mcp` exists (or in dry-run when Lean 4 setup is planned).
+REGISTERED_HARNESSES=""
+if [ "$MCP_REGISTER" = 1 ]; then
+  if command -v muse >/dev/null; then
+    register_muse "$MUSE_BRAINS_NAME" "BRAIND_HOME=$HOME_DIR" "${MUSE_BRAINS_CMD[@]}"
+    if [ "$NAME" = braind ] && { [ -x "$LEAN_BEAM_BIN" ] || { [ "$DRY" = 1 ] && [ "$LEAN4_RUN" = 1 ]; }; }; then
+      register_muse lean4 "" "$LEAN_BEAM_BIN"
+    fi
+    if command -v uvx >/dev/null; then
+      register_muse serena "" uvx --from git+https://github.com/oraios/serena serena start-mcp-server
+    else
+      say "muse: uvx not found — skipping the serena MCP registration"
+    fi
+    REGISTERED_HARNESSES="${REGISTERED_HARNESSES:+$REGISTERED_HARNESSES,}muse"
   else
-    say "muse: uvx not found — skipping the serena MCP registration"
+    say "muse: CLI not found — skipping Muse registration"
+  fi
+  if [ -n "$MCP_HARNESSES" ]; then
+    IFS=',' read -r -a _mcp_list <<<"$MCP_HARNESSES"
+    for _h in "${_mcp_list[@]}"; do
+      [ -n "$_h" ] || continue
+      if ! command -v "$_h" >/dev/null; then
+        say "$_h: CLI not found — skipping $_h MCP registration"
+        continue
+      fi
+      register_harness "$_h" "$MUSE_BRAINS_NAME" brains "$BIN/$NAME" "$HOME_DIR" shim --harness "$_h"
+      if [ "$NAME" = braind ] && { [ -x "$LEAN_BEAM_BIN" ] || { [ "$DRY" = 1 ] && [ "$LEAN4_RUN" = 1 ]; }; }; then
+        register_harness "$_h" lean4 lean4 "$LEAN_BEAM_BIN" ""
+      fi
+      REGISTERED_HARNESSES="${REGISTERED_HARNESSES:+$REGISTERED_HARNESSES,}$_h"
+    done
+  fi
+fi
+
+# --- Client skills & agent definitions (default-on for real user session) ---
+if [ "$SKILLS_RUN" = 1 ]; then
+  if [ -x "$REPO_ROOT/clients/agy/install.sh" ]; then
+    if [ "$DRY" = 1 ]; then "$REPO_ROOT/clients/agy/install.sh" --dry-run; else "$REPO_ROOT/clients/agy/install.sh"; fi
+  fi
+  if command -v codex >/dev/null; then
+    run env BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" install codex
+  fi
+  if [ -x "$REPO_ROOT/clients/muse/install.sh" ] && command -v muse >/dev/null; then
+    if [ "$DRY" = 1 ]; then "$REPO_ROOT/clients/muse/install.sh" --dry-run; else "$REPO_ROOT/clients/muse/install.sh"; fi
+  fi
+  if [ -f "$REPO_ROOT/clients/claude-code/agents/braind-agent.md" ]; then
+    run mkdir -p "$HOME/.claude/agents"
+    run install -m644 "$REPO_ROOT/clients/claude-code/agents/braind-agent.md" "$HOME/.claude/agents/braind-agent.md"
   fi
 else
-  say "muse: CLI not found — skipping Muse registration"
+  command -v muse >/dev/null && say "muse: install the Muse skills with clients/muse/install.sh (rerun it after pulling skill changes)"
 fi
-command -v muse >/dev/null && say "muse: install the Muse skills with clients/muse/install.sh (rerun it after pulling skill changes)"
 
 if [ "$CLIENT_ONLY" = 1 ]; then
   if [ ! -f "$HOME_DIR/token" ]; then
     say "NEXT STEP: copy the bearer token from your central braind server (0600):"
     echo "  scp <server>:~/.braind/token $HOME_DIR/token && chmod 600 $HOME_DIR/token"
   fi
-  say "register MCP clients against remote gRPC ($REMOTE_URL) via braind shim:"
-  H=$(printf %q "BRAIND_HOME=$HOME_DIR") B=$(printf %q "$BIN/$NAME")
-  echo "  claude mcp add -s user brains -e $H -- $B shim --harness claude"
-  echo "  codex mcp add brains --env $H -- $B shim --harness codex"
-  echo "  agy mcp add --env $H brains $B shim --harness agy"
-  echo "  muse mcp add brains --user -e $H -- $B shim --harness muse"
+  if [ "$MCP_REGISTER" = 0 ] || [ -z "$REGISTERED_HARNESSES" ]; then
+    say "register MCP clients against remote gRPC ($REMOTE_URL) via braind shim:"
+    H=$(printf %q "BRAIND_HOME=$HOME_DIR") B=$(printf %q "$BIN/$NAME")
+    echo "  claude mcp add -s user brains -e $H -- $B shim --harness claude"
+    echo "  codex mcp add brains --env $H -- $B shim --harness codex"
+    echo "  agy mcp add --env $H brains -- $B shim --harness agy"
+    echo "  muse mcp add brains --user -e $H -- $B shim --harness muse"
+  fi
 else
-  # headersHelper runs in a shell at connect time, so the token stays in the
-  # home; every path is shell-quoted twice (inside the helper command, then
-  # the JSON as one argument), so any prefix or home path survives.
-  say "register with Claude Code (the token is read from $HOME_DIR at each connect, never stored):"
-  python3 - "$NAME" "$PORT" "$HOME_DIR" "$HELPER" <<'PY'
-import json, shlex, sys
-name, port, home, helper = sys.argv[1:]
-spec = {
-    "type": "http",
-    "url": f"http://127.0.0.1:{port}/mcp",
-    "headersHelper": f"BRAIND_HOME={shlex.quote(home)} {shlex.quote(helper)}",
-}
-print(f"  claude mcp add-json -s user {shlex.quote(name)} {shlex.quote(json.dumps(spec))}")
-PY
-  echo "  (or install the plugin from clients/claude-code — register one of the two, not both)"
-  # Clients without a headersHelper run the binary's stdio bridge, which
-  # reads the token from the home the same way.
-  say "other MCP clients (codex, agy) — a stdio bridge; the token stays in $HOME_DIR:"
-  H=$(printf %q "BRAIND_HOME=$HOME_DIR") B=$(printf %q "$BIN/$NAME")
-  echo "  codex mcp add $NAME --env $H -- $B connect"
-  echo "  agy mcp add --env $H $NAME $B connect"
+  if [ -n "$REGISTERED_HARNESSES" ]; then
+    say "MCP registration checked for: $REGISTERED_HARNESSES"
+  fi
+  _missing_hints=0
+  for _h in claude codex agy; do
+    case ",$REGISTERED_HARNESSES," in (*",$_h,"*) continue ;; esac
+    _missing_hints=1
+  done
+  if [ "$_missing_hints" = 1 ]; then
+    H=$(printf %q "BRAIND_HOME=$HOME_DIR") B=$(printf %q "$BIN/$NAME")
+    say "manual MCP registration hints for harnesses not auto-registered:"
+    case ",$REGISTERED_HARNESSES," in (*",claude,"*) ;; (*) echo "  claude mcp add -s user $MUSE_BRAINS_NAME -e $H -- $B shim --harness claude" ;; esac
+    case ",$REGISTERED_HARNESSES," in (*",codex,"*) ;; (*) echo "  codex mcp add $MUSE_BRAINS_NAME --env $H -- $B shim --harness codex" ;; esac
+    case ",$REGISTERED_HARNESSES," in (*",agy,"*) ;; (*) echo "  agy mcp add --env $H $MUSE_BRAINS_NAME -- $B shim --harness agy" ;; esac
+  fi
 fi

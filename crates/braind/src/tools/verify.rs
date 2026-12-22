@@ -23,7 +23,7 @@ const PROOF_SHA_PREFIX_LEN: usize = 12;
 pub(super) fn tools() -> Vec<Tool> {
     vec![tool!(
         "verify",
-        "Verification ops: status | triage | replay | freshness (local-only ops refuse when allow_remote = true).",
+        "Lean 4 / Aeneas verification ops: `status` -> `triage` -> `replay` -> `freshness`. `triage` runs probabilistic `VERIFY_RUBRIC_V1` routing (advisory only, never a proof; escalates on low confidence or cross-model divergence; live calls need an API key or local `openai_compat` model, `\"fixture\"` is offline test data only). `replay` executes `verify.toml` + negative-control mutants in a disposable scratch dir (commit `verify.toml`, `lean-toolchain`, handwritten `.lean`, `index.json`, and mutants; never `.llbc`/Aeneas `.lean`/`.olean`) and returns `proof_evidence_refs` for `learn`/`relearn` (`type: \"proof\"`). `freshness` checks proof receipts only (not triage receipts). Proofs cover only stated Lean theorems/extracted kernels under standard axioms — check `index.json`, opaque calls, I/O, and quantization separately. `status`, `replay`, and `freshness` are local-only and refuse when `[grpc] allow_remote = true`.",
         VerifyArgs,
         verify
     )]
@@ -32,13 +32,13 @@ pub(super) fn tools() -> Vec<Tool> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum VerifyOp {
-    /// Inspect local pinned Lean 4 / Lake / Charon / Aeneas toolchain status.
+    /// Inspect local pinned Lean 4 / Lake / Charon / Aeneas toolchain status (local-only).
     Status,
-    /// Classify a VerificationBundle using VERIFY_RUBRIC_V1 and the triage kernel.
+    /// Classify a VerificationBundle with VERIFY_RUBRIC_V1 and the triage kernel (advisory routing only; escalates on low confidence or disagreement; never a proof).
     Triage,
-    /// Replay a verify.toml manifest inside a disposable scratch directory.
+    /// Replay a verify.toml manifest and negative-control mutants inside a disposable scratch directory (local-only); returns `proof_evidence_refs` for `learn`/`relearn` (`type: "proof"`).
     Replay,
-    /// Verify a VerificationReceipt against live files under repo_root.
+    /// Verify a proof VerificationReceipt (never a triage receipt) against live files under repo_root (local-only).
     Freshness,
 }
 
@@ -97,36 +97,36 @@ pub(super) fn is_mutating(args: &Value) -> bool {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct VerifyArgs {
-    /// Operation: status | triage | replay | freshness.
+    /// Operation: `status` -> `triage` -> `replay` -> `freshness`.
     op: VerifyOp,
-    /// triage: verification bundle to classify.
+    /// triage: typed `VerificationBundle` to classify with `VERIFY_RUBRIC_V1` (advisory routing only, never a proof).
     #[serde(default)]
     bundle: Option<VerificationBundle>,
-    /// triage: single decision provider profile (default: `[decide] default`; exclusive with `profiles`).
+    /// triage: single decision provider profile (default: `[decide] default`; exclusive with `profiles`). Live profiles need an API key or local `openai_compat` model; `"fixture"` is offline test data only.
     #[serde(default)]
     profile: Option<String>,
-    /// triage: multiple decision provider profiles evaluated concurrently (e.g. `["gemini", "openai"]`; exclusive with `profile`).
+    /// triage: multiple decision provider profiles evaluated concurrently (e.g. `["gemini", "openai"]`; exclusive with `profile`). Escalate when `consensus_action` signals disagreement or low confidence.
     #[serde(default)]
     profiles: Option<Vec<String>>,
-    /// replay / freshness: repository root directory (local-only).
+    /// replay / freshness: repository root directory (local-only; refused when `[grpc] allow_remote = true`).
     #[serde(default)]
     repo_root: Option<String>,
-    /// replay: verify.toml path (relative to repo_root or contained absolute path).
+    /// replay: `verify.toml` path (relative to `repo_root` or contained absolute path). Commit `verify.toml`, `lean-toolchain`, handwritten `.lean`, `index.json`, and negative controls; never `.llbc`, Aeneas `.lean`, or `.olean`.
     #[serde(default)]
     manifest: Option<String>,
-    /// replay: run negative-control mutants (default true).
+    /// replay: run negative-control mutants to confirm proofs actually reject defective mutations (default `true`).
     #[serde(default)]
     run_negatives: Option<bool>,
-    /// replay: per-step wall-clock timeout in seconds (1..=[verify] replay_timeout_secs).
+    /// replay: per-step wall-clock timeout in seconds (`1..=[verify] replay_timeout_secs`).
     #[serde(default)]
     timeout_secs: Option<u64>,
-    /// freshness: inline VerificationReceipt (exclusive with brain + key).
+    /// freshness: inline proof `VerificationReceipt` from `replay` (exclusive with `brain` + `key`; triage receipts are rejected).
     #[serde(default)]
     receipt: Option<VerificationReceipt>,
-    /// triage / replay: opt-in brain to catalogue receipt in `verifications`; freshness: lookup brain.
+    /// triage / replay: opt-in brain to catalogue receipt in `verifications`; freshness: lookup brain for a catalogued proof receipt.
     #[serde(default)]
     brain: Option<String>,
-    /// triage / replay: optional document key override; freshness: catalogued receipt key.
+    /// triage / replay: optional document key override; freshness: catalogued proof receipt key (triage receipts refuse).
     #[serde(default)]
     key: Option<String>,
 }

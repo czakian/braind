@@ -525,7 +525,7 @@
                 ]
               },
               "ref": {
-                "description": "`path@sha`, command line, URL, `notebooklm://…`, or brain pointer.",
+                "description": "`path@sha`, `<rel-manifest.toml>#<Theorem>@<sha>` (`type: \"proof\"`, >=6 hex chars), command line, URL, `notebooklm://…`, or brain pointer.",
                 "type": "string"
               },
               "type": {
@@ -719,7 +719,7 @@
                     ]
                   },
                   "ref": {
-                    "description": "`path@sha`, command line, URL, `notebooklm://…`, or brain pointer.",
+                    "description": "`path@sha`, `<rel-manifest.toml>#<Theorem>@<sha>` (`type: \"proof\"`, >=6 hex chars), command line, URL, `notebooklm://…`, or brain pointer.",
                     "type": "string"
                   },
                   "type": {
@@ -1606,12 +1606,12 @@
     "name": "bus"
   },
   {
-    "description": "Evaluate closed-set boolean/choice/rubric questions over typed input blocks (stateless).",
+    "description": "Evaluate closed-set boolean/choice/rubric questions over typed input blocks (stateless). Single `profile` returns `answers[qid]`; `profiles` (e.g. [\"gemini\", \"openai\"]) runs concurrently and returns `results[profile].answers[qid]`, `comparisons[qid]`, and `summary`. Caveats: outputs are probabilistic estimates (not proofs); escalate/inspect on low confidence or model divergence; live calls need an API key (`~/.braind/gemini_api_key`/`GEMINI_API_KEY` or `~/.braind/openai_api_key`/`OPENAI_API_KEY`) or local `openai_compat` model and use quota/spend; `profile: \"fixture\"` is deterministic offline test data only.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
         "blocks": {
-          "description": "Typed input blocks forming the shared context evaluated once across all questions (10 kinds incl. `json`; OpenAI `gpt-6-luna` rejects `document`).",
+          "description": "Typed input blocks forming the shared context evaluated once across all questions (10 kinds incl. `json`; OpenAI `gpt-6-luna` allows `input_text`/`input_json`/`input_image` up to 16,384 parts and rejects `document`).",
           "items": {
             "description": "Well-formed, typed input blocks accepted by `brains.decide` and composed\ninside `VerificationBundle` for `brains.verify`.",
             "oneOf": [
@@ -2087,7 +2087,7 @@
         },
         "profile": {
           "default": null,
-          "description": "Single decision provider profile name (default: `[decide] default`; exclusive with `profiles`).",
+          "description": "Single decision provider profile name (default: `[decide] default`; exclusive with `profiles`). Live profiles require an API key or local `openai_compat` model; `\"fixture\"` is offline test data only.",
           "type": [
             "string",
             "null"
@@ -2095,7 +2095,7 @@
         },
         "profiles": {
           "default": null,
-          "description": "Multiple decision provider profiles evaluated concurrently on the same input/questions (e.g. `[\"gemini\", \"openai\"]`; exclusive with `profile`).",
+          "description": "Multiple decision provider profiles evaluated concurrently on the same input/questions (e.g. `[\"gemini\", \"openai\"]`; exclusive with `profile`). All profiles preflight before budget reservation; inspect `comparisons[qid]` for divergence.",
           "items": {
             "type": "string"
           },
@@ -2191,7 +2191,7 @@
               }
             ]
           },
-          "description": "Closed-set questions keyed by caller-chosen IDs (1..=1000; OpenAI `gpt-6-luna` allows 1..=400 and 2..=10 rubric levels).",
+          "description": "Closed-set questions keyed by caller-chosen IDs (1..=1000; OpenAI `gpt-6-luna` allows 1..=400 and 2..=10 rubric levels). Answers are probabilistic estimates; never treat them as formal proofs.",
           "type": "object"
         },
         "render_format": {
@@ -2216,7 +2216,7 @@
             }
           ],
           "default": null,
-          "description": "Optional serialization format override for structured blocks."
+          "description": "Optional serialization format override for structured blocks (`json`, `yaml`, or `toon`)."
         }
       },
       "required": [
@@ -2228,13 +2228,13 @@
     "name": "decide"
   },
   {
-    "description": "Verification ops: status | triage | replay | freshness (local-only ops refuse when allow_remote = true).",
+    "description": "Lean 4 / Aeneas verification ops: `status` -> `triage` -> `replay` -> `freshness`. `triage` runs probabilistic `VERIFY_RUBRIC_V1` routing (advisory only, never a proof; escalates on low confidence or cross-model divergence; live calls need an API key or local `openai_compat` model, `\"fixture\"` is offline test data only). `replay` executes `verify.toml` + negative-control mutants in a disposable scratch dir (commit `verify.toml`, `lean-toolchain`, handwritten `.lean`, `index.json`, and mutants; never `.llbc`/Aeneas `.lean`/`.olean`) and returns `proof_evidence_refs` for `learn`/`relearn` (`type: \"proof\"`). `freshness` checks proof receipts only (not triage receipts). Proofs cover only stated Lean theorems/extracted kernels under standard axioms — check `index.json`, opaque calls, I/O, and quantization separately. `status`, `replay`, and `freshness` are local-only and refuse when `[grpc] allow_remote = true`.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
         "brain": {
           "default": null,
-          "description": "triage / replay: opt-in brain to catalogue receipt in `verifications`; freshness: lookup brain.",
+          "description": "triage / replay: opt-in brain to catalogue receipt in `verifications`; freshness: lookup brain for a catalogued proof receipt.",
           "type": [
             "string",
             "null"
@@ -2243,7 +2243,7 @@
         "bundle": {
           "additionalProperties": false,
           "default": null,
-          "description": "triage: verification bundle to classify.",
+          "description": "triage: typed `VerificationBundle` to classify with `VERIFY_RUBRIC_V1` (advisory routing only, never a proof).",
           "properties": {
             "blocks": {
               "items": {
@@ -2763,7 +2763,7 @@
         },
         "key": {
           "default": null,
-          "description": "triage / replay: optional document key override; freshness: catalogued receipt key.",
+          "description": "triage / replay: optional document key override; freshness: catalogued proof receipt key (triage receipts refuse).",
           "type": [
             "string",
             "null"
@@ -2771,40 +2771,40 @@
         },
         "manifest": {
           "default": null,
-          "description": "replay: verify.toml path (relative to repo_root or contained absolute path).",
+          "description": "replay: `verify.toml` path (relative to `repo_root` or contained absolute path). Commit `verify.toml`, `lean-toolchain`, handwritten `.lean`, `index.json`, and negative controls; never `.llbc`, Aeneas `.lean`, or `.olean`.",
           "type": [
             "string",
             "null"
           ]
         },
         "op": {
-          "description": "Operation: status | triage | replay | freshness.",
+          "description": "Operation: `status` -> `triage` -> `replay` -> `freshness`.",
           "oneOf": [
             {
               "const": "status",
-              "description": "Inspect local pinned Lean 4 / Lake / Charon / Aeneas toolchain status.",
+              "description": "Inspect local pinned Lean 4 / Lake / Charon / Aeneas toolchain status (local-only).",
               "type": "string"
             },
             {
               "const": "triage",
-              "description": "Classify a VerificationBundle using VERIFY_RUBRIC_V1 and the triage kernel.",
+              "description": "Classify a VerificationBundle with VERIFY_RUBRIC_V1 and the triage kernel (advisory routing only; escalates on low confidence or disagreement; never a proof).",
               "type": "string"
             },
             {
               "const": "replay",
-              "description": "Replay a verify.toml manifest inside a disposable scratch directory.",
+              "description": "Replay a verify.toml manifest and negative-control mutants inside a disposable scratch directory (local-only); returns `proof_evidence_refs` for `learn`/`relearn` (`type: \"proof\"`).",
               "type": "string"
             },
             {
               "const": "freshness",
-              "description": "Verify a VerificationReceipt against live files under repo_root.",
+              "description": "Verify a proof VerificationReceipt (never a triage receipt) against live files under repo_root (local-only).",
               "type": "string"
             }
           ]
         },
         "profile": {
           "default": null,
-          "description": "triage: single decision provider profile (default: `[decide] default`; exclusive with `profiles`).",
+          "description": "triage: single decision provider profile (default: `[decide] default`; exclusive with `profiles`). Live profiles need an API key or local `openai_compat` model; `\"fixture\"` is offline test data only.",
           "type": [
             "string",
             "null"
@@ -2812,7 +2812,7 @@
         },
         "profiles": {
           "default": null,
-          "description": "triage: multiple decision provider profiles evaluated concurrently (e.g. `[\"gemini\", \"openai\"]`; exclusive with `profile`).",
+          "description": "triage: multiple decision provider profiles evaluated concurrently (e.g. `[\"gemini\", \"openai\"]`; exclusive with `profile`). Escalate when `consensus_action` signals disagreement or low confidence.",
           "items": {
             "type": "string"
           },
@@ -2823,7 +2823,7 @@
         },
         "receipt": {
           "default": null,
-          "description": "freshness: inline VerificationReceipt (exclusive with brain + key).",
+          "description": "freshness: inline proof `VerificationReceipt` from `replay` (exclusive with `brain` + `key`; triage receipts are rejected).",
           "properties": {
             "axioms_union": {
               "items": {
@@ -2999,7 +2999,7 @@
         },
         "repo_root": {
           "default": null,
-          "description": "replay / freshness: repository root directory (local-only).",
+          "description": "replay / freshness: repository root directory (local-only; refused when `[grpc] allow_remote = true`).",
           "type": [
             "string",
             "null"
@@ -3007,7 +3007,7 @@
         },
         "run_negatives": {
           "default": null,
-          "description": "replay: run negative-control mutants (default true).",
+          "description": "replay: run negative-control mutants to confirm proofs actually reject defective mutations (default `true`).",
           "type": [
             "boolean",
             "null"
@@ -3015,7 +3015,7 @@
         },
         "timeout_secs": {
           "default": null,
-          "description": "replay: per-step wall-clock timeout in seconds (1..=[verify] replay_timeout_secs).",
+          "description": "replay: per-step wall-clock timeout in seconds (`1..=[verify] replay_timeout_secs`).",
           "format": "uint64",
           "minimum": 0,
           "type": [

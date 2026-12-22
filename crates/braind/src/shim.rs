@@ -1786,6 +1786,7 @@ impl ShimClient {
                         "protocolVersion": client_version,
                         "capabilities": { "tools": {} },
                         "serverInfo": { "name": "braind", "version": env!("CARGO_PKG_VERSION") },
+                        "instructions": tools::MCP_SERVER_INSTRUCTIONS,
                     }
                 })
             }

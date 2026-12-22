@@ -17,6 +17,18 @@ mod verify;
 pub(crate) use learn::{build_chunk_rows, chunk_body, embed_chunks};
 pub use verify::{proof_evidence_refs, validate_manifest_arg};
 
+/// Server-level MCP instructions returned from `initialize` on both HTTP
+/// `/mcp` and `braind shim`, covering memory hygiene, `decide` caveats,
+/// and the `verify` proving loop.
+pub const MCP_SERVER_INSTRUCTIONS: &str = "\
+Braind provides shared durable memory, closed-set decision-model calls (`decide`), and Lean 4/Aeneas verification (`verify`).
+
+Memory loop: call `discover`/`think` before starting work; only main sessions call `attach` (sub-agents pass explicit `brain`/`brains` args). Ground `learn`/`relearn` records with resolving evidence (`file`, `command`, `url`, `record`, or `proof`). Use `plan`/`state`/`query` for exact state and `bus` for notifications.
+
+`decide` caveats (stateless): single `profile` returns `answers[qid]`; `profiles` (e.g. `[\"gemini\", \"openai\"]`) compares models and returns `results[profile].answers[qid]`, `comparisons[qid]`, and `summary`. Outputs are probabilistic closed-set estimates — not proofs or ground truth. Treat low confidence or cross-model divergence as signals to escalate or inspect code directly. Live calls need an API key (`~/.braind/gemini_api_key`/`GEMINI_API_KEY` or `~/.braind/openai_api_key`/`OPENAI_API_KEY`) or a local `openai_compat` model and consume quota/spend; `profile: \"fixture\"` is deterministic offline test data only.
+
+`verify` proving loop: (1) `status` checks local Lean 4/Lake/Charon/Aeneas; (2) `triage` runs `VERIFY_RUBRIC_V1` (single `profile` -> `action`; `profiles` -> `receipts[profile]`, `consensus_action`, `unanimous_action`, optional `pair_consensus`) — advisory routing only, escalates on low confidence or disagreement, never a proof; (3) `replay` runs `verify.toml` + negative-control mutants in a disposable scratch dir (commit `verify.toml`, `lean-toolchain`, handwritten `.lean`, `index.json`, and mutants; never `.llbc`/Aeneas `.lean`/`.olean`) and returns `proof_evidence_refs` for `learn`/`relearn` (`evidence: [{type: \"proof\", ref: \"<rel-manifest.toml>#<Theorem>@<sha>\"}]`); (4) `freshness` checks a proof receipt (not triage receipts) against live files. Proofs cover only the stated Lean theorems/extracted kernel under standard axioms — inspect `index.json`, opaque calls, I/O boundaries, and fixed-point/quantization bounds separately. `status`, `replay`, and `freshness` refuse when `[grpc] allow_remote = true`.";
+
 /// Enforce local-only verb policy before gRPC durable receipt lookup so
 /// toggling `[grpc] allow_remote` cannot replay stale successes or refusals.
 #[cfg(feature = "grpc")]

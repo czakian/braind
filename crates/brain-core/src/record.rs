@@ -265,7 +265,7 @@ impl Tier {
 pub struct Evidence {
     #[serde(rename = "type")]
     pub etype: EvidenceType,
-    /// `path@sha`, command line, URL, `notebooklm://…`, or brain pointer.
+    /// `path@sha`, `<rel-manifest.toml>#<Theorem>@<sha>` (`type: "proof"`, >=6 hex chars), command line, URL, `notebooklm://…`, or brain pointer.
     #[serde(rename = "ref")]
     pub reference: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

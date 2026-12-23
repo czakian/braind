@@ -21,7 +21,7 @@ This is the short session-start layer; depth lives behind pointers.
 5. **Pre-exit sweep:** run planned learns/relearns, update the ledger, return
    record refs (or an explicit nothing-durable / read-only result).
 
-## The fourteen verbs
+## The twelve `brains` verbs (+ standalone MCP servers)
 
 | Verb | What it does |
 |---|---|
@@ -36,26 +36,25 @@ This is the short session-start layer; depth lives behind pointers.
 | `state` | Exact collections: declare a schema once, then put / get / list documents by key. |
 | `query` | Read-only SQL over one brain's exact plane (items, collections, documents). |
 | `bus` | Space event log: publish, read, subscribe, ack, delegate notifications. |
-| `decide` | Stateless closed-set `boolean` / `choice` / `rubric` decisions over typed `InputBlock`s. |
-| `verify` | Toolchain `status`, rubric `triage`, disposable Charon/Aeneas/Lean `replay`, proof `freshness`. |
 | `delete` | Retire a whole partition. Rare; needs the name echoed to confirm. |
 
-Live `decide` and `verify` (`op: "triage"`) accept one `profile` (`"gemini"`,
-`"openai"`, or local `openai_compat`; returns `answers[qid]` / `action`) or
-`profiles: ["gemini", "openai"]` (`decide`: `results[profile].answers[qid]`,
-`comparisons[qid]`, `summary`; `triage`: `receipts[profile].answers[qid]`,
-`consensus_action`, `unanimous_action`, `pair_consensus`, token totals).
-Providers preflight before reserving budget; OpenAI `gpt-6-luna` allows
-`1..=400` questions, `2..=10` rubric levels, `input_text`/`input_json`/`input_image`
-(up to `16,384` parts, no `document`). Outputs are probabilistic estimates —
-escalate on low confidence, and check `unanimous_action` / `pair_consensus`
-for triage disagreement (`consensus_action` picks the stronger route when
-non-escalating routes diverge). Live calls need `~/.braind/gemini_api_key`
-/`GEMINI_API_KEY`, `~/.braind/openai_api_key`/`OPENAI_API_KEY`, or a local
-`openai_compat` model (`profile: "fixture"` is offline test data only; never
-commit keys or store them in records). Exact syntax lives in the ten skills
-(attach, detach, discover, learn, relearn, forget, create-brain, create-skill,
-scheme, decide) inside `skills/braind` — fetch there instead of guessing.
+Standalone daemon-free MCP servers sit alongside `brains`: **`braind-decide`**
+(`decide`: stateless closed-set `boolean` / `choice` / `rubric` calls over
+typed `InputBlock`s), **`braind-prove-rs`** (`status`, `inspect_ir`, `triage`,
+`check_spec`, `replay`, `freshness`: Rust IR extraction, `VERIFY_RUBRIC_V2`,
+Kani vacuity, `brain-verify/manifest@2` clean-room replay), and **`lean4`**
+(`lean-beam-mcp`: interactive Lean tactic stepping). Live `decide` needs
+`~/.braind/gemini_api_key`/`GEMINI_API_KEY`,
+`~/.braind/openai_api_key`/`OPENAI_API_KEY`, or a local `openai_compat` model;
+live `triage` requires `zero_output_tokens == true` (`gemini` or `openai`
+`/v1/decisions` only — `openai_compat` is rejected at preflight).
+`profile: "fixture"` is offline test data only; never commit keys or store them
+in records. Outputs are uncalibrated probabilistic estimates — not proofs.
+`braind-prove-rs` fails closed outside `~/.braind/prove-rs.toml`
+`trusted_repo_roots`; replay returns `proof_evidence_refs` for `learn`/`relearn`
+(`type: "proof"`). Exact syntax lives in the eleven skills (`attach`, `detach`,
+`discover`, `learn`, `relearn`, `forget`, `create-brain`, `create-skill`,
+`scheme`, `decide`, `prove-rs`) inside `skills/braind`.
 
 ## Breadcrumbs: what is worth keeping
 

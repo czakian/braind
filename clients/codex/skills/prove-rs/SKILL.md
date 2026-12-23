@@ -1,0 +1,45 @@
+---
+name: prove-rs
+description: "Run spec-driven Rust IR inspection, VERIFY_RUBRIC_V2 triage, Kani vacuity checks, and clean-room Lean 4.36/Aeneas replay via braind-prove-rs."
+---
+
+# $prove-rs
+
+**Contract** — fixed here; how to do it well evolves in the brain:
+
+- **For:** spec-driven verification of **Rust** functions using the standalone
+  daemon-free `braind-prove-rs` MCP server (`status`, `inspect_ir`, `triage`,
+  `check_spec`, `replay`, `freshness`). Keep raw `.llbc`, `.mir`, and `.ll`
+  out of agent context windows; use the `lean4` (`lean-beam-mcp`) MCP server
+  directly for interactive tactic stepping.
+- **Loop:**
+  1. `status`: check `lean`/`lake`/`charon`/`aeneas`/`kani`, `trusted_repo_roots`
+     in `$BRAIND_HOME/prove-rs.toml`, and `max_concurrent_replays` in `coord.toml`.
+  2. `inspect_ir`: extract Pass A (Clippy/docs/IO), Pass B (Charon LLBC +
+     Aeneas dry-run -> `supported_confirmed`/`blocked`/`unknown`), and Pass C
+     (`-O0` MIR vs `-O2` LLVM-IR check provenance) in `$TMPDIR`.
+  3. `triage`: evaluate a concise `ProofGoalSpec` + IR with `VERIFY_RUBRIC_V2`
+     (15 applicable atomic positive-polarity booleans; 1 or 2
+     `zero_output_tokens == true` profiles). Outputs are uncalibrated
+     probabilistic estimates — never proofs; inspect `calibration_notice`,
+     `assessments[qid]`, `worst_contract_status`, and mandatory vs advisory
+     `obligations`.
+  4. `check_spec`: run bounded `cargo kani` harness/vacuity checks (vacuity
+     checks reachable normal returns under harness assumptions only).
+  5. Prove in Lean 4 (`lean4` MCP) and commit `verify.toml`
+     (`brain-verify/manifest@2`), `lean-toolchain`, handwritten `.lean`,
+     `index.json`, and `[[negatives]]` mutants (never `.llbc`, Aeneas `.lean`,
+     or `.olean`).
+  6. `replay` (acquires host-user replay slot lock) returns `proof_evidence_refs`
+     for `brains.learn`/`brains.relearn` (`evidence: [{type: "proof", ref: ...}]`).
+  7. `freshness` validates a proof receipt against live files.
+- **Security:** executing tools fail closed unless `repo_root` is under
+  `$BRAIND_HOME/prove-rs.toml` `trusted_repo_roots` (empty by default). Child
+  env clears API keys and `BRAIND_TOKEN`, but does not sandbox build scripts or
+  proc-macros. Live triage requires a `zero_output_tokens == true` adapter
+  (`gemini` or `openai` `/v1/decisions` API key; local `openai_compat` is
+  rejected at preflight — use `braind-decide` for `openai_compat`).
+  `profile: "fixture"` is offline test data only.
+
+Fetch the evolving procedure from `skills/braind`:
+`mcp__brains__think {query: "procedure prove-rs VERIFY_RUBRIC_V2 ProofGoalSpec replay", brains: ["skills/braind"], filter: {kind: "skill"}}`.

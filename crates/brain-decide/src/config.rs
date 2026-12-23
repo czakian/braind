@@ -63,7 +63,7 @@ impl Default for ProviderProfileConfig {
             use_logprobs: None,
             max_output_tokens: None,
             timeout_secs: 30,
-            budget: BudgetLimits::free_tier(),
+            budget: BudgetLimits::unbounded(),
         }
     }
 }
@@ -123,12 +123,11 @@ fn quota_scope_key(
 impl DecisionRegistry {
     pub fn from_config(cfg: &DecideConfig, default_home: Option<&std::path::Path>) -> Result<Self> {
         let mut providers: BTreeMap<String, Arc<dyn DecisionProvider>> = BTreeMap::new();
-        // Share a single BudgetGuard across profiles targeting the same service/credential scope.
+        // Share a single observational/optional-cap BudgetGuard across profiles targeting the same scope.
         let mut shared_guards: BTreeMap<String, Arc<BudgetGuard>> = BTreeMap::new();
 
         for (name, profile) in &cfg.providers {
-            let provider =
-                build_provider(name, profile, default_home, &mut shared_guards)?;
+            let provider = build_provider(name, profile, default_home, &mut shared_guards)?;
             providers.insert(name.clone(), provider);
         }
 

@@ -1,0 +1,11 @@
+{
+  "intent": "Reject immediate 180-degree direction reversals whenever the snake length is at least 2, and accept any requested direction when length < 2 or not opposite.",
+  "domain": { "kind": "unrestricted" },
+  "ensures": [
+    "snake_len >= 2 implies !is_opposite(cur, result)",
+    "snake_len < 2 or !is_opposite(cur, requested) implies result == requested"
+  ],
+  "panic_policy": { "kind": "no_panic" },
+  "intended_payoffs": ["upstack_refinement"],
+  "guarantees": { "totality_no_panic": true }
+}

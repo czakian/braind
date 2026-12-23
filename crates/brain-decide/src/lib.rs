@@ -1,15 +1,16 @@
 //! `brain-decide` — pluggable closed-set decision-model abstraction.
 //!
 //! Evaluates batches of typed closed-set questions (`Boolean` / `Choice` / `Rubric`)
-//! over a shared sequence of structured or multimodal [`types::InputBlock`]s,
-//! returning calibrated probability distributions and confidence scores under
-//! an Aeneas-extractable free-tier [`budget::BudgetGuard`].
+//! over a shared sequence of structured or multimodal [`types::InputBlock`]s.
+//! Provider calls are unthrottled by default (`BudgetLimits::unbounded()`);
+//! upstream account spend and rate limits govern live API usage directly.
 
 pub mod budget;
 pub mod budget_kernel;
 pub mod compare;
 pub mod config;
 pub mod consensus_kernel;
+pub mod coord;
 pub mod error;
 pub mod eval_cases;
 pub mod providers;
@@ -29,6 +30,10 @@ pub use compare::{
 };
 pub use config::{DecideConfig, DecisionRegistry, ProviderKind, ProviderProfileConfig};
 pub use consensus_kernel::{adjudicate_boolean_pair, PairVerdict};
+pub use coord::{
+    acquire_replay_slot, resolve_coord_dir, CoordConfig, ReplaySlotGuard, COORD_CONFIG_FILE,
+    COORD_DIR_ENV, DEFAULT_MAX_CONCURRENT_REPLAYS, MAX_ALLOWED_CONCURRENT_REPLAYS,
+};
 pub use error::{DecideError, Result};
 pub use providers::fixture::{validate_answers_for_request, FixtureProvider};
 pub use providers::gemini::{GeminiDecisionsConfig, GeminiDecisionsProvider};

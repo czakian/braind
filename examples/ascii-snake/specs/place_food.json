@@ -1,0 +1,11 @@
+{
+  "intent": "Scan all width * height board cells modularly starting from (start_x % width, start_y % height) and return the first cell not occupied by body, or None if the board is full or dims invalid.",
+  "domain": { "kind": "restricted", "requires": ["1 <= width <= 256", "1 <= height <= 256"] },
+  "ensures": [
+    "Some(p) implies p.x < width && p.y < height && !contains_pos(body, p, body.len())",
+    "always terminates within width * height iterations"
+  ],
+  "panic_policy": { "kind": "no_panic" },
+  "intended_payoffs": ["halting"],
+  "guarantees": { "totality_no_panic": true, "termination_measure": "width * height - step" }
+}

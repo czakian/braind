@@ -1,0 +1,113 @@
+schema = "brain-verify/manifest@2"
+name = "ascii-snake"
+toolchain_file = "lean-toolchain"
+work_subdir = "verification"
+proof_index_helper = true
+
+copy_sources = [
+  "src/snake_kernel.rs",
+  "verification/snake_kernel.rs",
+  "verification/SnakeProofs.lean",
+  "verification/Audit.lean",
+]
+
+[rust_extract]
+entry = "snake_kernel.rs"
+edition = "2021"
+
+[[lean_modules]]
+name = "SnakeKernel"
+emit_olean = true
+
+[[lean_modules]]
+name = "SnakeProofs"
+emit_olean = true
+
+[audit]
+module = "Audit"
+expected_index = "verification/index.json"
+allowed_axioms = ["propext", "Classical.choice", "Quot.sound"]
+
+[[obligations]]
+id = "snake-steer-no-reverse"
+obligation_kind = "rust_impl"
+target_symbol = "snake_kernel.steer_dir"
+spec_path = "specs/steer_dir.json"
+spec_sha256 = "f44fdfd27f9675a68f925baeaff2e615822fdeaaf534d777623d21ac0d0e1549"
+expected_prop_module = "SnakeProofs"
+expected_prop_name = "Snake.steerNoReverseProp"
+submitted_theorem = "Snake.steerNoReverse"
+
+[[obligations]]
+id = "snake-next-head-bounds"
+obligation_kind = "rust_impl"
+target_symbol = "snake_kernel.next_head"
+spec_path = "specs/next_head.json"
+spec_sha256 = "a4c35d5f718f2dd717593cc4fd73f38e16ca472e5814e6cf17258a2aa326bfaf"
+expected_prop_module = "SnakeProofs"
+expected_prop_name = "Snake.nextHeadBoundsAndStepProp"
+submitted_theorem = "Snake.nextHeadBoundsAndStep"
+
+[[obligations]]
+id = "snake-tail-vacate-legal"
+obligation_kind = "rust_impl"
+target_symbol = "snake_kernel.step_snake"
+spec_path = "specs/step_snake.json"
+spec_sha256 = "f163f63ec14661dd64c51f7f0ec5302b0f69b213f1360e5abd7dd8495fb38d20"
+expected_prop_module = "SnakeProofs"
+expected_prop_name = "Snake.tailVacateLegalProp"
+submitted_theorem = "Snake.tailVacateLegal"
+
+[[obligations]]
+id = "snake-step-conservation"
+obligation_kind = "rust_impl"
+target_symbol = "snake_kernel.step_snake"
+spec_path = "specs/step_snake.json"
+spec_sha256 = "f163f63ec14661dd64c51f7f0ec5302b0f69b213f1360e5abd7dd8495fb38d20"
+expected_prop_module = "SnakeProofs"
+expected_prop_name = "Snake.stepConservationProp"
+submitted_theorem = "Snake.stepConservation"
+
+[[obligations]]
+id = "snake-place-food-valid-free"
+obligation_kind = "rust_impl"
+target_symbol = "snake_kernel.place_food"
+spec_path = "specs/place_food.json"
+spec_sha256 = "bfb6699f7d6a6768cfc8df5303a2f33acff13f7b9c69b67355389006c4730821"
+expected_prop_module = "SnakeProofs"
+expected_prop_name = "Snake.placeFoodHaltsValidAndFreeProp"
+submitted_theorem = "Snake.placeFoodHaltsValidAndFree"
+
+[[obligations]]
+id = "snake-render-ascii-safe"
+obligation_kind = "rust_impl"
+target_symbol = "snake_kernel.render_ascii"
+spec_path = "specs/render_ascii.json"
+spec_sha256 = "39a48cdbd218d0e907bd2fc7314322beb1909ab5c11da6d4380c94025484d430"
+expected_prop_module = "SnakeProofs"
+expected_prop_name = "Snake.renderAsciiSafeProp"
+submitted_theorem = "Snake.renderAsciiSafe"
+
+[[negatives]]
+name = "snake-bug-180-reversal-len2"
+file = "src/snake_kernel.rs"
+find = "if snake_len >= 2 {"
+replace = "if snake_len >= 3 {"
+
+[[negatives]]
+name = "snake-bug-false-crash-on-vacating-tail"
+file = "src/snake_kernel.rs"
+find = "snake_len - 1"
+replace = "snake_len"
+
+[[negatives]]
+name = "snake-bug-wall-right-off-by-one"
+file = "src/snake_kernel.rs"
+find = "if head.x >= width - 1 {"
+replace = "if head.x > width - 1 {"
+
+[[negatives]]
+name = "snake-bug-place-food-on-snake"
+file = "src/snake_kernel.rs"
+find = "if !contains_pos(body, candidate, body.len()) {"
+replace = "if true {"

@@ -1,0 +1,28 @@
+---
+title: Procedure — prove-rs
+kind: skill
+topics: ["braind/prove-rs", "lean4/verification"]
+tags: ["prove-rs", "rust", "lean4", "aeneas", "kani", "verify-rubric-v2"]
+evidence: [{"type": "command", "ref": "braind-prove-rs status", "expect": "JSON toolchain probe, trusted_repo_roots, and coord.toml max_concurrent_replays"}]
+---
+
+Spec-driven Rust verification via standalone daemon-free `braind-prove-rs`
+(keeps raw `.llbc`/`.mir`/`.ll` out of context; use `lean4` MCP for tactics).
+
+1. `status`: checks `lean`/`lake`/`charon`/`aeneas`/optional `kani`,
+   `$BRAIND_HOME/prove-rs.toml` `trusted_repo_roots` (empty = fail-closed),
+   and `<coord_dir>/coord.toml` `max_concurrent_replays`.
+2. `inspect_ir {repo_root, symbol, package?}`: extracts Charon LLBC, `-O0` MIR
+   vs `-O2` LLVM-IR, Clippy, and `aeneas -backend lean` dry-run in `$TMPDIR`.
+   Read `coverage`, `checks`, `loop_obs`, `fan_in_obs`, bounded `pretty_llbc`.
+3. `triage {spec, ir?, profile|profiles}`: scores `VERIFY_RUBRIC_V2` booleans
+   (advisory, uncalibrated). Live triage needs `zero_output_tokens == true`
+   (`gemini`/`openai` `/v1/decisions` only; `openai_compat` rejected — use
+   `braind-decide`; `fixture` is offline). Read `worst_contract_status`, `obligations`.
+4. `check_spec`: bounded `cargo kani` harness/vacuity run in a trusted repo.
+5. Prove via `lean4` MCP; commit `verify.toml` (`manifest@2`),
+   `lean-toolchain`, handwritten `.lean`, `index.json`, `[[negatives]]`.
+   Never commit `.llbc`, Aeneas `.lean`, or `.olean`.
+6. `replay` (slot-locked) emits `proof_evidence_refs`
+   (`<manifest>#<Theorem>@<sha12>`) for `brains.learn`/`relearn`
+   (`type: "proof"`). Re-check with `freshness` after edits.

@@ -38,11 +38,29 @@ pub struct BudgetLimits {
 
 impl Default for BudgetLimits {
     fn default() -> Self {
-        Self::free_tier()
+        Self::unbounded()
     }
 }
 
 impl BudgetLimits {
+    /// Default unthrottled mode: live spend/rate caps are enforced upstream by
+    /// the user's OpenAI/Gemini account limits.
+    pub const fn unbounded() -> Self {
+        Self {
+            max_rpm: u64::MAX,
+            max_tpm: u64::MAX,
+            max_rpd: u64::MAX,
+            max_total_tokens: u64::MAX,
+        }
+    }
+
+    pub const fn is_unbounded(&self) -> bool {
+        self.max_rpm == u64::MAX
+            && self.max_tpm == u64::MAX
+            && self.max_rpd == u64::MAX
+            && self.max_total_tokens == u64::MAX
+    }
+
     pub const fn free_tier() -> Self {
         Self {
             max_rpm: FREE_TIER_DEFAULT_RPM,
@@ -129,7 +147,7 @@ pub struct BudgetGuard {
 
 impl Default for BudgetGuard {
     fn default() -> Self {
-        Self::new(BudgetLimits::free_tier())
+        Self::new(BudgetLimits::unbounded())
     }
 }
 
@@ -197,6 +215,18 @@ impl BudgetGuard {
         let req_tokens = est_tokens.max(1);
         let mut st = self.state.lock().expect("budget mutex poisoned");
         st.prune(now);
+        if self.limits.is_unbounded() {
+            let id = st.next_id;
+            st.next_id = st.next_id.wrapping_add(1).max(1);
+            st.minute_entries.push_back(MinuteEntry {
+                id,
+                at: now,
+                tokens: req_tokens,
+            });
+            st.day_entries.push_back(DayEntry { id, at: now });
+            st.total_tokens_used = st.total_tokens_used.saturating_add(req_tokens);
+            return Ok((id, req_tokens));
+        }
         let rpm_used = st.rpm_used();
         let tpm_used = st.tpm_used();
         let rpd_used = st.rpd_used();
@@ -305,9 +335,7 @@ impl BudgetReservation<'_> {
     }
 }
 
-/// Owned reservation handle with explicit pre-send rollback only. Deliberately
-/// does NOT implement `Drop`, so once a network request starts, timeouts,
-/// cancellations, or HTTP errors keep the conservative estimate charged.
+/// Owned reservation handle with explicit pre-send rollback only.
 pub struct OwnedBudgetReservation {
     guard: Arc<BudgetGuard>,
     entry_id: u64,
@@ -316,12 +344,8 @@ pub struct OwnedBudgetReservation {
 
 impl OwnedBudgetReservation {
     pub fn commit_actual(self, actual_tokens: u64) {
-        self.guard.reconcile_at(
-            self.entry_id,
-            self.reserved_tokens,
-            actual_tokens,
-            Instant::now(),
-        );
+        self.guard
+            .reconcile_at(self.entry_id, self.reserved_tokens, actual_tokens, Instant::now());
     }
 
     pub(crate) fn rollback_before_send(self) {

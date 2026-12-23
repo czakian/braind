@@ -1,592 +1,1402 @@
-//! Pinned `VERIFY_RUBRIC_V1` closed-set triage battery and `DecisionProvider` driver.
+//! `VERIFY_RUBRIC_V2` (`verify-rubric@2`): Rust-scoped spec-driven verification
+//! triage built on 15 atomic positive-polarity Boolean E-nodes, strict
+//! `zero_output_tokens == true` provider preflight, total per-kind contract
+//! status classification, mandatory-vs-advisory obligation generation, and the
+//! Aeneas-verified `triage_kernel`.
+//!
+//! All provider probabilities are **uncalibrated provider estimates evaluated
+//! against provisional thresholds** (`uncertain_band: (3_500, 6_500)` bps,
+//! `max_spread_bps: 2_500`) until a held-out labeled Rust benchmark exists.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use brain_decide::{
-    decide_many, validate_profile_list, CalibrationKind, DecisionAnswer, DecisionProvider,
-    DecisionQuestion, DecisionRequest, DecisionResponse, DecisionUsage, InputBlock, ProseRole,
-    QuestionComparison,
+    adjudicate_boolean_pair, decide_many, prob_to_bps, validate_profile_list, CalibrationKind,
+    DecisionAnswer, DecisionProvider, DecisionQuestion, DecisionRequest, DecisionResponse,
+    DecisionUsage, InputBlock, PairVerdict, ProseRole,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Result, VerifyError};
+use crate::rust_ir::{has_any_check, CheckEvidence, CheckKindCounts, CoverageState, Obs, RustIrReport};
 use crate::triage_kernel::{
-    adjudicate_triage_pair, classify_triage, TriageAction, TriagePairConsensus,
+    eval_triage_v2, obligation_precedes, pool_signal_pair, Coverage, KernelChecks, ObsLoops,
+    ObsU32, ScoreOut, Signal, TriageKernelInput,
 };
 
-pub const TRIAGE_RECEIPT_SCHEMA: &str = "brain-verify/triage-receipt@1";
-pub const TRIAGE_COMPARE_SCHEMA: &str = "brain-verify/triage-compare@1";
-pub const VERIFY_RUBRIC_V1: &str = "verify-rubric@1";
-pub const DEFAULT_MIN_CONFIDENCE: f64 = 0.60;
-pub const DEFAULT_MIN_FORMAL_ROI: f64 = 0.35;
+pub const VERIFY_RUBRIC_V2: &str = "verify-rubric@2";
+pub const TRIAGE_RECEIPT_SCHEMA_V2: &str = "brain-verify/triage-receipt@2";
+pub const TRIAGE_COMPARE_SCHEMA_V2: &str = "brain-verify/triage-compare@2";
+pub const DEFAULT_MAX_SPREAD_BPS: u16 = 2_500;
+pub const UNCERTAIN_LOW_BPS: u16 = 3_500;
+pub const UNCERTAIN_HIGH_BPS: u16 = 6_500;
+pub const MAX_AGENT_QUESTIONS: usize = 32;
 
-pub const Q_MISSING_EVIDENCE: &str = "missing_evidence";
-pub const Q_ROUTE: &str = "route";
-pub const Q_CORE_ISOLABILITY: &str = "core_isolability";
-pub const Q_BLAST_RADIUS: &str = "blast_radius";
-pub const Q_SPEC_CLARITY: &str = "spec_clarity";
-pub const Q_FORMAL_ROI: &str = "formal_roi";
+// Pinned 15 atomic positive-polarity Boolean QIDs.
+pub const Q_SPEC_COVERS_DOC_SAFETY: &str = "q_spec_covers_doc_safety";
+pub const Q_SPEC_COVERS_DOC_PANICS: &str = "q_spec_covers_doc_panics";
+pub const Q_SPEC_COVERS_SURVIVING_CHECKS: &str = "q_spec_covers_surviving_checks";
+pub const Q_SPEC_NON_VACUOUS_INTENT: &str = "q_spec_non_vacuous_intent";
+pub const Q_POSTCOND_REJECTS_TRIVIAL: &str = "q_postcond_rejects_trivial";
+pub const Q_NEEDS_PURE_CORE_REFACTOR: &str = "q_needs_pure_core_refactor";
+pub const Q_HAS_EXECUTABLE_ORACLE: &str = "q_has_executable_oracle";
+pub const Q_HAS_METAMORPHIC_LAW: &str = "q_has_metamorphic_law";
+pub const Q_MODEL_PRESERVES_SEMANTICS: &str = "q_model_preserves_semantics";
+pub const Q_PAYOFF_CHECK_ELISION: &str = "q_payoff_check_elision";
+pub const Q_PAYOFF_HALTING_CRITICAL: &str = "q_payoff_halting_critical";
+pub const Q_PAYOFF_RETRY_OR_BUDGET: &str = "q_payoff_retry_or_budget";
+pub const Q_PAYOFF_FAST_PATH_ALGO: &str = "q_payoff_fast_path_algo";
+pub const Q_PAYOFF_UPSTREAM_INVARIANT: &str = "q_payoff_upstream_invariant";
+pub const Q_HIGH_BLAST_RADIUS: &str = "q_high_blast_radius";
 
-pub const ROUTE_TESTS_ONLY: &str = "tests_only";
-pub const ROUTE_BOUNDED_KANI: &str = "bounded_kani";
-pub const ROUTE_PURE_LEAN4: &str = "pure_lean4";
-pub const ROUTE_AENEAS_LEAN4: &str = "aeneas_lean4";
-pub const ROUTE_AENEAS_PLUS_LEAN4: &str = "aeneas_plus_lean4";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SubjectKind {
-    RustCode,
-    DesignOrSpec,
-    HybridRustAndSpec,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DomainSpec {
+    Unrestricted,
+    Restricted {
+        requires: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lean_domain_pred: Option<String>,
+    },
 }
 
-impl SubjectKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PanicKind {
+    DivByZero,
+    Overflow,
+    Bounds,
+    ExplicitPanic,
+    UnwrapOrExpect,
+    Other,
+}
+
+impl PanicKind {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::RustCode => "rust_code",
-            Self::DesignOrSpec => "design_or_spec",
-            Self::HybridRustAndSpec => "hybrid_rust_and_spec",
+            Self::DivByZero => "div_by_zero",
+            Self::Overflow => "overflow",
+            Self::Bounds => "bounds",
+            Self::ExplicitPanic => "explicit_panic",
+            Self::UnwrapOrExpect => "unwrap_or_expect",
+            Self::Other => "other",
         }
     }
+
+    pub fn count_in(self, c: &CheckKindCounts) -> u32 {
+        match self {
+            Self::DivByZero => c.div_by_zero,
+            Self::Overflow => c.overflow,
+            Self::Bounds => c.bounds,
+            Self::ExplicitPanic => c.explicit_panic,
+            Self::UnwrapOrExpect => c.unwrap_or_expect,
+            Self::Other => c.other,
+        }
+    }
+
+    pub const ALL: [PanicKind; 6] = [
+        Self::DivByZero,
+        Self::Overflow,
+        Self::Bounds,
+        Self::ExplicitPanic,
+        Self::UnwrapOrExpect,
+        Self::Other,
+    ];
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", content = "allowed", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PanicPolicy {
+    NoPanic,
+    AllowedPanics(Vec<PanicKind>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum TriageActionWire {
-    EscalateMissingEvidence,
-    EscalateLowConfidence,
-    TestsOnly,
-    BoundedKani,
-    PureLean4,
-    AeneasLean4,
-    AeneasPlusLean4,
+pub enum PayoffKind {
+    CheckElision,
+    Halting,
+    EnvelopeOrRetry,
+    UpstackRefinement,
+    Safety,
 }
 
-impl From<TriageAction> for TriageActionWire {
-    fn from(value: TriageAction) -> Self {
-        match value {
-            TriageAction::EscalateMissingEvidence => Self::EscalateMissingEvidence,
-            TriageAction::EscalateLowConfidence => Self::EscalateLowConfidence,
-            TriageAction::TestsOnly => Self::TestsOnly,
-            TriageAction::BoundedKani => Self::BoundedKani,
-            TriageAction::PureLean4 => Self::PureLean4,
-            TriageAction::AeneasLean4 => Self::AeneasLean4,
-            TriageAction::AeneasPlusLean4 => Self::AeneasPlusLean4,
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TargetGuarantees {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precondition_witness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_return_reachability: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounded_check_depth: Option<u32>,
+    #[serde(default)]
+    pub totality_no_panic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination_measure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_count_bound: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refinement_spec: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WrapperSpec {
+    pub path: String,
+    pub symbol: String,
+    #[serde(default)]
+    pub assumed_correspondence: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProofGoalSpec {
+    pub intent: String,
+    pub domain: DomainSpec,
+    #[serde(default)]
+    pub ensures: Vec<String>,
+    pub panic_policy: PanicPolicy,
+    #[serde(default)]
+    pub intended_payoffs: Vec<PayoffKind>,
+    #[serde(default)]
+    pub guarantees: TargetGuarantees,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_wrapper: Option<WrapperSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentBooleanSpec {
+    pub instructions: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub true_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub false_description: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PrecondCoverage {
+    /// Derived strictly by the verification engine from a fresh totality receipt;
+    /// never accepted from external JSON inputs.
+    #[serde(skip_deserializing)]
+    AllSitesVerified,
+    CallerAssertedUnverified,
+    PartialOrUnverified,
+}
+
+fn target_symbol_matches_ir(ob_target: Option<&str>, crate_ident: &str, ir_symbol: &str) -> bool {
+    let Some(ob_sym) = ob_target else {
+        return false;
+    };
+    let norm_ob = ob_sym.replace('.', "::");
+    let norm_ob_rel = norm_ob
+        .strip_prefix(&format!("{crate_ident}::"))
+        .or_else(|| norm_ob.strip_prefix("crate::"))
+        .unwrap_or(&norm_ob);
+    let norm_ir_rel = ir_symbol
+        .strip_prefix(&format!("{crate_ident}::"))
+        .or_else(|| ir_symbol.strip_prefix("crate::"))
+        .unwrap_or(ir_symbol);
+    norm_ob == ir_symbol || norm_ob_rel == norm_ir_rel
+}
+
+/// Derive evidence-bound per-kind precondition coverage strictly from a fresh
+/// `VerificationReceipt` containing a kernel-checked `totality_verified`
+/// obligation whose `domain_pred_name`, `spec_sha256`, target symbol,
+/// repository root, source file digest, and compilation identity match `ir`.
+/// Missing, stale, partial, or mismatched evidence always yields an empty map.
+pub fn derive_verified_precond_coverage(
+    spec: &ProofGoalSpec,
+    ir: &RustIrReport,
+    proof_receipt: Option<&crate::engine::VerificationReceipt>,
+    repo_root: Option<&std::path::Path>,
+) -> BTreeMap<PanicKind, PrecondCoverage> {
+    let mut out = BTreeMap::new();
+    if ir.coverage != CoverageState::SupportedConfirmed
+        || !ir.checks.mir_complete
+        || !spec.guarantees.totality_no_panic
+    {
+        return out;
+    }
+    let DomainSpec::Restricted {
+        lean_domain_pred: Some(ref want_dom),
+        ..
+    } = spec.domain
+    else {
+        return out;
+    };
+    let (Some(receipt), Some(root)) = (proof_receipt, repo_root) else {
+        return out;
+    };
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return out;
+    };
+    let Ok(canon_ir_root) = fs::canonicalize(&ir.repo_root) else {
+        return out;
+    };
+    if canon_ir_root != canon_root {
+        return out;
+    }
+    if !ir.compile_config.overflow_checks
+        || !ir.compile_config.effective_features_known
+        || ir.compile_config.target_triple.is_some()
+    {
+        return out;
+    }
+    if ir.compile_config.aeneas_pin != receipt.toolchain.aeneas_pin {
+        return out;
+    }
+    if let (Some(a), Some(b)) = (
+        ir.compile_config.charon_version.as_deref(),
+        receipt.toolchain.charon_version.as_deref(),
+    ) {
+        if a != b {
+            return out;
+        }
+    }
+    if let (Some(a), Some(b)) = (
+        ir.compile_config.aeneas_version.as_deref(),
+        receipt.toolchain.aeneas_version.as_deref(),
+    ) {
+        if a != b {
+            return out;
+        }
+    }
+    let (Some(src_rel), Some(src_sha), Some(ir_impl_digest)) = (
+        ir.target_source_file.as_deref(),
+        ir.target_source_sha256.as_deref(),
+        ir.target_impl_digest.as_deref(),
+    ) else {
+        return out;
+    };
+    if receipt.source_shas.get(src_rel).map(String::as_str) != Some(src_sha) {
+        return out;
+    }
+    let Ok(fresh) = crate::engine::check_receipt_freshness_on_disk(receipt, &canon_root) else {
+        return out;
+    };
+    if !fresh.fresh {
+        return out;
+    }
+    let want_spec_sha = compute_spec_sha256(spec);
+    let crate_ident = ir
+        .crate_name
+        .as_deref()
+        .unwrap_or(&ir.package)
+        .replace('-', "_");
+    let ir_sym = ir.resolved_symbol.as_deref().unwrap_or(&ir.symbol);
+    let matched = receipt.verified_obligations.iter().any(|ob| {
+        ob.obligation_kind == crate::manifest::ObligationKind::RustImpl
+            && ob.totality_verified
+            && ob.effective_features == ir.compile_config.effective_features
+            && ob.decl_source_file.as_deref() == Some(src_rel)
+            && ob.impl_digest.as_deref() == Some(ir_impl_digest)
+            && ob.domain_pred_name.as_deref() == Some(want_dom.as_str())
+            && ob.spec_sha256.as_deref() == Some(want_spec_sha.as_str())
+            && target_symbol_matches_ir(ob.target_symbol.as_deref(), &crate_ident, ir_sym)
+    });
+    if matched {
+        for kind in PanicKind::ALL {
+            if kind.count_in(&ir.checks.known_mir_and_attributed) > 0 {
+                out.insert(kind, PrecondCoverage::AllSitesVerified);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "status", content = "kind", rename_all = "snake_case")]
+pub enum ContractStatus {
+    NoObservedPanics,
+    CoveredByVerifiedPrecond(PanicKind),
+    DocumentedPanicExpected(PanicKind),
+    UnassessedIncompleteEvidence,
+    ImplOrContractObligation(PanicKind),
+    UnresolvedPrecondCoverage(PanicKind),
+}
+
+fn contract_severity(s: ContractStatus) -> u8 {
+    match s {
+        ContractStatus::UnresolvedPrecondCoverage(_) => 5,
+        ContractStatus::ImplOrContractObligation(_) => 4,
+        ContractStatus::UnassessedIncompleteEvidence => 3,
+        ContractStatus::DocumentedPanicExpected(_) => 2,
+        ContractStatus::CoveredByVerifiedPrecond(_) => 1,
+        ContractStatus::NoObservedPanics => 0,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ScoreOutWire {
+    Unassessed,
+    Assessed { bps: u16 },
+}
+
+impl From<ScoreOut> for ScoreOutWire {
+    fn from(s: ScoreOut) -> Self {
+        match s {
+            ScoreOut::Unassessed => Self::Unassessed,
+            ScoreOut::Assessed(bps) => Self::Assessed { bps },
         }
     }
 }
 
-impl From<TriageActionWire> for TriageAction {
-    fn from(value: TriageActionWire) -> Self {
-        match value {
-            TriageActionWire::EscalateMissingEvidence => Self::EscalateMissingEvidence,
-            TriageActionWire::EscalateLowConfidence => Self::EscalateLowConfidence,
-            TriageActionWire::TestsOnly => Self::TestsOnly,
-            TriageActionWire::BoundedKani => Self::BoundedKani,
-            TriageActionWire::PureLean4 => Self::PureLean4,
-            TriageActionWire::AeneasLean4 => Self::AeneasLean4,
-            TriageActionWire::AeneasPlusLean4 => Self::AeneasPlusLean4,
+impl From<ScoreOutWire> for ScoreOut {
+    fn from(s: ScoreOutWire) -> Self {
+        match s {
+            ScoreOutWire::Unassessed => Self::Unassessed,
+            ScoreOutWire::Assessed { bps } => Self::Assessed(bps),
         }
     }
 }
 
-impl std::fmt::Debug for TriageAction {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::EscalateMissingEvidence => "EscalateMissingEvidence",
-            Self::EscalateLowConfidence => "EscalateLowConfidence",
-            Self::TestsOnly => "TestsOnly",
-            Self::BoundedKani => "BoundedKani",
-            Self::PureLean4 => "PureLean4",
-            Self::AeneasLean4 => "AeneasLean4",
-            Self::AeneasPlusLean4 => "AeneasPlusLean4",
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TriageScoresV2 {
+    pub aeneas_fit: ScoreOutWire,
+    pub check_elision_payoff: ScoreOutWire,
+    pub halting_payoff: ScoreOutWire,
+    pub envelope_retry_payoff: ScoreOutWire,
+    pub upstack_refinement_payoff: ScoreOutWire,
+    pub proptest_fit: ScoreOutWire,
+    pub kani_fit: ScoreOutWire,
+    pub fan_in_unknown: bool,
+    pub missing_count: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum QuestionAssessment {
+    Assessed {
+        pooled_mean_bps: u16,
+        probability_a_bps: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        probability_b_bps: Option<u16>,
+        spread_bps: u16,
+        answer_disagreement: bool,
+        excessive_spread: bool,
+        uncertain_pooled_mean: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pair_verdict: Option<String>,
+    },
+    Unassessed {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ObligationOrigin {
+    Mandatory,
+    Advisory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ObligationItem {
+    pub id: String,
+    pub tier: u8,
+    pub origin: ObligationOrigin,
+    pub payoff_bps: ScoreOutWire,
+    pub goal_template: String,
+    pub suggested_tactics: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limitation_note: Option<String>,
+}
+
+/// External deserializable triage input (never accepts caller-asserted
+/// `precond_coverage`). Use [`TriageInputV2::into_bundle`] so verified
+/// precondition coverage is derived solely from a fresh totality receipt.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TriageInputV2 {
+    pub spec: ProofGoalSpec,
+    pub ir: RustIrReport,
+    #[serde(default)]
+    pub proof_receipt: Option<crate::engine::VerificationReceipt>,
+    #[serde(default)]
+    pub repo_root: Option<PathBuf>,
+    #[serde(default)]
+    pub caller_context_present: bool,
+    #[serde(default)]
+    pub caller_context: Option<String>,
+    #[serde(default)]
+    pub mut_rec_contract: bool,
+    #[serde(default)]
+    pub agent_questions: BTreeMap<String, AgentBooleanSpec>,
+}
+
+impl TriageInputV2 {
+    /// Convert external input into an internal [`TriageBundleV2`], validating
+    /// `repo_root` against `prove_cfg` whenever a `proof_receipt` is supplied.
+    pub fn into_bundle(
+        self,
+        prove_cfg: &crate::prove_rs_config::ProveRsConfig,
+    ) -> Result<TriageBundleV2> {
+        let precond_coverage = if self.proof_receipt.is_some() {
+            let rr = self
+                .repo_root
+                .as_deref()
+                .unwrap_or_else(|| Path::new(&self.ir.repo_root));
+            let canon_root = crate::exec_boundary::validate_trusted_repo_root(rr, prove_cfg)?;
+            derive_verified_precond_coverage(
+                &self.spec,
+                &self.ir,
+                self.proof_receipt.as_ref(),
+                Some(&canon_root),
+            )
+        } else {
+            BTreeMap::new()
+        };
+        Ok(TriageBundleV2 {
+            spec: self.spec,
+            ir: self.ir,
+            precond_coverage,
+            caller_context_present: self.caller_context_present,
+            caller_context: self.caller_context,
+            mut_rec_contract: self.mut_rec_contract,
+            agent_questions: self.agent_questions,
         })
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct VerificationBundle {
-    pub question: String,
-    pub subject_kind: SubjectKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub candidate_claim: Option<String>,
-    pub blocks: Vec<InputBlock>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_confidence: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_formal_roi: Option<f64>,
+pub struct TriageBundleV2 {
+    pub spec: ProofGoalSpec,
+    pub ir: RustIrReport,
+    #[serde(default)]
+    pub precond_coverage: BTreeMap<PanicKind, PrecondCoverage>,
+    #[serde(default)]
+    pub caller_context_present: bool,
+    #[serde(default)]
+    pub caller_context: Option<String>,
+    #[serde(default)]
+    pub mut_rec_contract: bool,
+    #[serde(default)]
+    pub agent_questions: BTreeMap<String, AgentBooleanSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct TriageScores {
-    pub missing_evidence: bool,
-    pub missing_evidence_prob: f64,
-    pub route_confidence: f64,
-    pub route_probabilities: BTreeMap<String, f64>,
-    pub core_isolability: f64,
-    pub blast_radius: f64,
-    pub spec_clarity: f64,
-    pub formal_roi: f64,
-    pub min_confidence: f64,
-    pub min_formal_roi: f64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct TriageReceipt {
+pub struct TriageReceiptV2 {
     pub schema: String,
     pub rubric_version: String,
-    pub bundle_digest: String,
-    pub action: TriageActionWire,
-    pub scores: TriageScores,
-    pub provider: String,
-    pub model: String,
-    pub calibration: CalibrationKind,
-    pub answers: BTreeMap<String, DecisionAnswer>,
-    pub usage: DecisionUsage,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", content = "action", rename_all = "snake_case")]
-pub enum TriagePairConsensusWire {
-    Agreed(TriageActionWire),
-    Escalated(TriageActionWire),
-    DisagreedConservative(TriageActionWire),
-}
-
-impl std::fmt::Debug for TriagePairConsensus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Agreed(a) => f.debug_tuple("Agreed").field(a).finish(),
-            Self::Escalated(a) => f.debug_tuple("Escalated").field(a).finish(),
-            Self::DisagreedConservative(a) => {
-                f.debug_tuple("DisagreedConservative").field(a).finish()
-            }
-        }
-    }
-}
-
-impl From<TriagePairConsensus> for TriagePairConsensusWire {
-    fn from(v: TriagePairConsensus) -> Self {
-        match v {
-            TriagePairConsensus::Agreed(a) => Self::Agreed(a.into()),
-            TriagePairConsensus::Escalated(a) => Self::Escalated(a.into()),
-            TriagePairConsensus::DisagreedConservative(a) => Self::DisagreedConservative(a.into()),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct MultiTriageReceipt {
-    pub schema: String,
-    pub rubric_version: String,
+    pub calibration_notice: String,
+    pub spec_sha256: String,
     pub bundle_digest: String,
     pub profile_order: Vec<String>,
-    pub consensus_action: TriageActionWire,
-    pub unanimous_action: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pair_consensus: Option<TriagePairConsensusWire>,
-    pub receipts: BTreeMap<String, TriageReceipt>,
-    pub comparisons: BTreeMap<String, QuestionComparison>,
+    pub models: BTreeMap<String, String>,
+    pub calibrations: BTreeMap<String, CalibrationKind>,
+    pub worst_contract_status: ContractStatus,
+    pub per_kind_contract_status: BTreeMap<String, ContractStatus>,
+    pub mir_complete: bool,
+    pub opt_elision_complete: bool,
+    pub assessments: BTreeMap<String, QuestionAssessment>,
+    pub agent_answers: BTreeMap<String, BTreeMap<String, DecisionAnswer>>,
+    pub scores: TriageScoresV2,
+    pub obligations: Vec<ObligationItem>,
+    pub raw_usages: BTreeMap<String, DecisionUsage>,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
 }
 
-fn validate_unit_threshold(value: f64, name: &str) -> Result<f64> {
-    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-        return Err(VerifyError::InvalidBundle(format!(
-            "{name} must be finite in [0.0, 1.0], got {value}"
-        )));
-    }
-    Ok(value)
-}
-
-fn validate_bundle(bundle: &VerificationBundle) -> Result<(f64, f64)> {
-    if bundle.question.trim().is_empty() {
+/// Validate a [`ProofGoalSpec`] and reject contradictory states before scoring.
+pub fn validate_spec(spec: &ProofGoalSpec) -> Result<()> {
+    if spec.intent.trim().is_empty() {
         return Err(VerifyError::InvalidBundle(
-            "question must not be empty".into(),
+            "ProofGoalSpec.intent must not be empty".into(),
         ));
     }
-    if let Some(claim) = &bundle.candidate_claim {
-        if claim.trim().is_empty() {
+    match &spec.domain {
+        DomainSpec::Unrestricted => {}
+        DomainSpec::Restricted {
+            requires,
+            lean_domain_pred,
+        } => {
+            if requires.is_empty() || requires.iter().any(|r| r.trim().is_empty()) {
+                return Err(VerifyError::InvalidBundle(
+                    "DomainSpec::Restricted requires a non-empty list of non-blank predicates"
+                        .into(),
+                ));
+            }
+            if let Some(dom) = lean_domain_pred {
+                crate::manifest::validate_lean_ident(dom, "spec.domain.lean_domain_pred")?;
+            }
+        }
+    }
+    match &spec.panic_policy {
+        PanicPolicy::NoPanic => {}
+        PanicPolicy::AllowedPanics(kinds) => {
+            if kinds.is_empty() {
+                return Err(VerifyError::InvalidBundle(
+                    "PanicPolicy::AllowedPanics must be non-empty (use NoPanic otherwise)".into(),
+                ));
+            }
+            let mut seen = BTreeSet::new();
+            for k in kinds {
+                if !seen.insert(*k) {
+                    return Err(VerifyError::InvalidBundle(format!(
+                        "duplicate PanicKind {k:?} in PanicPolicy::AllowedPanics"
+                    )));
+                }
+            }
+            if spec.guarantees.totality_no_panic {
+                return Err(VerifyError::InvalidBundle(
+                    "contradictory spec: guarantees.totality_no_panic=true conflicts with PanicPolicy::AllowedPanics"
+                        .into(),
+                ));
+            }
+        }
+    }
+    for (i, ens) in spec.ensures.iter().enumerate() {
+        if ens.trim().is_empty() {
+            return Err(VerifyError::InvalidBundle(format!(
+                "ProofGoalSpec.ensures[{i}] must not be blank"
+            )));
+        }
+    }
+    if let Some(w) = &spec.model_wrapper {
+        if w.path.trim().is_empty() || w.symbol.trim().is_empty() {
             return Err(VerifyError::InvalidBundle(
-                "candidate_claim must not be blank when provided".into(),
+                "model_wrapper path and symbol must be non-empty".into(),
             ));
         }
     }
-    if bundle.blocks.is_empty() {
+    if matches!(spec.guarantees.bounded_check_depth, Some(0)) {
         return Err(VerifyError::InvalidBundle(
-            "blocks must contain at least one InputBlock".into(),
+            "guarantees.bounded_check_depth must be >= 1 when provided".into(),
         ));
     }
-    for (idx, block) in bundle.blocks.iter().enumerate() {
-        block
-            .validate(idx)
-            .map_err(|e| VerifyError::InvalidBundle(e.to_string()))?;
-    }
-    let min_conf = validate_unit_threshold(
-        bundle.min_confidence.unwrap_or(DEFAULT_MIN_CONFIDENCE),
-        "min_confidence",
-    )?;
-    let min_roi = validate_unit_threshold(
-        bundle.min_formal_roi.unwrap_or(DEFAULT_MIN_FORMAL_ROI),
-        "min_formal_roi",
-    )?;
-    Ok((min_conf, min_roi))
+    Ok(())
 }
 
-fn compute_bundle_digest(bundle: &VerificationBundle, min_conf: f64, min_roi: f64) -> String {
-    let payload = serde_json::json!({
-        "rubric_version": VERIFY_RUBRIC_V1,
-        "question": bundle.question,
-        "subject_kind": bundle.subject_kind,
-        "candidate_claim": bundle.candidate_claim,
-        "blocks": bundle.blocks,
-        "min_confidence": min_conf,
-        "min_formal_roi": min_roi,
-    });
-    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+/// Deterministic SHA-256 over the canonicalized `ProofGoalSpec` JSON.
+pub fn compute_spec_sha256(spec: &ProofGoalSpec) -> String {
+    let bytes = serde_json::to_vec(spec).unwrap_or_default();
+    let mut h = Sha256::new();
+    h.update(bytes);
+    format!("{:x}", h.finalize())
 }
 
-/// Construct the pinned `VERIFY_RUBRIC_V1` closed-set question battery.
-pub fn verify_rubric_v1_questions() -> BTreeMap<String, DecisionQuestion> {
-    let mut route_options = BTreeMap::new();
-    route_options.insert(
-        ROUTE_AENEAS_LEAN4.to_string(),
-        "Pure, safe, isolated Rust kernel whose implementation should be extracted directly via Charon and Aeneas into Lean 4.".to_string(),
-    );
-    route_options.insert(
-        ROUTE_AENEAS_PLUS_LEAN4.to_string(),
-        "Hybrid task requiring both Aeneas extraction of a pure Rust kernel and a separate Lean 4 specification/model theorem linking code to design invariants.".to_string(),
-    );
-    route_options.insert(
-        ROUTE_BOUNDED_KANI.to_string(),
-        "Small finite Rust state or arithmetic bound best checked with bounded model checking (Kani) rather than full deductive proof.".to_string(),
-    );
-    route_options.insert(
-        ROUTE_PURE_LEAN4.to_string(),
-        "Design, protocol, math bound, or abstract specification with no Rust implementation needing direct extraction.".to_string(),
-    );
-    route_options.insert(
-        ROUTE_TESTS_ONLY.to_string(),
-        "I/O-heavy, UI, external-service, under-specified, or low-blast-radius work best validated with targeted unit/integration/property tests.".to_string(),
-    );
+/// Total per-kind contract status classifier over `(DomainSpec, PanicPolicy, CheckEvidence, PrecondCoverage)`.
+pub fn classify_contract_status(
+    domain: &DomainSpec,
+    panic_policy: &PanicPolicy,
+    checks: &CheckEvidence,
+    precond_coverage: &BTreeMap<PanicKind, PrecondCoverage>,
+) -> (ContractStatus, BTreeMap<String, ContractStatus>) {
+    let allowed: BTreeSet<PanicKind> = match panic_policy {
+        PanicPolicy::NoPanic => BTreeSet::new(),
+        PanicPolicy::AllowedPanics(kinds) => kinds.iter().copied().collect(),
+    };
 
-    let mut q = BTreeMap::new();
-    q.insert(
-        Q_MISSING_EVIDENCE.to_string(),
-        DecisionQuestion::Boolean {
-            instructions: "Is key evidence (code body, specification, boundary assumptions, or failure modes) missing so recommending a verification route would be premature?".to_string(),
-            true_description: Some("Critical code, contract, or boundary details are absent.".to_string()),
-            false_description: Some("Provided blocks contain sufficient evidence to route verification.".to_string()),
-        },
-    );
-    q.insert(
-        Q_ROUTE.to_string(),
-        DecisionQuestion::Choice {
-            instructions: "Select the single most appropriate verification route for the subject and candidate claim.".to_string(),
-            options: route_options,
-        },
-    );
-    q.insert(
-        Q_CORE_ISOLABILITY.to_string(),
-        DecisionQuestion::Rubric {
-            instructions: "How cleanly can the decision-bearing core logic be isolated from I/O, async, unsafe, and external dependencies?".to_string(),
-            levels: vec![
-                "Entangled with I/O, network, unsafe, or non-deterministic runtime state.".to_string(),
-                "Partially separable, but requires heavy mocking or architectural refactoring.".to_string(),
-                "Mostly separable into a small pure core with thin adapter glue.".to_string(),
-                "Already a pure, deterministic core suitable for direct extraction or specification.".to_string(),
-            ],
-        },
-    );
-    q.insert(
-        Q_BLAST_RADIUS.to_string(),
-        DecisionQuestion::Rubric {
-            instructions: "What is the failure blast radius if the core logic or invariant is subtly wrong?".to_string(),
-            levels: vec![
-                "Cosmetic or trivially reversible local defect.".to_string(),
-                "Localized bug caught quickly with low recovery cost.".to_string(),
-                "Significant correctness, data-consistency, or reliability impact.".to_string(),
-                "Safety, security, irreversible data-loss, or trust-boundary failure.".to_string(),
-            ],
-        },
-    );
-    q.insert(
-        Q_SPEC_CLARITY.to_string(),
-        DecisionQuestion::Rubric {
-            instructions: "How precise and falsifiable is the candidate claim or contract (quantifiers, bounds, units, error paths)?".to_string(),
-            levels: vec![
-                "Vague intent with no falsifiable statement or boundary.".to_string(),
-                "Informal requirement missing edge cases or error semantics.".to_string(),
-                "Mostly precise statement with minor unstated assumptions.".to_string(),
-                "Exact, falsifiable contract with explicit inputs, units, bounds, and failure paths.".to_string(),
-            ],
-        },
-    );
-    q.insert(
-        Q_FORMAL_ROI.to_string(),
-        DecisionQuestion::Rubric {
-            instructions: "Given blast radius, core isolability, and spec clarity, what is the expected return on investment of formal proof over tests alone?".to_string(),
-            levels: vec![
-                "Poor ROI: tests or review cover the risk far more cheaply.".to_string(),
-                "Marginal ROI: bounded checks may help, full proof is likely excessive.".to_string(),
-                "Good ROI: a small targeted proof closes hard-to-test edge cases.".to_string(),
-                "High ROI: proof is durable, tractable, and eliminates high-impact defect classes.".to_string(),
-            ],
-        },
-    );
-    q
-}
+    let mut per_kind = BTreeMap::new();
+    let mut worst = if checks.mir_complete {
+        ContractStatus::NoObservedPanics
+    } else {
+        ContractStatus::UnassessedIncompleteEvidence
+    };
 
-/// Build the exact `DecisionRequest` sent by [`triage`] for a validated bundle.
-/// Useful for callers registering deterministic fixtures with `FixtureProvider`.
-pub fn build_triage_request(bundle: &VerificationBundle) -> Result<DecisionRequest> {
-    let _ = validate_bundle(bundle)?;
-
-    let mut header = format!(
-        "subject_kind: {}\nquestion: {}",
-        bundle.subject_kind.as_str(),
-        bundle.question.trim()
-    );
-    if let Some(claim) = &bundle.candidate_claim {
-        header.push_str(&format!("\ncandidate_claim: {}", claim.trim()));
+    for kind in PanicKind::ALL {
+        if kind.count_in(&checks.known_mir_and_attributed) == 0 {
+            continue;
+        }
+        let st = if allowed.contains(&kind) {
+            ContractStatus::DocumentedPanicExpected(kind)
+        } else {
+            match domain {
+                DomainSpec::Unrestricted => ContractStatus::ImplOrContractObligation(kind),
+                DomainSpec::Restricted { .. } => match precond_coverage.get(&kind).copied() {
+                    Some(PrecondCoverage::AllSitesVerified) => {
+                        ContractStatus::CoveredByVerifiedPrecond(kind)
+                    }
+                    _ => ContractStatus::UnresolvedPrecondCoverage(kind),
+                },
+            }
+        };
+        if contract_severity(st) > contract_severity(worst) {
+            worst = st;
+        }
+        per_kind.insert(kind.as_str().to_string(), st);
     }
 
-    let mut blocks = Vec::with_capacity(bundle.blocks.len() + 1);
-    blocks.push(InputBlock::Prose {
-        role: Some(ProseRole::Question),
-        title: Some("Verification Triage Context".to_string()),
-        text: header,
-    });
-    blocks.extend(bundle.blocks.iter().cloned());
+    (worst, per_kind)
+}
+
+fn bool_q(instructions: &str, t: &str, f: &str) -> DecisionQuestion {
+    DecisionQuestion::Boolean {
+        instructions: instructions.to_string(),
+        true_description: Some(t.to_string()),
+        false_description: Some(f.to_string()),
+    }
+}
+
+/// Build the applicable subset of the 15 atomic positive-polarity Boolean
+/// questions for `bundle`, returning skipped QIDs with explicit `unassessed` reasons.
+pub fn build_rubric_v2_request(
+    bundle: &TriageBundleV2,
+) -> Result<(DecisionRequest, BTreeMap<String, String>)> {
+    validate_spec(&bundle.spec)?;
+    if bundle.agent_questions.len() > MAX_AGENT_QUESTIONS {
+        return Err(VerifyError::InvalidBundle(format!(
+            "agent_questions supports at most {MAX_AGENT_QUESTIONS} entries, got {}",
+            bundle.agent_questions.len()
+        )));
+    }
+
+    let ir = &bundle.ir;
+    let spec = &bundle.spec;
+    let mut questions = BTreeMap::new();
+    let mut skipped = BTreeMap::new();
+
+    let mut gate = |qid: &str, ok: bool, reason: &str, q: DecisionQuestion| {
+        if ok {
+            questions.insert(qid.to_string(), q);
+        } else {
+            skipped.insert(qid.to_string(), reason.to_string());
+        }
+    };
+
+    gate(
+        Q_SPEC_COVERS_DOC_SAFETY,
+        ir.has_safety_doc,
+        "target has no # Safety doc section",
+        bool_q(
+            "Does `spec.domain` state every safety condition written in the target's `# Safety` doc section?",
+            "All documented safety conditions are captured in spec.domain.",
+            "One or more documented safety conditions are missing or weaker.",
+        ),
+    );
+    gate(
+        Q_SPEC_COVERS_DOC_PANICS,
+        ir.has_panics_doc,
+        "target has no # Panics doc section",
+        bool_q(
+            "Do `spec.domain` and `spec.panic_policy` account for every panic condition in `# Panics`?",
+            "All documented panic conditions are covered.",
+            "One or more documented panic conditions are omitted.",
+        ),
+    );
+    gate(
+        Q_SPEC_COVERS_SURVIVING_CHECKS,
+        has_any_check(&ir.checks.known_mir_and_attributed),
+        "no known MIR or attributed check sites observed",
+        bool_q(
+            "Do `spec.domain` or `spec.panic_policy` explicitly address inputs triggering the listed attributed check sites?",
+            "All listed attributed check sites are addressed by the spec.",
+            "At least one listed check site is unaddressed.",
+        ),
+    );
+    gate(
+        Q_SPEC_NON_VACUOUS_INTENT,
+        matches!(spec.domain, DomainSpec::Restricted { .. }),
+        "domain is Unrestricted",
+        bool_q(
+            "Do `spec.domain.requires` admit realistic valid runtime inputs consistent with `spec.intent`?",
+            "Satisfiable realistic runtime inputs are admitted.",
+            "Preconditions are contradictory or degenerate only.",
+        ),
+    );
+    gate(
+        Q_POSTCOND_REJECTS_TRIVIAL,
+        !spec.ensures.is_empty(),
+        "spec.ensures is empty",
+        bool_q(
+            "Does `spec.ensures` reject obviously wrong constant or empty-collection return values?",
+            "Trivial wrong outputs are ruled out by spec.ensures.",
+            "A trivial wrong output still satisfies spec.ensures.",
+        ),
+    );
+    gate(
+        Q_NEEDS_PURE_CORE_REFACTOR,
+        ir.has_io_or_async,
+        "target shows no I/O or async markers",
+        bool_q(
+            "Does this target mix deterministic math or decision logic with I/O or async state separable into a pure helper?",
+            "A clean separable deterministic core is visible.",
+            "The target is inherently I/O-bound glue.",
+        ),
+    );
+    gate(
+        Q_HAS_EXECUTABLE_ORACLE,
+        true,
+        "",
+        bool_q(
+            "Does the target have a simple executable reference computation suitable for differential testing?",
+            "A simple executable reference oracle exists.",
+            "No simple executable reference oracle exists.",
+        ),
+    );
+    gate(
+        Q_HAS_METAMORPHIC_LAW,
+        true,
+        "",
+        bool_q(
+            "Does `spec.intent` imply an algebraic, round-trip, idempotence, or monotonicity law testable via `proptest`?",
+            "A concrete testable law is implied by spec.intent.",
+            "No clear algebraic or metamorphic law is implied.",
+        ),
+    );
+    gate(
+        Q_MODEL_PRESERVES_SEMANTICS,
+        spec.model_wrapper.is_some(),
+        "no model_wrapper supplied in ProofGoalSpec",
+        bool_q(
+            "Does the supplied monomorphic `model_wrapper` preserve the target's intended mathematical behavior?",
+            "The wrapper preserves the core's intended behavior.",
+            "The wrapper omits or alters intended behavior.",
+        ),
+    );
+    gate(
+        Q_PAYOFF_CHECK_ELISION,
+        ir.checks.opt_elision_complete && has_any_check(&ir.checks.surviving_opt_checks),
+        "no confirmed surviving -O2 check sites",
+        bool_q(
+            "Would discharging the surviving `-O2` check sites let callers or codegen drop redundant hot-path branches or checks?",
+            "Concrete hot-path check removal is enabled.",
+            "The path is cold or no check removal payoff exists.",
+        ),
+    );
+    let has_loop_or_rec = matches!(
+        &ir.loop_obs,
+        Obs::Complete(l) if l.has_loops || l.is_recursive
+    );
+    gate(
+        Q_PAYOFF_HALTING_CRITICAL,
+        has_loop_or_rec && bundle.caller_context_present,
+        "requires confirmed loop/recursion AND caller context",
+        bool_q(
+            "Do callers invoke this target inside `async` tasks, lock guards, event loops, or RPC handlers sensitive to stalling?",
+            "Stalling-sensitive callers are present.",
+            "Only bounded or offline callers are present.",
+        ),
+    );
+    gate(
+        Q_PAYOFF_RETRY_OR_BUDGET,
+        true,
+        "",
+        bool_q(
+            "Does this logic govern retries, backoff, budgets, rate limits, or loop caps affecting retry storms or resource bounds?",
+            "Logic controls retry, budget, or resource-cap behavior.",
+            "Logic is unrelated to retries, budgets, or resource caps.",
+        ),
+    );
+    gate(
+        Q_PAYOFF_FAST_PATH_ALGO,
+        true,
+        "",
+        bool_q(
+            "Does proving equivalence here justify replacing this logic with a faster algorithm (bit-packed, unchecked, zero-copy)?",
+            "A clear fast-path algorithmic replacement exists.",
+            "No algorithmic fast-path replacement is indicated.",
+        ),
+    );
+    gate(
+        Q_PAYOFF_UPSTREAM_INVARIANT,
+        matches!(ir.fan_in_obs, Obs::Complete(n) if n >= 2),
+        "requires confirmed fan_in >= 2",
+        bool_q(
+            "Does establishing this function's postcondition eliminate defensive checks or branches in upstream callers?",
+            "Upstream defensive checks can be simplified or removed.",
+            "No upstream caller simplification is indicated.",
+        ),
+    );
+    questions.insert(
+        Q_HIGH_BLAST_RADIUS.to_string(),
+        bool_q(
+            "Could a subtle logic bug violate security boundaries, irreversible state integrity, quota/spend caps, or safety invariants?",
+            "A subtle bug carries high-impact integrity or safety risk.",
+            "Failure impact is localized and easily reversible.",
+        ),
+    );
+
+    for (qid, aq) in &bundle.agent_questions {
+        if qid.starts_with("q_") {
+            return Err(VerifyError::InvalidBundle(format!(
+                "agent_questions key {qid:?} must not use reserved 'q_' prefix"
+            )));
+        }
+        if aq.instructions.trim().is_empty() {
+            return Err(VerifyError::InvalidBundle(format!(
+                "agent_questions[{qid:?}].instructions must not be empty"
+            )));
+        }
+        questions.insert(
+            qid.clone(),
+            DecisionQuestion::Boolean {
+                instructions: aq.instructions.clone(),
+                true_description: aq.true_description.clone(),
+                false_description: aq.false_description.clone(),
+            },
+        );
+    }
+
+    let mut blocks = vec![
+        InputBlock::Prose {
+            role: Some(ProseRole::Question),
+            title: Some("ProofGoalSpec".to_string()),
+            text: serde_json::to_string_pretty(spec).unwrap_or_default(),
+        },
+        InputBlock::Json {
+            label: Some("compiler_facts".to_string()),
+            data: serde_json::json!({
+                "package": ir.package,
+                "symbol": ir.symbol,
+                "coverage": ir.coverage,
+                "coverage_reasons": ir.coverage_reasons,
+                "has_unsafe_sig": ir.has_unsafe_sig,
+                "has_unsafe_body": ir.has_unsafe_body,
+                "has_dyn_dispatch": ir.has_dyn_dispatch,
+                "has_interior_mut": ir.has_interior_mut,
+                "loop_obs": ir.loop_obs,
+                "fan_in_obs": ir.fan_in_obs,
+                "checks": ir.checks,
+                "has_safety_doc": ir.has_safety_doc,
+                "safety_doc_excerpt": ir.safety_doc_excerpt,
+                "has_panics_doc": ir.has_panics_doc,
+                "panics_doc_excerpt": ir.panics_doc_excerpt,
+                "has_io_or_async": ir.has_io_or_async,
+                "clippy_hazards": ir.clippy_hazards,
+                "kani_harnesses": ir.kani_harnesses,
+            }),
+        },
+    ];
+    if let Some(src) = &ir.target_source_excerpt {
+        blocks.push(InputBlock::Prose {
+            role: Some(ProseRole::Context),
+            title: Some("Target Rust Source".to_string()),
+            text: src.clone(),
+        });
+    }
+    if !ir.pretty_llbc.is_empty() {
+        blocks.push(InputBlock::Prose {
+            role: Some(ProseRole::Context),
+            title: Some("Bounded charon pretty-print LLBC".to_string()),
+            text: ir.pretty_llbc.clone(),
+        });
+    }
+    if let Some(ctx) = &bundle.caller_context {
+        if !ctx.trim().is_empty() {
+            blocks.push(InputBlock::Prose {
+                role: Some(ProseRole::Context),
+                title: Some("Caller Context".to_string()),
+                text: ctx.clone(),
+            });
+        }
+    }
 
     let request = DecisionRequest {
         blocks,
-        questions: verify_rubric_v1_questions(),
+        questions,
         render_format: None,
     };
     request.validate()?;
-    Ok(request)
+    Ok((request, skipped))
 }
 
-fn to_bp(value: f64, label: &str) -> Result<u16> {
-    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-        return Err(VerifyError::ProviderWire(format!(
-            "value for {label} must be finite in [0, 1], got {value}"
-        )));
-    }
-    Ok((value * 10_000.0).round() as u16)
-}
-
-fn extract_rubric(answers: &BTreeMap<String, DecisionAnswer>, qid: &str) -> Result<f64> {
-    match answers.get(qid) {
-        Some(DecisionAnswer::Rubric {
-            normalized_score, ..
-        }) => Ok(*normalized_score),
-        Some(_) => Err(VerifyError::ProviderWire(format!(
-            "expected rubric answer for {qid:?}"
-        ))),
-        None => Err(VerifyError::ProviderWire(format!(
-            "provider response missing answer for {qid:?}"
-        ))),
-    }
-}
-
-fn extract_route_prob(probs: &BTreeMap<String, f64>, key: &str) -> Result<u16> {
-    let val = probs.get(key).copied().ok_or_else(|| {
-        VerifyError::ProviderWire(format!("route choice missing option probability {key:?}"))
-    })?;
-    to_bp(val, &format!("route.probabilities.{key}"))
-}
-
-fn receipt_from_response(
-    bundle_digest: String,
-    min_conf: f64,
-    min_roi: f64,
-    request: &DecisionRequest,
-    response: DecisionResponse,
-) -> Result<TriageReceipt> {
-    let expected_input_digest = request.input_digest();
-    if response.input_digest != expected_input_digest {
-        return Err(VerifyError::ProviderWire(format!(
-            "provider response input_digest mismatch: expected {expected_input_digest}, got {}",
-            response.input_digest
-        )));
-    }
-    brain_decide::validate_answers_for_request(&response.provider, request, &response.answers)
-        .map_err(|e| VerifyError::ProviderWire(e.to_string()))?;
-
-    let (missing_evidence, missing_evidence_prob) = match response.answers.get(Q_MISSING_EVIDENCE) {
-        Some(DecisionAnswer::Boolean {
-            probability,
-            answer,
-            ..
-        }) => (*answer, *probability),
-        Some(_) => {
-            return Err(VerifyError::ProviderWire(
-                "expected boolean answer for missing_evidence".into(),
-            ));
+fn require_zero_output_tokens(providers: &[Arc<dyn DecisionProvider>]) -> Result<()> {
+    for p in providers {
+        if !p.capabilities().zero_output_tokens {
+            return Err(VerifyError::ProviderWire(format!(
+                "profile {:?} ({}) does not satisfy zero_output_tokens == true required by {VERIFY_RUBRIC_V2}; use gemini, openai, or fixture",
+                p.name(),
+                p.model()
+            )));
         }
-        None => {
-            return Err(VerifyError::ProviderWire(
-                "provider response missing answer for missing_evidence".into(),
-            ));
+    }
+    Ok(())
+}
+
+fn assess_signal(
+    qid: &str,
+    skipped: &BTreeMap<String, String>,
+    profile_order: &[String],
+    responses: &BTreeMap<String, DecisionResponse>,
+) -> Result<(Signal, QuestionAssessment)> {
+    if let Some(reason) = skipped.get(qid) {
+        return Ok((
+            Signal::Absent,
+            QuestionAssessment::Unassessed {
+                reason: reason.clone(),
+            },
+        ));
+    }
+    let p_a = match responses[&profile_order[0]].answers.get(qid) {
+        Some(DecisionAnswer::Boolean { probability, .. }) => prob_to_bps(*probability),
+        _ => {
+            return Err(VerifyError::ProviderWire(format!(
+                "missing or non-boolean answer for {qid:?} from {:?}",
+                profile_order[0]
+            )));
         }
     };
-
-    let (route_confidence, route_probabilities) = match response.answers.get(Q_ROUTE) {
-        Some(DecisionAnswer::Choice {
-            probabilities,
-            confidence,
-            ..
-        }) => (*confidence, probabilities.clone()),
-        Some(_) => {
-            return Err(VerifyError::ProviderWire(
-                "expected choice answer for route".into(),
-            ));
-        }
-        None => {
-            return Err(VerifyError::ProviderWire(
-                "provider response missing answer for route".into(),
-            ));
+    if profile_order.len() == 1 {
+        let uncertain = p_a > UNCERTAIN_LOW_BPS && p_a < UNCERTAIN_HIGH_BPS;
+        return Ok((
+            Signal::Known(p_a),
+            QuestionAssessment::Assessed {
+                pooled_mean_bps: p_a,
+                probability_a_bps: p_a,
+                probability_b_bps: None,
+                spread_bps: 0,
+                answer_disagreement: false,
+                excessive_spread: false,
+                uncertain_pooled_mean: uncertain,
+                pair_verdict: None,
+            },
+        ));
+    }
+    let p_b = match responses[&profile_order[1]].answers.get(qid) {
+        Some(DecisionAnswer::Boolean { probability, .. }) => prob_to_bps(*probability),
+        _ => {
+            return Err(VerifyError::ProviderWire(format!(
+                "missing or non-boolean answer for {qid:?} from {:?}",
+                profile_order[1]
+            )));
         }
     };
-
-    let p_tests_bp = extract_route_prob(&route_probabilities, ROUTE_TESTS_ONLY)?;
-    let p_kani_bp = extract_route_prob(&route_probabilities, ROUTE_BOUNDED_KANI)?;
-    let p_lean_bp = extract_route_prob(&route_probabilities, ROUTE_PURE_LEAN4)?;
-    let p_aeneas_bp = extract_route_prob(&route_probabilities, ROUTE_AENEAS_LEAN4)?;
-    let p_both_bp = extract_route_prob(&route_probabilities, ROUTE_AENEAS_PLUS_LEAN4)?;
-
-    let core_isolability = extract_rubric(&response.answers, Q_CORE_ISOLABILITY)?;
-    let blast_radius = extract_rubric(&response.answers, Q_BLAST_RADIUS)?;
-    let spec_clarity = extract_rubric(&response.answers, Q_SPEC_CLARITY)?;
-    let formal_roi = extract_rubric(&response.answers, Q_FORMAL_ROI)?;
-
-    let route_conf_bp = to_bp(route_confidence, "route.confidence")?;
-    let min_conf_bp = to_bp(min_conf, "min_confidence")?;
-    let roi_bp = to_bp(formal_roi, "formal_roi.normalized_score")?;
-    let min_formal_roi_bp = to_bp(min_roi, "min_formal_roi")?;
-
-    let action = classify_triage(
-        missing_evidence,
-        route_conf_bp,
-        min_conf_bp,
-        p_tests_bp,
-        p_kani_bp,
-        p_lean_bp,
-        p_aeneas_bp,
-        p_both_bp,
-        roi_bp,
-        min_formal_roi_bp,
-    );
-
-    Ok(TriageReceipt {
-        schema: TRIAGE_RECEIPT_SCHEMA.to_string(),
-        rubric_version: VERIFY_RUBRIC_V1.to_string(),
-        bundle_digest,
-        action: action.into(),
-        scores: TriageScores {
-            missing_evidence,
-            missing_evidence_prob,
-            route_confidence,
-            route_probabilities,
-            core_isolability,
-            blast_radius,
-            spec_clarity,
-            formal_roi,
-            min_confidence: min_conf,
-            min_formal_roi: min_roi,
+    let pooled = pool_signal_pair(p_a, p_b, DEFAULT_MAX_SPREAD_BPS)
+        .map_err(|c| VerifyError::ProviderWire(format!("pool_signal_pair rejected {qid}: code {c}")))?;
+    let verdict = adjudicate_boolean_pair(p_a, p_b, DEFAULT_MAX_SPREAD_BPS)
+        .ok()
+        .map(|v| match v {
+            PairVerdict::AgreedTrue => "agreed_true",
+            PairVerdict::AgreedFalse => "agreed_false",
+            PairVerdict::Divergent => "divergent",
+        })
+        .map(str::to_string);
+    Ok((
+        Signal::Known(pooled.pooled_mean_bps),
+        QuestionAssessment::Assessed {
+            pooled_mean_bps: pooled.pooled_mean_bps,
+            probability_a_bps: p_a,
+            probability_b_bps: Some(p_b),
+            spread_bps: pooled.spread_bps,
+            answer_disagreement: pooled.answer_disagreement,
+            excessive_spread: pooled.excessive_spread,
+            uncertain_pooled_mean: pooled.uncertain_pooled_mean,
+            pair_verdict: verdict,
         },
-        provider: response.provider,
-        model: response.model,
-        calibration: response.calibration,
-        answers: response.answers,
-        usage: response.usage,
-    })
+    ))
 }
 
-/// Evaluate a [`VerificationBundle`] against `provider` using the pinned
-/// `VERIFY_RUBRIC_V1` question battery and route via [`classify_triage`].
-pub async fn triage(
-    provider: &dyn DecisionProvider,
-    bundle: &VerificationBundle,
-) -> Result<TriageReceipt> {
-    let (min_conf, min_roi) = validate_bundle(bundle)?;
-    let bundle_digest = compute_bundle_digest(bundle, min_conf, min_roi);
-    let request = build_triage_request(bundle)?;
-    let response = provider.decide(&request).await?;
-    receipt_from_response(bundle_digest, min_conf, min_roi, &request, response)
+fn generate_obligations(
+    bundle: &TriageBundleV2,
+    scores: &TriageScoresV2,
+) -> Vec<ObligationItem> {
+    let ir = &bundle.ir;
+    let spec = &bundle.spec;
+    let allowed: BTreeSet<PanicKind> = match &spec.panic_policy {
+        PanicPolicy::NoPanic => BTreeSet::new(),
+        PanicPolicy::AllowedPanics(ks) => ks.iter().copied().collect(),
+    };
+    let mut items = Vec::new();
+
+    if ir.coverage == CoverageState::Blocked {
+        items.push(ObligationItem {
+            id: "obl:extract_blocker".into(),
+            tier: 4,
+            origin: ObligationOrigin::Mandatory,
+            payoff_bps: ScoreOutWire::Unassessed,
+            goal_template: "Isolate a pure safe helper for Aeneas extraction or add a Kani harness for the blocked construct.".into(),
+            suggested_tactics: vec!["refactor".into(), "kani".into()],
+            limitation_note: Some(ir.coverage_reasons.join("; ")),
+        });
+    }
+
+    if ir.coverage == CoverageState::Unknown
+        || !ir.checks.mir_complete
+        || !ir.checks.opt_elision_complete
+        || matches!(ir.loop_obs, Obs::Incomplete { .. })
+    {
+        items.push(ObligationItem {
+            id: "obl:incomplete_evidence".into(),
+            tier: 4,
+            origin: ObligationOrigin::Mandatory,
+            payoff_bps: ScoreOutWire::Unassessed,
+            goal_template: "Re-run missing IR pass, attribute inline LLVM sites, or resolve dispatch edges before claiming optimization elision.".into(),
+            suggested_tactics: vec!["inspect_ir".into()],
+            limitation_note: Some(format!("{:?}", ir.checks.incomplete_reasons)),
+        });
+    }
+
+    if ir.has_safety_doc || ir.has_panics_doc {
+        items.push(ObligationItem {
+            id: "obl:spec_doc_gap".into(),
+            tier: 4,
+            origin: ObligationOrigin::Mandatory,
+            payoff_bps: ScoreOutWire::Unassessed,
+            goal_template: "Perform blind back-translation (claimcheck) reconciling # Safety / # Panics doc sections against ProofGoalSpec.".into(),
+            suggested_tactics: vec!["review".into(), "spec_update".into()],
+            limitation_note: None,
+        });
+    }
+
+    if let Some(w) = &spec.model_wrapper {
+        items.push(ObligationItem {
+            id: "obl:wrapper_fidelity".into(),
+            tier: 3,
+            origin: ObligationOrigin::Mandatory,
+            payoff_bps: scores.aeneas_fit.clone(),
+            goal_template: format!(
+                "∀ x, impl x = {} x (correspondence proof or differential proptest)",
+                w.symbol
+            ),
+            suggested_tactics: vec!["proptest".into(), "simp".into(), "omega".into()],
+            limitation_note: if w.assumed_correspondence {
+                Some("marked assumed_correspondence=true in ProofGoalSpec".into())
+            } else {
+                None
+            },
+        });
+    }
+
+    let check_obligations = [
+        (PanicKind::DivByZero, "obl:check_div0", "∀ x, P x → divisor_nonzero x"),
+        (PanicKind::Overflow, "obl:check_overflow", "∀ x, P x → arith_no_overflow x"),
+        (PanicKind::Bounds, "obl:check_bounds", "∀ x, P x → index_in_bounds x"),
+        (PanicKind::ExplicitPanic, "obl:check_panic", "∀ x, P x → panic_unreachable x"),
+        (PanicKind::UnwrapOrExpect, "obl:check_unwrap", "∀ x, P x → option_result_is_ok x"),
+        (PanicKind::Other, "obl:check_other", "∀ x, P x → site_safe x"),
+    ];
+    let has_mixed_allowed = !allowed.is_empty();
+    for (kind, id, tmpl) in check_obligations {
+        if kind.count_in(&ir.checks.known_mir_and_attributed) > 0 && !allowed.contains(&kind) {
+            items.push(ObligationItem {
+                id: id.into(),
+                tier: 3,
+                origin: ObligationOrigin::Mandatory,
+                payoff_bps: scores.check_elision_payoff.clone(),
+                goal_template: tmpl.into(),
+                suggested_tactics: vec!["omega".into(), "bv_decide".into(), "kani".into()],
+                limitation_note: if has_mixed_allowed {
+                    Some("Mixed panic policy: Aeneas merges panic kinds into one `fail` branch; prefer conditional outcome predicates or site-level Kani harness instead of demanding totality.".into())
+                } else {
+                    None
+                },
+            });
+        }
+    }
+
+    for (i, clause) in spec.ensures.iter().enumerate() {
+        items.push(ObligationItem {
+            id: format!("obl:ensures_clause[{i}]"),
+            tier: 2,
+            origin: ObligationOrigin::Mandatory,
+            payoff_bps: scores.aeneas_fit.clone(),
+            goal_template: format!("∀ x, P x → ({clause})"),
+            suggested_tactics: vec!["progress".into(), "simp".into(), "omega".into(), "ring".into()],
+            limitation_note: None,
+        });
+    }
+
+    if let Some(depth) = spec.guarantees.bounded_check_depth {
+        items.push(ObligationItem {
+            id: "obl:bounded_check_depth".into(),
+            tier: 2,
+            origin: ObligationOrigin::Mandatory,
+            payoff_bps: scores.kani_fit.clone(),
+            goal_template: format!("Verify target via `cargo kani --default-unwind {depth}` or bounded Lean proof."),
+            suggested_tactics: vec!["kani".into()],
+            limitation_note: None,
+        });
+    }
+
+    if spec.guarantees.totality_no_panic {
+        items.push(ObligationItem {
+            id: "obl:requested_totality".into(),
+            tier: 2,
+            origin: ObligationOrigin::Mandatory,
+            payoff_bps: scores.aeneas_fit.clone(),
+            goal_template: "∀ x, P x → ∃ y, f x = .ok y".into(),
+            suggested_tactics: vec!["progress".into(), "omega".into(), "simp".into()],
+            limitation_note: None,
+        });
+    }
+    if let Some(m) = &spec.guarantees.termination_measure {
+        items.push(ObligationItem {
+            id: "obl:requested_halt".into(),
+            tier: 2,
+            origin: ObligationOrigin::Mandatory,
+            payoff_bps: scores.halting_payoff.clone(),
+            goal_template: format!("Prove loop/recursion terminates using measure: {m}"),
+            suggested_tactics: vec!["loop.spec_decr_nat".into(), "induction".into(), "omega".into()],
+            limitation_note: None,
+        });
+    }
+    if let Some(b) = &spec.guarantees.step_count_bound {
+        items.push(ObligationItem {
+            id: "obl:requested_step_bound".into(),
+            tier: 2,
+            origin: ObligationOrigin::Mandatory,
+            payoff_bps: scores.envelope_retry_payoff.clone(),
+            goal_template: format!("Prove abstract step/retry/budget bound: {b}"),
+            suggested_tactics: vec!["omega".into(), "bv_decide".into()],
+            limitation_note: Some("Proves abstract step/fuel count only, not hardware wall-clock latency or live network behavior.".into()),
+        });
+    }
+    if let Some(r) = &spec.guarantees.refinement_spec {
+        items.push(ObligationItem {
+            id: "obl:requested_refinement".into(),
+            tier: 2,
+            origin: ObligationOrigin::Mandatory,
+            payoff_bps: scores.upstack_refinement_payoff.clone(),
+            goal_template: format!("Prove implementation refines spec: {r}"),
+            suggested_tactics: vec!["simp".into(), "ring".into(), "omega".into()],
+            limitation_note: None,
+        });
+    }
+    if let Some(w) = &spec.guarantees.precondition_witness {
+        items.push(ObligationItem {
+            id: "obl:requested_witness".into(),
+            tier: 2,
+            origin: ObligationOrigin::Mandatory,
+            payoff_bps: ScoreOutWire::Unassessed,
+            goal_template: format!("Exhibit concrete non-vacuous input witness: {w}"),
+            suggested_tactics: vec!["decide".into(), "norm_num".into()],
+            limitation_note: None,
+        });
+    }
+    if let Some(r) = &spec.guarantees.normal_return_reachability {
+        items.push(ObligationItem {
+            id: "obl:requested_reachability".into(),
+            tier: 2,
+            origin: ObligationOrigin::Mandatory,
+            payoff_bps: ScoreOutWire::Unassessed,
+            goal_template: format!("Verify reachable normal return (e.g. Kani vacuity check): {r}"),
+            suggested_tactics: vec!["kani".into()],
+            limitation_note: Some("Kani #[kani::ensures(|_| false)] checks vacuity only on reachable normal returns under harness assumptions.".into()),
+        });
+    }
+
+    // Advisory discovered opportunities (never suppress mandatory obligations!).
+    let has_loop_or_rec = matches!(
+        &ir.loop_obs,
+        Obs::Complete(l) if l.has_loops || l.is_recursive
+    );
+    if has_loop_or_rec && spec.guarantees.termination_measure.is_none() {
+        items.push(ObligationItem {
+            id: "obl:loop_halt_discovered".into(),
+            tier: 2,
+            origin: ObligationOrigin::Advisory,
+            payoff_bps: scores.halting_payoff.clone(),
+            goal_template: "Consider adding a decreases/fuel termination measure or Kani --default-unwind bound.".into(),
+            suggested_tactics: vec!["loop.spec_decr_nat".into(), "kani".into()],
+            limitation_note: None,
+        });
+    }
+    if matches!(scores.envelope_retry_payoff, ScoreOutWire::Assessed { bps } if bps >= 5_000)
+        && spec.guarantees.step_count_bound.is_none()
+    {
+        items.push(ObligationItem {
+            id: "obl:envelope_retry_discovered".into(),
+            tier: 1,
+            origin: ObligationOrigin::Advisory,
+            payoff_bps: scores.envelope_retry_payoff.clone(),
+            goal_template: "Consider formalizing an abstract step/retry/budget envelope model.".into(),
+            suggested_tactics: vec!["omega".into(), "bv_decide".into()],
+            limitation_note: None,
+        });
+    }
+    if matches!(scores.upstack_refinement_payoff, ScoreOutWire::Assessed { bps } if bps >= 5_000)
+        && spec.guarantees.refinement_spec.is_none()
+    {
+        items.push(ObligationItem {
+            id: "obl:upstack_refinement_discovered".into(),
+            tier: 1,
+            origin: ObligationOrigin::Advisory,
+            payoff_bps: scores.upstack_refinement_payoff.clone(),
+            goal_template: "Consider adding a reference spec to justify fast-path algorithmic replacement.".into(),
+            suggested_tactics: vec!["simp".into(), "ring".into()],
+            limitation_note: None,
+        });
+    }
+
+    items.sort_by(|a, b| {
+        let ma = a.origin == ObligationOrigin::Mandatory;
+        let mb = b.origin == ObligationOrigin::Mandatory;
+        let sa: ScoreOut = a.payoff_bps.clone().into();
+        let sb: ScoreOut = b.payoff_bps.clone().into();
+        if obligation_precedes(a.tier, ma, sa, b.tier, mb, sb) {
+            std::cmp::Ordering::Less
+        } else if obligation_precedes(b.tier, mb, sb, a.tier, ma, sa) {
+            std::cmp::Ordering::Greater
+        } else {
+            a.id.cmp(&b.id)
+        }
+    });
+    items
 }
 
-/// Evaluate a [`VerificationBundle`] across multiple decision-model profiles
-/// (e.g. `gemini` + `openai`), preflighting every provider before any call and
-/// combining actions fail-closed via [`adjudicate_triage_pair`].
-pub async fn triage_many(
+/// Evaluate `VERIFY_RUBRIC_V2` across 1 or 2 `zero_output_tokens == true`
+/// decision providers and emit a structured, advisory-labeled [`TriageReceiptV2`].
+pub async fn triage_v2(
     providers: Vec<Arc<dyn DecisionProvider>>,
-    bundle: &VerificationBundle,
-) -> Result<MultiTriageReceipt> {
+    bundle: &TriageBundleV2,
+) -> Result<TriageReceiptV2> {
     let profile_order: Vec<String> = providers.iter().map(|p| p.name().to_string()).collect();
     validate_profile_list(&profile_order)?;
-    let (min_conf, min_roi) = validate_bundle(bundle)?;
-    let bundle_digest = compute_bundle_digest(bundle, min_conf, min_roi);
-    let request = build_triage_request(bundle)?;
-
-    let multi = decide_many(providers, &request).await?;
-    let mut receipts = BTreeMap::new();
-    for name in &multi.profile_order {
-        let resp = multi.results[name].clone();
-        let rec = receipt_from_response(bundle_digest.clone(), min_conf, min_roi, &request, resp)?;
-        receipts.insert(name.clone(), rec);
+    if profile_order.len() > 2 {
+        return Err(VerifyError::InvalidBundle(format!(
+            "{VERIFY_RUBRIC_V2} pooling supports 1 or 2 profiles, got {}",
+            profile_order.len()
+        )));
     }
+    require_zero_output_tokens(&providers)?;
+    let (request, skipped) = build_rubric_v2_request(bundle)?;
+    let spec_sha256 = compute_spec_sha256(&bundle.spec);
+    let bundle_digest = request.input_digest();
 
-    let first_action: TriageAction = receipts[&multi.profile_order[0]].action.into();
-    let unanimous_action = receipts
-        .values()
-        .all(|r| TriageAction::from(r.action) == first_action);
-
-    let (consensus_action, pair_consensus) = if multi.profile_order.len() == 2 {
-        let a: TriageAction = receipts[&multi.profile_order[0]].action.into();
-        let b: TriageAction = receipts[&multi.profile_order[1]].action.into();
-        let pc = adjudicate_triage_pair(a, b);
-        let chosen = match pc {
-            TriagePairConsensus::Agreed(x)
-            | TriagePairConsensus::Escalated(x)
-            | TriagePairConsensus::DisagreedConservative(x) => x,
-        };
-        (chosen.into(), Some(pc.into()))
+    let responses: BTreeMap<String, DecisionResponse> = if providers.len() == 1 {
+        let resp = providers[0].decide(&request).await?;
+        let mut m = BTreeMap::new();
+        m.insert(profile_order[0].clone(), resp);
+        m
     } else {
-        let mut acc = first_action;
-        for name in &multi.profile_order[1..] {
-            let next: TriageAction = receipts[name].action.into();
-            acc = match adjudicate_triage_pair(acc, next) {
-                TriagePairConsensus::Agreed(x)
-                | TriagePairConsensus::Escalated(x)
-                | TriagePairConsensus::DisagreedConservative(x) => x,
-            };
-        }
-        (acc.into(), None)
+        let multi = decide_many(providers, &request).await?;
+        multi.results
     };
 
-    Ok(MultiTriageReceipt {
-        schema: TRIAGE_COMPARE_SCHEMA.to_string(),
-        rubric_version: VERIFY_RUBRIC_V1.to_string(),
+    let mut assessments = BTreeMap::new();
+    let mut grab = |qid: &str| -> Result<Signal> {
+        let (sig, ass) = assess_signal(qid, &skipped, &profile_order, &responses)?;
+        assessments.insert(qid.to_string(), ass);
+        Ok(sig)
+    };
+
+    let _ = grab(Q_SPEC_COVERS_DOC_SAFETY)?;
+    let _ = grab(Q_SPEC_COVERS_DOC_PANICS)?;
+    let _ = grab(Q_SPEC_COVERS_SURVIVING_CHECKS)?;
+    let non_vacuous = grab(Q_SPEC_NON_VACUOUS_INTENT)?;
+    let postcond_rejects_trivial = grab(Q_POSTCOND_REJECTS_TRIVIAL)?;
+    let _ = grab(Q_NEEDS_PURE_CORE_REFACTOR)?;
+    let has_exec_oracle = grab(Q_HAS_EXECUTABLE_ORACLE)?;
+    let has_metamorphic = grab(Q_HAS_METAMORPHIC_LAW)?;
+    let _ = grab(Q_MODEL_PRESERVES_SEMANTICS)?;
+    let payoff_elision = grab(Q_PAYOFF_CHECK_ELISION)?;
+    let payoff_halting = grab(Q_PAYOFF_HALTING_CRITICAL)?;
+    let payoff_retry = grab(Q_PAYOFF_RETRY_OR_BUDGET)?;
+    let payoff_fast_path = grab(Q_PAYOFF_FAST_PATH_ALGO)?;
+    let payoff_upstream = grab(Q_PAYOFF_UPSTREAM_INVARIANT)?;
+    let blast_radius = grab(Q_HIGH_BLAST_RADIUS)?;
+
+    let ir = &bundle.ir;
+    let coverage = match ir.coverage {
+        CoverageState::SupportedConfirmed => Coverage::SupportedConfirmed,
+        CoverageState::Blocked => Coverage::Blocked,
+        CoverageState::Unknown => Coverage::Unknown,
+    };
+    let loop_obs = match &ir.loop_obs {
+        Obs::Incomplete { .. } => ObsLoops::Incomplete,
+        Obs::Complete(l) => ObsLoops::Complete {
+            has_loops: l.has_loops,
+            is_recursive: l.is_recursive,
+        },
+    };
+    let fan_in_obs = match &ir.fan_in_obs {
+        Obs::Incomplete { .. } => ObsU32::Incomplete,
+        Obs::Complete(n) => ObsU32::Complete(*n),
+    };
+    let k_out = eval_triage_v2(TriageKernelInput {
+        coverage,
+        checks: KernelChecks {
+            known_any: has_any_check(&ir.checks.known_mir_and_attributed),
+            surviving_opt_any: has_any_check(&ir.checks.surviving_opt_checks),
+            mir_complete: ir.checks.mir_complete,
+            opt_elision_complete: ir.checks.opt_elision_complete,
+        },
+        loop_obs,
+        fan_in_obs,
+        has_unsafe_body: ir.has_unsafe_body,
+        mut_rec_contract: bundle.mut_rec_contract,
+        has_dyn: ir.has_dyn_dispatch,
+        non_vacuous,
+        postcond_rejects_trivial,
+        has_exec_oracle,
+        has_metamorphic,
+        payoff_elision,
+        payoff_halting,
+        payoff_retry,
+        payoff_fast_path,
+        payoff_upstream,
+        blast_radius,
+    })
+    .map_err(|code| VerifyError::ProviderWire(format!("triage_kernel rejected input: code {code}")))?;
+
+    let scores = TriageScoresV2 {
+        aeneas_fit: k_out.aeneas_fit.into(),
+        check_elision_payoff: k_out.check_elision_payoff.into(),
+        halting_payoff: k_out.halting_payoff.into(),
+        envelope_retry_payoff: k_out.envelope_retry_payoff.into(),
+        upstack_refinement_payoff: k_out.upstack_refinement_payoff.into(),
+        proptest_fit: k_out.proptest_fit.into(),
+        kani_fit: k_out.kani_fit.into(),
+        fan_in_unknown: k_out.fan_in_unknown,
+        missing_count: k_out.missing_count,
+    };
+
+    let (worst_contract_status, per_kind_contract_status) = classify_contract_status(
+        &bundle.spec.domain,
+        &bundle.spec.panic_policy,
+        &ir.checks,
+        &bundle.precond_coverage,
+    );
+    let obligations = generate_obligations(bundle, &scores);
+
+    let mut models = BTreeMap::new();
+    let mut calibrations = BTreeMap::new();
+    let mut raw_usages = BTreeMap::new();
+    let mut agent_answers = BTreeMap::new();
+    let mut total_input_tokens = 0u64;
+    let mut total_output_tokens = 0u64;
+    for (p, r) in &responses {
+        models.insert(p.clone(), r.model.clone());
+        calibrations.insert(p.clone(), r.calibration);
+        total_input_tokens = total_input_tokens.saturating_add(r.usage.input_tokens);
+        total_output_tokens = total_output_tokens.saturating_add(r.usage.output_tokens);
+        raw_usages.insert(p.clone(), r.usage.clone());
+        let mut aa = BTreeMap::new();
+        for qid in bundle.agent_questions.keys() {
+            if let Some(ans) = r.answers.get(qid) {
+                aa.insert(qid.clone(), ans.clone());
+            }
+        }
+        if !aa.is_empty() {
+            agent_answers.insert(p.clone(), aa);
+        }
+    }
+
+    let schema = if profile_order.len() == 2 {
+        TRIAGE_COMPARE_SCHEMA_V2
+    } else {
+        TRIAGE_RECEIPT_SCHEMA_V2
+    };
+
+    Ok(TriageReceiptV2 {
+        schema: schema.to_string(),
+        rubric_version: VERIFY_RUBRIC_V2.to_string(),
+        calibration_notice: "Uncalibrated provider estimates evaluated against provisional thresholds (uncertain_band: 3500..6500 bps, max_spread: 2500 bps); advisory only, never formal proofs.".to_string(),
+        spec_sha256,
         bundle_digest,
-        profile_order: multi.profile_order,
-        consensus_action,
-        unanimous_action,
-        pair_consensus,
-        receipts,
-        comparisons: multi.comparisons,
-        total_input_tokens: multi.summary.total_input_tokens,
-        total_output_tokens: multi.summary.total_output_tokens,
+        profile_order,
+        models,
+        calibrations,
+        worst_contract_status,
+        per_kind_contract_status,
+        mir_complete: ir.checks.mir_complete,
+        opt_elision_complete: ir.checks.opt_elision_complete,
+        assessments,
+        agent_answers,
+        scores,
+        obligations,
+        raw_usages,
+        total_input_tokens,
+        total_output_tokens,
     })
 }

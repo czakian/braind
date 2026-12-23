@@ -1,0 +1,14 @@
+{
+  "intent": "Advance Snake by one tick: return Err(1) for invalid dimensions or body length, CrashedWall when next_head is None, allow moving onto the vacating tail when not eating (including on a full board, staying Running), reject self-collision when eating or hitting retained segments, return Err(2) if eating at u32::MAX score, else increment score by 1, set new_len = min(len + 1, width * height), and set Won iff eating and new_len == width * height.",
+  "domain": { "kind": "unrestricted" },
+  "ensures": [
+    "Err(1) iff width/height outside 1..=256, body.is_empty(), or body.len() > width * height",
+    "CrashedWall iff valid inputs and next_head == None",
+    "non-eating move onto tail absent from body[..len-1] returns Ok(Running) with unchanged new_len and score, even when body.len() == width * height",
+    "eating without collision returns Err(2) iff score == u32::MAX, else increments score by 1 and sets new_len = min(len + 1, width * height)",
+    "status == Won iff Ok(s) with s.ate_food && s.new_len == width * height"
+  ],
+  "panic_policy": { "kind": "no_panic" },
+  "intended_payoffs": ["check_elision", "upstack_refinement"],
+  "guarantees": { "totality_no_panic": true }
+}

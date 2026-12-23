@@ -26,7 +26,7 @@ macro_rules! embed {
     ($($rel:literal),* $(,)?) => { [$(($rel, include_str!(concat!("../../../../clients/codex/", $rel)))),*] };
 }
 
-pub const PAYLOAD: [(&str, &str); 11] = embed![
+pub const PAYLOAD: [(&str, &str); 12] = embed![
     "skills/attach/SKILL.md",
     "skills/create-brain/SKILL.md",
     "skills/create-skill/SKILL.md",
@@ -35,6 +35,7 @@ pub const PAYLOAD: [(&str, &str); 11] = embed![
     "skills/discover/SKILL.md",
     "skills/forget/SKILL.md",
     "skills/learn/SKILL.md",
+    "skills/prove-rs/SKILL.md",
     "skills/relearn/SKILL.md",
     "skills/scheme/SKILL.md",
     "agents/braind-agent.toml",

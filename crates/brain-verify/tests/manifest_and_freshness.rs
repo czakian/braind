@@ -32,8 +32,10 @@ fn minimal_repo() -> tempfile::TempDir {
         concat!(
             "import Bound\n",
             "open Aeneas Aeneas.Std\n\n",
-            "theorem within_spec (x y : U32) :\n",
-            "    bound.within x y = Result.ok true ↔ x.val ≤ y.val := by\n",
+            "abbrev within_prop : Prop :=\n",
+            "  ∀ (x y : U32), bound.within x y = Result.ok true ↔ x.val ≤ y.val\n\n",
+            "theorem within_spec : within_prop := by\n",
+            "  intro x y\n",
             "  simp only [bound.within, Result.ok.injEq, decide_eq_true_eq]\n",
             "  rfl\n",
         ),
@@ -53,7 +55,7 @@ fn minimal_repo() -> tempfile::TempDir {
             "lean": "4.36.0",
             "claims": [{
                 "theorem": "within_spec",
-                "statement": "∀ (x y : Aeneas.Std.U32), bound.within x y = Aeneas.Std.Result.ok true ↔ ↑x ≤ ↑y",
+                "statement": "within_prop",
                 "axioms": ["propext", "Classical.choice", "Quot.sound"],
                 "directSelectedDependencies": []
             }]
@@ -150,7 +152,7 @@ entry = "bound.rs"
         (
             "empty pipeline",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 copy_sources = ["bound.rs"]
 "#,
@@ -159,7 +161,7 @@ copy_sources = ["bound.rs"]
         (
             "absolute path",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 copy_sources = ["/etc/passwd"]
 [rust_extract]
@@ -170,7 +172,7 @@ entry = "bound.rs"
         (
             "parent traversal",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 copy_sources = ["../secret.rs"]
 [rust_extract]
@@ -181,7 +183,7 @@ entry = "bound.rs"
         (
             "dot segment",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 copy_sources = ["./bound.rs"]
 [rust_extract]
@@ -192,7 +194,7 @@ entry = "bound.rs"
         (
             "interior dot segment",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 copy_sources = ["sub/./bound.rs"]
 [rust_extract]
@@ -203,7 +205,7 @@ entry = "sub/bound.rs"
         (
             "repeated separator",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 copy_sources = ["sub//bound.rs"]
 [rust_extract]
@@ -214,7 +216,7 @@ entry = "sub/bound.rs"
         (
             "trailing separator",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 copy_sources = ["bound.rs/"]
 [rust_extract]
@@ -225,7 +227,7 @@ entry = "bound.rs"
         (
             "llbc input",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 copy_sources = ["bound.rs", "bad.llbc"]
 [rust_extract]
@@ -236,7 +238,7 @@ entry = "bound.rs"
         (
             "olean input",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 copy_sources = ["bound.rs", "bad.olean"]
 [rust_extract]
@@ -247,7 +249,7 @@ entry = "bound.rs"
         (
             "contained symlink to llbc",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 copy_sources = ["bound.rs", "alias_llbc.rs"]
 [rust_extract]
@@ -258,7 +260,7 @@ entry = "bound.rs"
         (
             "contained symlink to olean",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 copy_sources = ["bound.rs", "alias_olean.lean"]
 [rust_extract]
@@ -269,7 +271,7 @@ entry = "bound.rs"
         (
             "comparator config not in copy_sources",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 copy_sources = ["bound.rs"]
 [comparator]
@@ -280,7 +282,7 @@ config = "comp/config.json"
         (
             "comparator missing lakefile",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 copy_sources = ["bound.rs", "comp/config.json"]
 [comparator]
@@ -291,7 +293,7 @@ config = "comp/config.json"
         (
             "comparator missing lake-manifest.json",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 copy_sources = ["bound.rs", "comp/config.json", "comp/lakefile.toml"]
 [comparator]
@@ -302,7 +304,7 @@ config = "comp/config.json"
         (
             "comparator non-standard permitted_axioms",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 copy_sources = ["bound.rs", "comp/bad_config.json", "comp/lakefile.toml", "comp/lake-manifest.json"]
 [comparator]
@@ -313,7 +315,7 @@ config = "comp/bad_config.json"
         (
             "toolchain_file conflicts with copy_sources lean-toolchain",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 toolchain_file = "pins/custom.tc"
 copy_sources = ["bound.rs", "lean-toolchain"]
@@ -325,7 +327,7 @@ entry = "bound.rs"
         (
             "duplicate source",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 copy_sources = ["bound.rs", "bound.rs"]
 [rust_extract]
@@ -336,7 +338,7 @@ entry = "bound.rs"
         (
             "symlink escape",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 copy_sources = ["escape.rs"]
 [rust_extract]
@@ -347,7 +349,7 @@ entry = "escape.rs"
         (
             "empty find in negative",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 copy_sources = ["bound.rs"]
 [rust_extract]
@@ -363,7 +365,7 @@ replace = "x"
         (
             "non-standard allowed axiom",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 copy_sources = ["bound.rs", "BoundProof.lean", "Audit.lean"]
 [audit]
@@ -389,7 +391,7 @@ allowed_axioms = ["propext", "sorryAx"]
         (
             "proof_index_helper collision",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 copy_sources = ["bound.rs", "ProofIndex.lean"]
 proof_index_helper = true
@@ -401,7 +403,7 @@ entry = "bound.rs"
         (
             "audit module duplicated in lean_modules",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 copy_sources = ["bound.rs", "BoundProof.lean", "Audit.lean"]
 [[lean_modules]]
@@ -415,7 +417,7 @@ expected_index = "index.json"
         (
             "unknown field rejected",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 copy_sources = ["bound.rs"]
 [rust_extract]
@@ -427,7 +429,7 @@ extra_field = 123
         (
             "nested comparator toolchain conflict",
             r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "t"
 toolchain_file = "pins/custom.tc"
 copy_sources = ["bound.rs", "comp/config.json", "comp/lakefile.toml", "comp/lake-manifest.json", "comp/lean-toolchain"]
@@ -465,6 +467,13 @@ name = "BoundProof"
 [audit]
 module = "Audit"
 expected_index = "index.json"
+[[obligations]]
+id = "within"
+obligation_kind = "rust_impl"
+target_symbol = "bound.within"
+expected_prop_module = "BoundProof"
+expected_prop_name = "within_prop"
+submitted_theorem = "within_spec"
 [[negatives]]
 name = "flip_le"
 file = "bound.rs"
@@ -493,7 +502,7 @@ fn freshness_on_disk_detects_drift_deletion_manifest_edit_and_tamper() {
     write_file(
         &repo.path().join("verify.toml"),
         r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "bound-e2e"
 copy_sources = ["bound.rs", "BoundProof.lean", "Audit.lean"]
 proof_index_helper = true
@@ -512,6 +521,14 @@ name = "BoundProof"
 module = "Audit"
 expected_index = "index.json"
 
+[[obligations]]
+id = "within"
+obligation_kind = "rust_impl"
+target_symbol = "bound.within"
+expected_prop_module = "BoundProof"
+expected_prop_name = "within_prop"
+submitted_theorem = "within_spec"
+
 [[negatives]]
 name = "flip_rust_le"
 file = "bound.rs"
@@ -521,13 +538,17 @@ replace = "actual < limit"
 [[negatives]]
 name = "weaken_lean_spec"
 file = "BoundProof.lean"
-find = "x.val ≤ y.val"
-replace = "x.val < y.val"
+find = "theorem within_spec : within_prop := by"
+replace = "theorem within_spec : ∀ (x y : U32), bound.within x y = Result.ok true → x.val ≤ y.val := by"
 "#,
     );
 
     let opts = ReplayOptions::default();
-    let receipt = replay_manifest(&repo.path().join("verify.toml"), repo.path(), &opts).unwrap();
+    let cfg = brain_verify::ProveRsConfig {
+        trusted_repo_roots: vec![repo.path().canonicalize().unwrap()],
+        ..Default::default()
+    };
+    let receipt = replay_manifest(&repo.path().join("verify.toml"), repo.path(), &opts, &cfg).unwrap();
     assert_eq!(receipt.schema, PROOF_RECEIPT_SCHEMA);
     assert_eq!(receipt.verdict, "proved");
     assert_eq!(receipt.claims.len(), 1);
@@ -549,6 +570,7 @@ replace = "x.val < y.val"
             run_negatives: false,
             ..ReplayOptions::default()
         },
+        &cfg,
     )
     .unwrap();
     assert_eq!(skipped.negatives_declared, 2);
@@ -641,7 +663,7 @@ fn replay_fails_when_negative_mutant_survives_or_substring_misses() {
     write_file(
         &repo.path().join("survive.toml"),
         r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "survive"
 copy_sources = ["bound.rs", "BoundProof.lean", "Audit.lean"]
 proof_index_helper = true
@@ -660,6 +682,14 @@ name = "BoundProof"
 module = "Audit"
 expected_index = "index.json"
 
+[[obligations]]
+id = "within"
+obligation_kind = "rust_impl"
+target_symbol = "bound.within"
+expected_prop_module = "BoundProof"
+expected_prop_name = "within_prop"
+submitted_theorem = "within_spec"
+
 [[negatives]]
 name = "noop_mutant"
 file = "bound.rs"
@@ -667,10 +697,15 @@ find = "actual <= limit"
 replace = "actual <= limit"
 "#,
     );
+    let cfg = brain_verify::ProveRsConfig {
+        trusted_repo_roots: vec![repo.path().canonicalize().unwrap()],
+        ..Default::default()
+    };
     let err = replay_manifest(
         &repo.path().join("survive.toml"),
         repo.path(),
         &ReplayOptions::default(),
+        &cfg,
     )
     .unwrap_err();
     assert!(matches!(err, VerifyError::NegativeSurvived { .. }));
@@ -678,7 +713,7 @@ replace = "actual <= limit"
     write_file(
         &repo.path().join("mismatch.toml"),
         r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "mismatch"
 copy_sources = ["bound.rs", "BoundProof.lean", "Audit.lean"]
 proof_index_helper = true
@@ -697,6 +732,14 @@ name = "BoundProof"
 module = "Audit"
 expected_index = "index.json"
 
+[[obligations]]
+id = "within"
+obligation_kind = "rust_impl"
+target_symbol = "bound.within"
+expected_prop_module = "BoundProof"
+expected_prop_name = "within_prop"
+submitted_theorem = "within_spec"
+
 [[negatives]]
 name = "wrong_expect"
 file = "bound.rs"
@@ -709,6 +752,7 @@ expect_substring = "THIS_STRING_WILL_NEVER_APPEAR"
         &repo.path().join("mismatch.toml"),
         repo.path(),
         &ReplayOptions::default(),
+        &cfg,
     )
     .unwrap_err();
     assert!(matches!(err, VerifyError::NegativeMismatch { .. }));
@@ -722,13 +766,15 @@ fn recompute_receipt_digests(receipt: &mut VerificationReceipt) {
         format!("{:x}", h.finalize())
     };
     let payload = json!({
-        "replay_policy": "engine-driver@2",
+        "replay_policy": "engine-driver@3",
         "manifest_sha256": receipt.manifest_sha256,
         "source_shas": receipt.source_shas,
         "claims": receipt.claims,
         "axioms_union": receipt.axioms_union,
         "proof_index_helper_sha256": receipt.proof_index_helper_sha256,
         "expected_index_sha256": receipt.expected_index_sha256,
+        "extraction_snapshot_sha256": receipt.extraction_snapshot_sha256,
+        "verified_obligations": receipt.verified_obligations,
         "comparator_config": receipt.comparator.as_ref().map(|c| (&c.config, c.paranoid)),
     });
     receipt.obligation_digest = hex(&serde_json::to_vec(&payload).unwrap());
@@ -743,7 +789,7 @@ fn non_proof_verdict_and_recomputed_tampered_receipts_and_crate_override() {
     write_file(
         &repo.path().join("extract_only.toml"),
         r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "extract-only"
 copy_sources = ["bound.rs"]
 [rust_extract]
@@ -751,10 +797,15 @@ entry = "bound.rs"
 edition = "2024"
 "#,
     );
+    let cfg = brain_verify::ProveRsConfig {
+        trusted_repo_roots: vec![repo.path().canonicalize().unwrap()],
+        ..Default::default()
+    };
     let ex_receipt = replay_manifest(
         &repo.path().join("extract_only.toml"),
         repo.path(),
         &ReplayOptions::default(),
+        &cfg,
     )
     .unwrap();
     assert_eq!(ex_receipt.verdict, "extracted");
@@ -769,6 +820,7 @@ edition = "2024"
             data_dir: Some(Path::new("/nonexistent/braind-lean4-pin").to_path_buf()),
             ..ReplayOptions::default()
         },
+        &cfg,
     )
     .unwrap_err();
     assert!(matches!(err, VerifyError::Toolchain(_)));
@@ -788,8 +840,10 @@ edition = "2024"
         concat!(
             "import AltBound\n",
             "open Aeneas Aeneas.Std\n\n",
-            "theorem within_spec (x y : U32) :\n",
-            "    alt_bound.within x y = Result.ok true ↔ x.val ≤ y.val := by\n",
+            "abbrev within_prop : Prop :=\n",
+            "  ∀ (x y : U32), alt_bound.within x y = Result.ok true ↔ x.val ≤ y.val\n\n",
+            "theorem within_spec : within_prop := by\n",
+            "  intro x y\n",
             "  simp only [alt_bound.within, Result.ok.injEq, decide_eq_true_eq]\n",
             "  rfl\n",
         ),
@@ -809,7 +863,7 @@ edition = "2024"
             "lean": "4.36.0",
             "claims": [{
                 "theorem": "within_spec",
-                "statement": "∀ (x y : Aeneas.Std.U32), alt_bound.within x y = Aeneas.Std.Result.ok true ↔ ↑x ≤ ↑y",
+                "statement": "within_prop",
                 "axioms": ["propext", "Classical.choice", "Quot.sound"],
                 "directSelectedDependencies": []
             }]
@@ -819,7 +873,7 @@ edition = "2024"
     write_file(
         &repo2.path().join("verify.toml"),
         r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "alt-crate"
 toolchain_file = "pins/custom.tc"
 work_subdir = "proof"
@@ -841,6 +895,14 @@ name = "BoundProof"
 module = "Audit"
 expected_index = "proof/index.json"
 
+[[obligations]]
+id = "within"
+obligation_kind = "rust_impl"
+target_symbol = "alt_bound.within"
+expected_prop_module = "BoundProof"
+expected_prop_name = "within_prop"
+submitted_theorem = "within_spec"
+
 [[negatives]]
 name = "flip_rust_le"
 file = "proof/bound.rs"
@@ -848,10 +910,15 @@ find = "actual <= limit"
 replace = "actual < limit"
 "#,
     );
+    let cfg2 = brain_verify::ProveRsConfig {
+        trusted_repo_roots: vec![repo2.path().canonicalize().unwrap()],
+        ..Default::default()
+    };
     let receipt = replay_manifest(
         &repo2.path().join("verify.toml"),
         repo2.path(),
         &ReplayOptions::default(),
+        &cfg2,
     )
     .unwrap();
     assert_eq!(receipt.verdict, "proved");
@@ -915,7 +982,7 @@ fn comparator_runs_in_scratch_snapshot_and_detects_solution_drift() {
     write_file(
         &repo.path().join("verify.toml"),
         r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "comp-demo"
 copy_sources = [
   "lakefile.toml",
@@ -931,10 +998,15 @@ paranoid = false
 "#,
     );
 
+    let comp_cfg = brain_verify::ProveRsConfig {
+        trusted_repo_roots: vec![repo.path().canonicalize().unwrap()],
+        ..Default::default()
+    };
     let receipt = replay_manifest(
         &repo.path().join("verify.toml"),
         repo.path(),
         &ReplayOptions::default(),
+        &comp_cfg,
     )
     .unwrap();
     assert_eq!(receipt.verdict, "proved");
@@ -980,7 +1052,7 @@ fn forged_audit_stdout_rejected_and_combined_axiom_policies_stay_fresh() {
     write_file(
         &forge.path().join("verify.toml"),
         r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "forge"
 copy_sources = ["Empty.lean", "Audit.lean"]
 [[lean_modules]]
@@ -988,12 +1060,23 @@ name = "Empty"
 [audit]
 module = "Audit"
 expected_index = "index.json"
+[[obligations]]
+id = "ghost"
+obligation_kind = "lean_spec"
+expected_prop_module = "Empty"
+expected_prop_name = "dummy"
+submitted_theorem = "ghost_theorem"
 "#,
     );
+    let forge_cfg = brain_verify::ProveRsConfig {
+        trusted_repo_roots: vec![forge.path().canonicalize().unwrap()],
+        ..Default::default()
+    };
     let err = replay_manifest(
         &forge.path().join("verify.toml"),
         forge.path(),
         &ReplayOptions::default(),
+        &forge_cfg,
     )
     .unwrap_err();
     assert!(
@@ -1009,7 +1092,7 @@ expected_index = "index.json"
     );
     write_file(
         &combo.path().join("PropOnly.lean"),
-        "theorem prop_eq (P Q : Prop) (h : P ↔ Q) : P = Q := propext h\n",
+        "abbrev prop_eq_prop : Prop := ∀ (P Q : Prop), (P ↔ Q) → P = Q\ntheorem prop_eq : prop_eq_prop := fun _ _ h => propext h\n",
     );
     write_file(
         &combo.path().join("Audit.lean"),
@@ -1021,7 +1104,7 @@ expected_index = "index.json"
             "lean": "4.36.0",
             "claims": [{
                 "theorem": "prop_eq",
-                "statement": "∀ (P Q : Prop), (P ↔ Q) → P = Q",
+                "statement": "prop_eq_prop",
                 "axioms": ["propext"],
                 "directSelectedDependencies": []
             }]
@@ -1063,7 +1146,7 @@ expected_index = "index.json"
     write_file(
         &combo.path().join("verify.toml"),
         r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "combo-audit-comp"
 copy_sources = [
   "PropOnly.lean",
@@ -1084,15 +1167,27 @@ module = "Audit"
 expected_index = "index.json"
 allowed_axioms = ["propext"]
 
+[[obligations]]
+id = "prop-eq"
+obligation_kind = "lean_spec"
+expected_prop_module = "PropOnly"
+expected_prop_name = "prop_eq_prop"
+submitted_theorem = "prop_eq"
+
 [comparator]
 config = "comp/comparator.json"
 paranoid = false
 "#,
     );
+    let combo_cfg = brain_verify::ProveRsConfig {
+        trusted_repo_roots: vec![combo.path().canonicalize().unwrap()],
+        ..Default::default()
+    };
     let receipt = replay_manifest(
         &combo.path().join("verify.toml"),
         combo.path(),
         &ReplayOptions::default(),
+        &combo_cfg,
     )
     .unwrap();
     assert_eq!(receipt.verdict, "proved");
@@ -1128,8 +1223,29 @@ fn replays_tracked_nonalpha_multi_theorem_example_with_helper_import_and_binds_h
     }
     write_file(
         &repo.path().join("CompatAudit.lean"),
-        "import Lean\n",
+        concat!(
+            "import Hierarchy\n",
+            "abbrev c_prop : Prop := ∀ {α : Type} (x : α), x = x\n",
+            "theorem c_thm : c_prop := fun _ => rfl\n",
+        ),
     );
+    write_file(
+        &repo.path().join("Props.lean"),
+        concat!(
+            "import Hierarchy\n",
+            "abbrev BusDemo_receiver_prop : Prop := ∀ (x : Nat), x ≤ 280 → x + 20 ≤ 300\n",
+            "abbrev BusDemo_assembly_prop : Prop := ∀ (left right : Nat), left ≤ 280 → right ≤ 280 → left + 20 + (right + 20) ≤ 600\n",
+            "abbrev BusDemo_panel_prop : Prop := ∀ (left right auxiliary : Nat), left ≤ 280 → right ≤ 280 → auxiliary ≤ 100 → left + 20 + (right + 20) + auxiliary ≤ 700\n",
+            "abbrev BusDemo_project_prop : Prop := ∀ (left right auxiliary overhead total : Nat), left ≤ 280 → right ≤ 280 → auxiliary ≤ 100 → overhead ≤ 150 → left + 20 + (right + 20) + auxiliary + overhead = total → total ≤ 850\n",
+            "abbrev ChangeDemo_reuse_prop : Prop := ∀ {Snapshot Key : Type} (inputs : Snapshot → Key) (property : Snapshot → Prop) (rule : Key → Prop), (∀ (s : Snapshot), property s ↔ rule (inputs s)) → ∀ (before after : Snapshot), inputs before = inputs after → property before → property after\n",
+            "abbrev ChangeDemo_unchangedBudget_prop : Prop := ∀ (p q : ChangeDemo.Panel), p.current = q.current → ChangeDemo.budget p → ChangeDemo.budget q\n",
+            "abbrev ChangeDemo_mountEdit_prop : Prop := ChangeDemo.budget { current := 700, clearance := 0 } ∧ ChangeDemo.clears { current := 700, clearance := 1 } ∧ ¬ChangeDemo.clears { current := 700, clearance := 0 }\n",
+        ),
+    );
+    let ex_cfg = brain_verify::ProveRsConfig {
+        trusted_repo_roots: vec![repo.path().canonicalize().unwrap()],
+        ..Default::default()
+    };
     for (name, extra_line) in [
         ("omitted_helper", ""),
         ("false_helper", "proof_index_helper = false\n"),
@@ -1139,9 +1255,9 @@ fn replays_tracked_nonalpha_multi_theorem_example_with_helper_import_and_binds_h
             &manifest_path,
             &format!(
                 r#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "{name}"
-copy_sources = ["ProofIndex.lean", "Hierarchy.lean", "CompatAudit.lean"]
+copy_sources = ["ProofIndex.lean", "Hierarchy.lean", "CompatAudit.lean", "Props.lean"]
 {extra_line}
 [[lean_modules]]
 name = "ProofIndex"
@@ -1149,13 +1265,67 @@ name = "ProofIndex"
 [[lean_modules]]
 name = "Hierarchy"
 
+[[lean_modules]]
+name = "Props"
+
 [audit]
 module = "CompatAudit"
 expected_index = "index.json"
+
+[[obligations]]
+id = "bus-receiver"
+obligation_kind = "lean_spec"
+expected_prop_module = "Props"
+expected_prop_name = "BusDemo_receiver_prop"
+submitted_theorem = "BusDemo.receiver"
+
+[[obligations]]
+id = "bus-assembly"
+obligation_kind = "lean_spec"
+expected_prop_module = "Props"
+expected_prop_name = "BusDemo_assembly_prop"
+submitted_theorem = "BusDemo.assembly"
+
+[[obligations]]
+id = "bus-panel"
+obligation_kind = "lean_spec"
+expected_prop_module = "Props"
+expected_prop_name = "BusDemo_panel_prop"
+submitted_theorem = "BusDemo.panel"
+
+[[obligations]]
+id = "bus-project"
+obligation_kind = "lean_spec"
+expected_prop_module = "Props"
+expected_prop_name = "BusDemo_project_prop"
+submitted_theorem = "BusDemo.project"
+
+[[obligations]]
+id = "change-reuse"
+obligation_kind = "lean_spec"
+expected_prop_module = "Props"
+expected_prop_name = "ChangeDemo_reuse_prop"
+submitted_theorem = "ChangeDemo.reuse"
+
+[[obligations]]
+id = "change-unchanged"
+obligation_kind = "lean_spec"
+expected_prop_module = "Props"
+expected_prop_name = "ChangeDemo_unchangedBudget_prop"
+submitted_theorem = "ChangeDemo.unchangedBudget"
+
+[[obligations]]
+id = "change-mount"
+obligation_kind = "lean_spec"
+expected_prop_module = "Props"
+expected_prop_name = "ChangeDemo_mountEdit_prop"
+submitted_theorem = "ChangeDemo.mountEdit"
 "#
             ),
         );
-        let receipt = replay_manifest(&manifest_path, repo.path(), &ReplayOptions::default()).unwrap();
+        let receipt =
+            replay_manifest(&manifest_path, repo.path(), &ReplayOptions::default(), &ex_cfg)
+                .unwrap();
         assert_eq!(receipt.verdict, "proved");
         assert_eq!(receipt.claims.len(), 7);
         assert!(

@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,11 +22,16 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::error::{Result, VerifyError};
+use crate::exec_boundary::{
+    build_sanitized_env, read_bounded_file, validate_trusted_repo_root, MAX_ARTIFACT_BYTES,
+    MAX_SOURCE_INPUT_BYTES,
+};
 use crate::freshness_kernel::check_receipt_freshness;
 use crate::manifest::{
     is_forbidden_artifact_path, validate_comparator_config_bytes, validate_rel_path, AuditSpec,
     RustExtractSpec, VerifyManifest, PROOF_RECEIPT_SCHEMA, STANDARD_AXIOMS,
 };
+use crate::prove_rs_config::ProveRsConfig;
 
 pub const DEFAULT_AENEAS_PIN: &str = "b89ab1e";
 pub const PROOF_INDEX_LEAN: &str =
@@ -117,6 +122,36 @@ pub struct ToolchainReceipt {
     pub aeneas_pin: String,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VerifiedObligation {
+    pub id: String,
+    pub obligation_kind: crate::manifest::ObligationKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub totality_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_pred_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effective_features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decl_source_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impl_digest: Option<String>,
+    pub expected_prop_module: String,
+    pub expected_prop_name: String,
+    pub expected_prop_sha256: String,
+    pub submitted_theorem: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ClaimRecord {
     pub theorem: String,
@@ -154,6 +189,10 @@ pub struct VerificationReceipt {
     pub proof_index_helper_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_index_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extraction_snapshot_sha256: Option<String>,
+    #[serde(default)]
+    pub verified_obligations: Vec<VerifiedObligation>,
     pub obligation_digest: String,
     pub claims: Vec<ClaimRecord>,
     pub axioms_union: Vec<String>,
@@ -196,16 +235,16 @@ struct RawProofClaim {
 }
 
 #[derive(Debug)]
-pub(crate) struct CmdOutcome {
-    pub(crate) success: bool,
-    pub(crate) exit_code: i32,
-    pub(crate) timed_out: bool,
-    pub(crate) killed_by_signal: bool,
-    pub(crate) stdout: String,
-    pub(crate) stderr: String,
-    pub(crate) stdout_truncated: bool,
-    pub(crate) stderr_truncated: bool,
-    pub(crate) pipes_open: bool,
+pub struct CmdOutcome {
+    pub success: bool,
+    pub exit_code: i32,
+    pub timed_out: bool,
+    pub killed_by_signal: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub pipes_open: bool,
 }
 
 struct Snapshot {
@@ -321,6 +360,52 @@ pub(crate) fn run_bounded_command(
     max_output_bytes: usize,
     step: &str,
 ) -> Result<CmdOutcome> {
+    let sanitized = build_sanitized_env(envs);
+    let env_refs: Vec<(&str, &str)> = sanitized
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    run_bounded_command_inner(
+        timeout_secs,
+        program,
+        args,
+        cwd,
+        &env_refs,
+        max_output_bytes,
+        step,
+    )
+}
+
+pub(crate) fn run_bounded_command_clean_env(
+    timeout_secs: u64,
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    envs: &[(&str, &str)],
+    max_output_bytes: usize,
+    step: &str,
+) -> Result<CmdOutcome> {
+    run_bounded_command_inner(
+        timeout_secs,
+        program,
+        args,
+        cwd,
+        envs,
+        max_output_bytes,
+        step,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bounded_command_inner(
+    timeout_secs: u64,
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    envs: &[(&str, &str)],
+    max_output_bytes: usize,
+    step: &str,
+) -> Result<CmdOutcome> {
     let deadline = Instant::now()
         .checked_add(Duration::from_secs(timeout_secs))
         .ok_or_else(|| {
@@ -330,6 +415,7 @@ pub(crate) fn run_bounded_command(
         })?;
 
     let mut cmd = Command::new(program);
+    cmd.env_clear();
     cmd.args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -755,8 +841,24 @@ fn acquire_contained_bytes(
         )));
     }
 
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    if meta.len() > MAX_SOURCE_INPUT_BYTES as u64 {
+        return Err(VerifyError::PathViolation(format!(
+            "{label}: file {norm:?} size {} exceeds limit {} bytes",
+            meta.len(),
+            MAX_SOURCE_INPUT_BYTES
+        )));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_SOURCE_INPUT_BYTES as u64) as usize);
+    let mut limited = file
+        .by_ref()
+        .take((MAX_SOURCE_INPUT_BYTES as u64).saturating_add(1));
+    limited.read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_SOURCE_INPUT_BYTES {
+        return Err(VerifyError::PathViolation(format!(
+            "{label}: file {norm:?} exceeded limit {} bytes while reading",
+            MAX_SOURCE_INPUT_BYTES
+        )));
+    }
     Ok((norm, bytes))
 }
 
@@ -830,11 +932,34 @@ where
             .get(&idx_norm)
             .cloned()
             .ok_or_else(|| VerifyError::InvalidManifest("missing captured expected_index".into()))?;
-        let _ = parse_expected_index_claims(&bytes)?;
+        let expected_claims = parse_expected_index_claims(&bytes)?;
+        let idx_set: BTreeSet<&str> = expected_claims.iter().map(|c| c.theorem.as_str()).collect();
+        let ob_set: BTreeSet<&str> = manifest
+            .obligations
+            .iter()
+            .map(|o| o.submitted_theorem.as_str())
+            .collect();
+        if idx_set != ob_set {
+            let orphan_idx: Vec<&str> = idx_set.difference(&ob_set).copied().collect();
+            let unindexed_obs: Vec<&str> = ob_set.difference(&idx_set).copied().collect();
+            return Err(VerifyError::InvalidManifest(format!(
+                "expected_index theorems must match obligations submitted_theorems exactly (orphan_indexed={orphan_idx:?}, unindexed_obligations={unindexed_obs:?})"
+            )));
+        }
         Some(bytes)
     } else {
         None
     };
+
+    for ob in &manifest.obligations {
+        verify_obligation_spec_binding(
+            ob,
+            ob.spec_path
+                .as_deref()
+                .and_then(|p| validate_rel_path(p, "obligations.spec_path").ok())
+                .and_then(|norm| files.get(&norm).map(Vec::as_slice)),
+        )?;
+    }
 
     let (comparator_norm, comparator_axioms) = if let Some(comp) = &manifest.comparator {
         let cfg_norm = validate_rel_path(&comp.config, "comparator.config")?;
@@ -884,7 +1009,7 @@ fn capture_snapshot(
 
 fn write_verified_toolchain(dest: &Path, expected_bytes: &[u8], label: &str) -> Result<()> {
     if dest.exists() {
-        let existing = fs::read(dest)?;
+        let existing = read_bounded_file(dest, MAX_SOURCE_INPUT_BYTES)?;
         if existing != expected_bytes {
             return Err(VerifyError::InvalidManifest(format!(
                 "{label} differs from declared toolchain_file"
@@ -949,7 +1074,7 @@ fn materialize_snapshot(
 
 /// Validate Charon's `.llbc` JSON output before invoking Aeneas.
 pub fn check_llbc(path: &Path) -> Result<()> {
-    let bytes = fs::read(path).map_err(|e| {
+    let bytes = read_bounded_file(path, MAX_ARTIFACT_BYTES).map_err(|e| {
         VerifyError::Llbc(format!("reading Charon output {}: {e}", path.display()))
     })?;
     let crate_json: Value = serde_json::from_slice(&bytes).map_err(|e| {
@@ -973,13 +1098,26 @@ pub fn check_llbc(path: &Path) -> Result<()> {
 }
 
 /// Resolve `LEAN_PATH` for the pinned Aeneas Lean backend, prepending `work_dir`.
+///
+/// Caches the backend suffix per canonical `backends/lean` directory so
+/// concurrent `replay_manifest` calls never contend on Lake's `.lake` lock.
 pub fn lean_path(data_dir: &Path, work_dir: &Path) -> Result<String> {
+    static LEAN_PATH_CACHE: OnceLock<Mutex<BTreeMap<PathBuf, String>>> = OnceLock::new();
+
     let backend = data_dir.join(DEFAULT_AENEAS_PIN).join("backends/lean");
     if !backend.is_dir() {
         return Err(VerifyError::Toolchain(format!(
             "Aeneas Lean backend directory missing: {}",
             backend.display()
         )));
+    }
+    let cache_key = fs::canonicalize(&backend).unwrap_or_else(|_| backend.clone());
+    let cache = LEAN_PATH_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(base_lp) = guard.get(&cache_key) {
+        return Ok(format!("{}:{}", work_dir.display(), base_lp));
     }
     let args = vec![
         "env".to_string(),
@@ -999,7 +1137,9 @@ pub fn lean_path(data_dir: &Path, work_dir: &Path) -> Result<String> {
         )?,
         "lake env printenv LEAN_PATH",
     )?;
-    Ok(format!("{}:{}", work_dir.display(), out.stdout.trim()))
+    let base_lp = out.stdout.trim().to_string();
+    guard.insert(cache_key, base_lp.clone());
+    Ok(format!("{}:{}", work_dir.display(), base_lp))
 }
 
 fn run_rust_extract(
@@ -1013,7 +1153,7 @@ fn run_rust_extract(
     let before = list_lean_files_in_dir(work_dir)?;
     let tmp_str = work_dir.display().to_string();
 
-    let charon_args = vec![
+    let mut charon_args = vec![
         "rustc".to_string(),
         "--preset=aeneas".to_string(),
         "--sysroot".to_string(),
@@ -1022,8 +1162,15 @@ fn run_rust_extract(
         "--crate-type=lib".to_string(),
         format!("--crate-name={crate_name}"),
         format!("--edition={}", extract.edition),
-        extract.entry.display().to_string(),
     ];
+    let mut feats = extract.features.clone();
+    feats.sort();
+    feats.dedup();
+    for feat in &feats {
+        charon_args.push("--cfg".to_string());
+        charon_args.push(format!("feature=\"{feat}\""));
+    }
+    charon_args.push(extract.entry.display().to_string());
     require_success(
         run_bounded_command(
             timeout_secs,
@@ -1125,7 +1272,7 @@ fn normalize_claims(raw_claims: Vec<RawProofClaim>) -> Vec<ClaimRecord> {
     claims
 }
 
-const REPLAY_POLICY_VERSION: &str = "engine-driver@2";
+const REPLAY_POLICY_VERSION: &str = "engine-driver@3";
 
 fn parse_expected_index_ordered(expected_bytes: &[u8]) -> Result<Vec<RawProofClaim>> {
     let expected_val: Value = serde_json::from_slice(expected_bytes).map_err(|e| {
@@ -1246,15 +1393,51 @@ fn namespaced_proof_index_lean() -> String {
     format!("import Lean\nnamespace __BrainVerifyProofIndex\n{body}\nend __BrainVerifyProofIndex\n")
 }
 
+fn compute_extraction_snapshot_sha256(
+    work_dir: &Path,
+    generated_lean_files: &[String],
+) -> Result<Option<String>> {
+    if generated_lean_files.is_empty() {
+        return Ok(None);
+    }
+    let mut sorted = generated_lean_files.to_vec();
+    sorted.sort();
+    let mut hasher = Sha256::new();
+    for rel in sorted {
+        let bytes = read_bounded_file(&work_dir.join(&rel), MAX_ARTIFACT_BYTES)?;
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8]);
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    Ok(Some(format!("{:x}", hasher.finalize())))
+}
+
+fn generated_lean_module_names(generated_lean_files: &[String]) -> Vec<String> {
+    let mut mods: Vec<String> = generated_lean_files
+        .iter()
+        .filter_map(|f| f.strip_suffix(".lean").map(str::to_string))
+        .collect();
+    mods.sort();
+    mods
+}
+
 /// Write and execute an engine-controlled audit driver importing a namespaced
 /// copy of the embedded `ProofIndex` helper and the manifest's compiled proof
-/// modules, preserving the exact theorem selection order of `expected_index`.
+/// modules. Verifies EVERY `[[obligations]]` entry in the Lean 4 kernel:
+/// 1. `expected_prop_name` originates from `expected_prop_module`.
+/// 2. `submitted_theorem` is a theorem whose kernel type matches `expected_prop_name`
+///    (via `Lean.addDecl` kernel check — rejecting `True` or any weaker theorem!).
+/// 3. For `obligation_kind = "rust_impl"`, `target_symbol` originates from the
+///    fresh Charon/Aeneas extraction (`generated_mods`) AND actually occurs inside
+///    `expected_prop_name`'s elaborated Lean expression (`Expr.getUsedConstantsAsSet`).
 fn run_engine_audit_driver(
     manifest: &VerifyManifest,
     work_dir: &Path,
     lean_path_val: &str,
     opts: &ReplayOptions,
     expected_bytes: &[u8],
+    generated_lean_files: &[String],
 ) -> Result<CmdOutcome> {
     let expected_claims = parse_expected_index_ordered(expected_bytes)?;
     let mut thm_literals = Vec::with_capacity(expected_claims.len());
@@ -1285,8 +1468,165 @@ fn run_engine_audit_driver(
             driver.push_str(&format!("import {}\n", module.name));
         }
     }
+    let gen_mods = generated_lean_module_names(generated_lean_files);
+    let gen_mod_lits: Vec<String> = gen_mods.iter().map(|m| format!("`{m}")).collect();
+    let allowed_lits: Vec<String> = manifest
+        .audit
+        .as_ref()
+        .map(|a| a.allowed_axioms.iter().map(|x| format!("`{x}")).collect())
+        .unwrap_or_default();
+
+    driver.push_str("\nopen Lean in\nrun_cmd Elab.Command.liftTermElabM do\n");
     driver.push_str(&format!(
-        "\nrun_cmd Lean.Elab.Command.liftTermElabM do\n  __BrainVerifyProofIndex.printProofIndex #[{}]\n",
+        "  let genMods : Array Name := #[{}]\n",
+        gen_mod_lits.join(", ")
+    ));
+    driver.push_str(&format!(
+        "  let allowedAxioms : Array Name := #[{}]\n",
+        allowed_lits.join(", ")
+    ));
+    driver.push_str(
+        r#"  let checkObligation (obId : String) (checkName : Name) (isRustImpl : Bool) (targetOpt : Option Name) (wantMod propName thmName : Name) : MetaM Unit := do
+    let env ← getEnv
+    let some propInfo := env.find? propName
+      | throwError s!"obligation {obId}: expected_prop_name {propName} not found"
+    let some propModIdx := env.getModuleIdxFor? propName
+      | throwError s!"obligation {obId}: expected_prop_name {propName} not from an imported module"
+    let propMod := env.allImportedModuleNames[propModIdx]!
+    unless propMod == wantMod do
+      throwError s!"obligation {obId}: expected_prop_name {propName} came from {propMod}, expected {wantMod}"
+    if propInfo.isTheorem || propName == thmName then
+      throwError s!"obligation {obId}: expected_prop_name {propName} must be a def/abbrev distinct from submitted_theorem {thmName}"
+    let some thmInfo := env.find? thmName
+      | throwError s!"obligation {obId}: submitted_theorem {thmName} not found"
+    unless thmInfo.isTheorem do
+      throwError s!"obligation {obId}: submitted_theorem {thmName} is not a theorem"
+    let axioms ← collectAxioms thmName
+    for ax in axioms do
+      unless allowedAxioms.contains ax do
+        throwError s!"obligation {obId}: submitted_theorem {thmName} uses disallowed axiom {ax}"
+    if isRustImpl then
+      let some targetName := targetOpt
+        | throwError s!"obligation {obId}: rust_impl missing target_symbol"
+      let some _targetInfo := env.find? targetName
+        | throwError s!"obligation {obId}: target_symbol {targetName} not found in Lean environment"
+      let some tModIdx := env.getModuleIdxFor? targetName
+        | throwError s!"obligation {obId}: target_symbol {targetName} has no imported module origin"
+      let tMod := env.allImportedModuleNames[tModIdx]!
+      unless genMods.contains tMod do
+        throwError s!"obligation {obId}: target_symbol {targetName} originated in {tMod}, not fresh extraction {genMods}"
+      let used := (propInfo.value?.getD propInfo.type).getUsedConstantsAsSet
+      unless used.contains targetName do
+        throwError s!"obligation {obId}: expected_prop_name {propName} does not reference target_symbol {targetName}"
+    -- Kernel typecheck binding @submitted_theorem : expected_prop_name
+    unless propInfo.levelParams.length == thmInfo.levelParams.length do
+      throwError s!"obligation {obId}: universe arity mismatch between {propName} ({propInfo.levelParams.length}) and {thmName} ({thmInfo.levelParams.length})"
+    let lvls := propInfo.levelParams.map Level.param
+    unless (← Meta.isProp (mkConst propName lvls)) do
+      throwError s!"obligation {obId}: expected_prop_name {propName} is not a closed Prop"
+    let decl : Declaration := Declaration.thmDecl (TheoremVal.mk (ConstantVal.mk checkName propInfo.levelParams (mkConst propName lvls)) (mkConst thmName lvls) [checkName])
+    addDecl decl
+"#,
+    );
+    let needs_totality_helper = manifest.obligations.iter().any(|ob| ob.proves_totality);
+    if needs_totality_helper {
+        driver.push_str(
+            r#"  let checkTotalityObligation (obId : String) (totCheckName nonVacCheckName : Name) (wantMod fnName thmName : Name) (domInfoOpt : Option (Name × Name)) : MetaM Unit := do
+    let env ← getEnv
+    let resName : Name := `Aeneas.Std.Result
+    let okName : Name := `Aeneas.Std.Result.ok
+    let some fnInfo := env.find? fnName
+      | throwError s!"obligation {obId}: totality target {fnName} missing"
+    let some thmInfo := env.find? thmName
+      | throwError s!"obligation {obId}: totality submitted_theorem {thmName} missing"
+    unless fnInfo.levelParams.isEmpty && thmInfo.levelParams.isEmpty do
+      throwError s!"obligation {obId}: polymorphic totality obligations are unsupported"
+    let (goal, nonVacOpt) ← Meta.forallTelescopeReducing fnInfo.type fun xs retTy => do
+      let fnApp := mkAppN (mkConst fnName []) xs
+      let retWhnf ← Meta.whnfD retTy
+      unless retWhnf.isAppOfArity resName 1 do
+        throwError s!"obligation {obId}: target {fnName} return type {retTy} is not Aeneas.Std.Result α"
+      let alpha := retWhnf.appArg!
+      let exBody ← Meta.withLocalDeclD `out alpha fun outVar => do
+        let okApp ← Meta.mkAppOptM okName #[some alpha, some outVar]
+        let eq ← Meta.mkEq fnApp okApp
+        let pred ← Meta.mkLambdaFVars #[outVar] eq
+        Meta.mkAppOptM ``Exists #[some alpha, some pred]
+      match domInfoOpt with
+      | none =>
+        return (← Meta.mkForallFVars xs exBody, none)
+      | some (domName, _witnessThm) =>
+        let some domInfo := env.find? domName
+          | throwError s!"obligation {obId}: domain_pred_name {domName} not found"
+        let some domModIdx := env.getModuleIdxFor? domName
+          | throwError s!"obligation {obId}: domain_pred_name {domName} has no imported module origin"
+        let domMod := env.allImportedModuleNames[domModIdx]!
+        unless domMod == wantMod do
+          throwError s!"obligation {obId}: domain_pred_name {domName} came from {domMod}, expected {wantMod}"
+        if domInfo.isTheorem || domName == thmName then
+          throwError s!"obligation {obId}: domain_pred_name {domName} must be a def/abbrev distinct from submitted_theorem {thmName}"
+        let domApp := mkAppN (mkConst domName (domInfo.levelParams.map Level.param)) xs
+        unless (← Meta.isProp domApp) do
+          throwError s!"obligation {obId}: domain_pred_name {domName} applied to target args is not a Prop"
+        let tot ← Meta.mkForallFVars xs (← mkArrow domApp exBody)
+        let emptyDom ← Meta.mkForallFVars xs (← mkArrow domApp (mkConst ``False []))
+        let nonVac := mkApp (mkConst ``Not []) emptyDom
+        return (tot, some nonVac)
+    let totDecl : Declaration := Declaration.thmDecl
+      (TheoremVal.mk (ConstantVal.mk totCheckName [] goal) (mkConst thmName []) [totCheckName])
+    addDecl totDecl
+    if let some (_, witnessThm) := domInfoOpt then
+      let some wInfo := env.find? witnessThm
+        | throwError s!"obligation {obId}: domain_witness_theorem {witnessThm} not found"
+      unless wInfo.isTheorem && wInfo.levelParams.isEmpty do
+        throwError s!"obligation {obId}: domain_witness_theorem {witnessThm} must be a monomorphic theorem"
+      let wAxioms ← collectAxioms witnessThm
+      for ax in wAxioms do
+        unless allowedAxioms.contains ax do
+          throwError s!"obligation {obId}: domain_witness_theorem {witnessThm} uses disallowed axiom {ax}"
+      let nvGoal := nonVacOpt.get!
+      let nvDecl : Declaration := Declaration.thmDecl
+        (TheoremVal.mk (ConstantVal.mk nonVacCheckName [] nvGoal) (mkConst witnessThm []) [nonVacCheckName])
+      addDecl nvDecl
+"#,
+        );
+    }
+    for (idx, ob) in manifest.obligations.iter().enumerate() {
+        let is_rust = ob.obligation_kind == crate::manifest::ObligationKind::RustImpl;
+        let target_expr = match &ob.target_symbol {
+            Some(sym) => format!("(some `{sym})"),
+            None => "none".to_string(),
+        };
+        let sanitized: String = ob
+            .id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let safe_id = format!("{idx}_{sanitized}");
+        let check_name = format!("__bv_ob_check_{safe_id}");
+        driver.push_str(&format!(
+            "  checkObligation \"{safe_id}\" `{check_name} {is_rust} {target_expr} `{prop_mod} `{prop_name} `{thm_name}\n",
+            prop_mod = ob.expected_prop_module,
+            prop_name = ob.expected_prop_name,
+            thm_name = ob.submitted_theorem,
+        ));
+        if ob.proves_totality {
+            let target_sym = ob.target_symbol.as_deref().unwrap_or("");
+            let dom_expr = match (&ob.domain_pred_name, &ob.domain_witness_theorem) {
+                (Some(dom), Some(wit)) => format!("(some (`{dom}, `{wit}))"),
+                _ => "none".to_string(),
+            };
+            let tot_check = format!("__bv_tot_check_{safe_id}");
+            let nv_check = format!("__bv_nv_check_{safe_id}");
+            driver.push_str(&format!(
+                "  checkTotalityObligation \"{safe_id}\" `{tot_check} `{nv_check} `{prop_mod} `{target_sym} `{thm_name} {dom_expr}\n",
+                prop_mod = ob.expected_prop_module,
+                thm_name = ob.submitted_theorem,
+            ));
+        }
+    }
+    driver.push_str(&format!(
+        "  __BrainVerifyProofIndex.printProofIndex #[{}]\n",
         thm_literals.join(", ")
     ));
     fs::write(work_dir.join("__brain_verify_audit.lean"), driver)?;
@@ -1312,6 +1652,7 @@ fn run_lean_and_audit(
     lean_path_val: &str,
     opts: &ReplayOptions,
     expected_index_bytes: Option<&[u8]>,
+    generated_lean_files: &[String],
 ) -> Result<Option<AuditResult>> {
     if should_auto_compile_proof_index(manifest) {
         require_success(
@@ -1357,7 +1698,14 @@ fn run_lean_and_audit(
             VerifyError::AuditFailed("missing expected_index bytes during replay".into())
         })?;
         let out = require_success(
-            run_engine_audit_driver(manifest, work_dir, lean_path_val, opts, expected)?,
+            run_engine_audit_driver(
+                manifest,
+                work_dir,
+                lean_path_val,
+                opts,
+                expected,
+                generated_lean_files,
+            )?,
             "lean __brain_verify_audit",
         )?;
         let parsed = audit_claims_and_compare(&out.stdout, audit, expected)?;
@@ -1366,6 +1714,7 @@ fn run_lean_and_audit(
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_obligation_digest(
     manifest_sha256: &str,
     source_shas: &BTreeMap<String, String>,
@@ -1373,6 +1722,8 @@ fn compute_obligation_digest(
     axioms_union: &[String],
     proof_index_helper_sha256: Option<&str>,
     expected_index_sha256: Option<&str>,
+    extraction_snapshot_sha256: Option<&str>,
+    verified_obligations: &[VerifiedObligation],
     comparator: Option<&ComparatorReport>,
 ) -> String {
     let payload = serde_json::json!({
@@ -1383,6 +1734,8 @@ fn compute_obligation_digest(
         "axioms_union": axioms_union,
         "proof_index_helper_sha256": proof_index_helper_sha256,
         "expected_index_sha256": expected_index_sha256,
+        "extraction_snapshot_sha256": extraction_snapshot_sha256,
+        "verified_obligations": verified_obligations,
         "comparator_config": comparator.map(|c| (&c.config, c.paranoid)),
     });
     sha256_hex(&serde_json::to_vec(&payload).unwrap_or_default())
@@ -1437,54 +1790,68 @@ pub(crate) fn has_exact_once(haystack: &str, needle: &str) -> bool {
 /// a valid proof/typecheck rejection (`Ok(Some(combined_output))`), inconclusive
 /// infrastructure failure (`Err`), or unexpected success (`Ok(None)`).
 fn is_inconclusive_lean_diagnostic(combined: &str) -> bool {
-    const MARKERS: [&str; 19] = [
+    let lower = combined.to_ascii_lowercase();
+    const MARKERS: [&str; 24] = [
         "(deterministic) timeout",
-        "maxHeartbeats",
+        "maxheartbeats",
         "maximum recursion depth",
         "deep recursion",
         "out of memory",
         "unknown module prefix",
+        "unknown identifier",
+        "lean.unknownidentifier",
+        "unknown constant",
+        "lean.unknownconstant",
+        "unknown namespace",
         "failed to read file",
         "cannot open file",
         "unknown package",
         "bad import",
-        "PANIC",
         "internal exception",
         "no such file or directory",
         "error code:",
         "permission denied",
         "unexpected token",
         "expected token",
+        "expected command",
         "unterminated ",
         "unknown option",
     ];
-    if MARKERS.iter().any(|m| combined.contains(m)) {
+    if MARKERS.iter().any(|m| lower.contains(m)) {
         return true;
     }
-    if combined.contains("object file") && combined.contains("does not exist") {
+    if combined.contains("PANIC at ")
+        || lower.contains("panicked at ")
+        || lower.contains("kernel panic")
+        || lower.contains("internal panic")
+    {
         return true;
     }
-    if combined.to_ascii_lowercase().contains("segmentation fault") {
+    if lower.contains("object file") && lower.contains("does not exist") {
         return true;
     }
-    false
+    lower.contains("segmentation fault")
 }
 
 fn is_affirmative_proof_rejection(combined: &str) -> bool {
-    const PROOF_MARKERS: [&str; 13] = [
+    const PROOF_MARKERS: [&str; 17] = [
         "unsolved goals",
         "type mismatch",
         "Type mismatch",
         "application type mismatch",
         "failed to synthesize",
         "declaration uses 'sorry'",
+        "declaration uses `sorry`",
         "unapproved axiom",
         "expected a theorem, got",
         "omega could not prove",
         "simp made no progress",
+        "`simp` made no progress",
         "no goals to be solved",
         "invalid alternative",
         "is not definitionally equal",
+        "(kernel)",
+        "obligation ",
     ];
     if PROOF_MARKERS.iter().any(|m| combined.contains(m)) {
         return true;
@@ -1496,11 +1863,40 @@ fn is_affirmative_proof_rejection(combined: &str) -> bool {
 /// Classify whether a failed Lean invocation inside a negative-control run is
 /// a valid proof/typecheck rejection (`Ok(Some(combined_output))`), inconclusive
 /// infrastructure failure (`Err`), or unexpected success (`Ok(None)`).
+fn evaluate_negative_module_step(
+    neg_name: &str,
+    module_name: &str,
+    mut_gen_mods: &[String],
+    out: CmdOutcome,
+    expect_substring: Option<&str>,
+) -> Result<Option<String>> {
+    // Generated extraction modules and unchanged ProofIndex helper MUST
+    // compile cleanly so negative-control credit requires handwritten
+    // proof or audit-driver rejection, never broken generated defs.
+    if module_name == "ProofIndex" || mut_gen_mods.iter().any(|m| m == module_name) {
+        require_success(out, &format!("mutant {module_name}")).map_err(|e| {
+            VerifyError::NegativeMismatch {
+                name: neg_name.to_string(),
+                detail: format!(
+                    "generated extraction or helper module {module_name:?} failed to compile before handwritten proofs were checked: {e}"
+                ),
+            }
+        })?;
+        return Ok(None);
+    }
+    classify_negative_lean_outcome(
+        neg_name,
+        &format!("lean {module_name}"),
+        &out,
+        expect_substring,
+    )
+}
+
 pub(crate) fn classify_negative_lean_outcome(
     neg_name: &str,
     step: &str,
     out: &CmdOutcome,
-    expect_substring: Option<&str>,
+    _expect_substring: Option<&str>,
 ) -> Result<Option<String>> {
     if out.timed_out
         || out.pipes_open
@@ -1535,8 +1931,7 @@ pub(crate) fn classify_negative_lean_outcome(
             detail: format!("{step} reported inconclusive Lean resource/import/IO/parser failure:\n{combined}"),
         });
     }
-    let accepted = is_affirmative_proof_rejection(&combined)
-        || expect_substring.is_some_and(|sub| combined.contains(sub));
+    let accepted = is_affirmative_proof_rejection(&combined);
     if !accepted {
         return Err(VerifyError::NegativeMismatch {
             name: neg_name.to_string(),
@@ -1565,13 +1960,83 @@ fn reconstruct_axioms_union(claims: &[ClaimRecord], comparator_axioms: &[String]
     union.into_iter().collect()
 }
 
+fn verify_obligation_spec_binding(
+    ob: &crate::manifest::ObligationSpec,
+    bytes_opt: Option<&[u8]>,
+) -> Result<()> {
+    let ob_id = ob.id.as_str();
+    let Some(sp) = ob.spec_path.as_deref() else {
+        if ob.proves_totality {
+            return Err(VerifyError::InvalidManifest(format!(
+                "obligation {ob_id:?} with proves_totality=true requires spec_path"
+            )));
+        }
+        return Ok(());
+    };
+    let want = ob.spec_sha256.as_deref().ok_or_else(|| {
+        VerifyError::InvalidManifest(format!(
+            "obligation {ob_id:?} with spec_path {sp:?} requires spec_sha256"
+        ))
+    })?;
+    let bytes = bytes_opt.ok_or_else(|| {
+        VerifyError::InvalidManifest(format!(
+            "missing captured spec_path {sp:?} for obligation {ob_id:?}"
+        ))
+    })?;
+    let spec: crate::triage::ProofGoalSpec = serde_json::from_slice(bytes).map_err(|e| {
+        VerifyError::InvalidManifest(format!(
+            "obligation {ob_id:?} spec {sp:?} is not valid ProofGoalSpec JSON: {e}"
+        ))
+    })?;
+    crate::triage::validate_spec(&spec)?;
+    let got = crate::triage::compute_spec_sha256(&spec);
+    if got != want {
+        return Err(VerifyError::InvalidManifest(format!(
+            "obligation {ob_id:?} spec_sha256 mismatch for {sp:?}: expected {want}, computed {got}"
+        )));
+    }
+    if ob.proves_totality {
+        if !spec.guarantees.totality_no_panic {
+            return Err(VerifyError::InvalidManifest(format!(
+                "obligation {ob_id:?} has proves_totality=true but spec {sp:?} has guarantees.totality_no_panic=false"
+            )));
+        }
+        match &spec.domain {
+            crate::triage::DomainSpec::Unrestricted => {
+                if ob.domain_pred_name.is_some() {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "obligation {ob_id:?} declares domain_pred_name for unrestricted spec {sp:?}"
+                    )));
+                }
+            }
+            crate::triage::DomainSpec::Restricted {
+                lean_domain_pred, ..
+            } => {
+                if lean_domain_pred.is_none()
+                    || ob.domain_pred_name != *lean_domain_pred
+                    || ob.domain_witness_theorem.is_none()
+                {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "obligation {ob_id:?} restricted totality requires matching spec.domain.lean_domain_pred, domain_pred_name, and domain_witness_theorem"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Replay a `verify.toml` manifest inside a fresh disposable scratch directory
 /// populated solely from one immutable snapshot of the declared inputs.
+/// Refuses any `repo_root` outside `cfg.trusted_repo_roots` before touching
+/// files or spawning subprocesses.
 pub fn replay_manifest(
     manifest_path: &Path,
     repo_root: &Path,
     opts: &ReplayOptions,
+    cfg: &ProveRsConfig,
 ) -> Result<VerificationReceipt> {
+    let canon_root = validate_trusted_repo_root(repo_root, cfg)?;
     if opts.timeout_secs == 0 {
         return Err(VerifyError::Toolchain(
             "ReplayOptions.timeout_secs must be > 0".into(),
@@ -1583,7 +2048,7 @@ pub fn replay_manifest(
         ));
     }
 
-    let (manifest, snapshot) = capture_snapshot(manifest_path, repo_root)?;
+    let (manifest, snapshot) = capture_snapshot(manifest_path, &canon_root)?;
     let data_dir = resolve_data_dir(opts.data_dir.as_deref())?;
 
     let (charon_bin, aeneas_bin, charon_version, aeneas_version) = if manifest.rust_extract.is_some()
@@ -1664,12 +2129,93 @@ pub fn replay_manifest(
         Vec::new()
     };
 
+    // When totality obligations are declared on a Rust extraction, capture
+    // declaration-level LLBC provenance (canonical repo source file + reachable
+    // implementation closure digest) so `derive_verified_precond_coverage` can
+    // never credit a copied or alternate source file.
+    let mut totality_provenance: BTreeMap<String, crate::rust_ir::TargetImplProvenance> =
+        BTreeMap::new();
+    let extract_effective_features: Vec<String> = manifest
+        .rust_extract
+        .as_ref()
+        .map(|ex| {
+            let mut f = ex.features.clone();
+            f.sort();
+            f.dedup();
+            f
+        })
+        .unwrap_or_default();
+    let has_totality_ob = manifest.obligations.iter().any(|ob| ob.proves_totality);
+    if let (Some(_extract), true) = (&manifest.rust_extract, has_totality_ob) {
+        let crate_name = manifest
+            .effective_crate_name()
+            .ok_or_else(|| VerifyError::InvalidManifest("missing crate_name".into()))?;
+        let llbc_path = work_dir.join(format!("{crate_name}.llbc"));
+        let llbc_bytes = read_bounded_file(&llbc_path, MAX_ARTIFACT_BYTES)?;
+        let llbc_json: serde_json::Value = serde_json::from_slice(&llbc_bytes)?;
+        let tmp_str = work_dir.display().to_string();
+        let pp_out = require_success(
+            run_bounded_command(
+                opts.timeout_secs.min(60),
+                charon_bin.as_deref().unwrap(),
+                &[
+                    "pretty-print".into(),
+                    "--include-safety".into(),
+                    "--hide-storage-statements".into(),
+                    llbc_path.display().to_string(),
+                ],
+                &work_dir,
+                &[("TMPDIR", &tmp_str)],
+                MAX_OUTPUT_BYTES,
+                "charon pretty-print",
+            )?,
+            "charon pretty-print",
+        )?;
+        let real_work_dir = match &manifest.work_subdir {
+            Some(sub) => canon_root.join(sub),
+            None => canon_root.clone(),
+        };
+        for ob in &manifest.obligations {
+            if !ob.proves_totality {
+                continue;
+            }
+            let sym_raw = ob.target_symbol.as_deref().ok_or_else(|| {
+                VerifyError::AuditFailed(format!(
+                    "totality obligation {:?} missing target_symbol",
+                    ob.id
+                ))
+            })?;
+            let norm_sym = sym_raw.replace('.', "::");
+            let rel_sym = norm_sym
+                .strip_prefix(&format!("{crate_name}::"))
+                .unwrap_or(&norm_sym);
+            let prov = crate::rust_ir::compute_llbc_target_provenance(
+                &llbc_json,
+                &pp_out.stdout,
+                &real_work_dir,
+                &canon_root,
+                &crate_name,
+                rel_sym,
+            )
+            .ok_or_else(|| {
+                VerifyError::AuditFailed(format!(
+                    "cannot derive LLBC implementation provenance for totality obligation {:?} ({sym_raw:?})",
+                    ob.id
+                ))
+            })?;
+            totality_provenance.insert(ob.id.clone(), prov);
+        }
+    }
+
+    let extraction_snapshot_sha256 =
+        compute_extraction_snapshot_sha256(&work_dir, &generated_lean_files)?;
     let audit_result = run_lean_and_audit(
         &manifest,
         &work_dir,
         &lp,
         opts,
         snapshot.expected_index_bytes.as_deref(),
+        &generated_lean_files,
     )?;
     let (audit_lean_ver, claims, claim_axioms_union) = match audit_result {
         Some(res) => {
@@ -1761,9 +2307,18 @@ pub fn replay_manifest(
             materialize_snapshot(&snapshot, &manifest, mut_build.path(), &mut_work)?;
 
             let target = mut_build.path().join(&neg.file);
-            let content = fs::read_to_string(&target).map_err(|e| VerifyError::NegativeMismatch {
-                name: neg.name.clone(),
-                detail: format!("cannot read {:?}: {e}", neg.file),
+            let content_bytes =
+                read_bounded_file(&target, MAX_SOURCE_INPUT_BYTES).map_err(|e| {
+                    VerifyError::NegativeMismatch {
+                        name: neg.name.clone(),
+                        detail: format!("cannot read {:?}: {e}", neg.file),
+                    }
+                })?;
+            let content = String::from_utf8(content_bytes).map_err(|e| {
+                VerifyError::NegativeMismatch {
+                    name: neg.name.clone(),
+                    detail: format!("file {:?} is not UTF-8: {e}", neg.file),
+                }
             })?;
             if !has_exact_once(&content, &neg.find) {
                 return Err(VerifyError::NegativeMismatch {
@@ -1782,7 +2337,7 @@ pub fn replay_manifest(
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("rs"));
-            if is_rs {
+            let mut_gen_files = if is_rs {
                 let extract = manifest
                     .rust_extract
                     .as_ref()
@@ -1796,7 +2351,7 @@ pub fn replay_manifest(
                         detail: "missing crate_name".into(),
                     }
                 })?;
-                if let Err(err) = run_rust_extract(
+                match run_rust_extract(
                     extract,
                     &crate_name,
                     &mut_work,
@@ -1804,18 +2359,23 @@ pub fn replay_manifest(
                     aeneas_bin.as_deref().unwrap(),
                     opts.timeout_secs,
                 ) {
-                    return Err(VerifyError::NegativeMismatch {
-                        name: neg.name.clone(),
-                        detail: format!(
-                            "extraction failed before Lean could reject the mutant: {err}"
-                        ),
-                    });
+                    Ok(files) => files,
+                    Err(err) => {
+                        return Err(VerifyError::NegativeMismatch {
+                            name: neg.name.clone(),
+                            detail: format!(
+                                "extraction failed before Lean could reject the mutant: {err}"
+                            ),
+                        });
+                    }
                 }
             } else {
                 for gen_file in &generated_lean_files {
                     fs::copy(work_dir.join(gen_file), mut_work.join(gen_file))?;
                 }
-            }
+                generated_lean_files.clone()
+            };
+            let mut_gen_mods = generated_lean_module_names(&mut_gen_files);
 
             let mut_lp = lean_path(&data_dir, &mut_work)?;
             let mut caught_output: Option<String> = None;
@@ -1848,20 +2408,11 @@ pub fn replay_manifest(
                     opts.timeout_secs,
                     opts.memory_mib,
                 )?;
-                // Unchanged ProofIndex helper failure is always inconclusive, even when explicitly listed.
-                if module.name == "ProofIndex" {
-                    require_success(out, "mutant ProofIndex helper").map_err(|e| {
-                        VerifyError::NegativeMismatch {
-                            name: neg.name.clone(),
-                            detail: format!("unchanged ProofIndex helper failed: {e}"),
-                        }
-                    })?;
-                    continue;
-                }
-                if let Some(output) = classify_negative_lean_outcome(
+                if let Some(output) = evaluate_negative_module_step(
                     &neg.name,
-                    &format!("lean {}", module.name),
-                    &out,
+                    &module.name,
+                    &mut_gen_mods,
+                    out,
                     neg.expect_substring.as_deref(),
                 )? {
                     caught_output = Some(output);
@@ -1882,6 +2433,7 @@ pub fn replay_manifest(
                         &mut_lp,
                         opts,
                         expected,
+                        &generated_lean_files,
                     )?;
                     if let Some(output) = classify_negative_lean_outcome(
                         &neg.name,
@@ -1949,6 +2501,62 @@ pub fn replay_manifest(
         "extracted"
     };
 
+    // Construct verified_obligations EXCLUSIVELY after the engine audit driver
+    // executed and matched expected_index (never when [audit] is omitted).
+    let verified_obligations: Vec<VerifiedObligation> = if manifest.audit.is_some() && !claims.is_empty() {
+        manifest
+            .obligations
+            .iter()
+            .map(|ob| {
+                let prop_sha = snapshot
+                    .source_shas
+                    .get(&format!(
+                        "{}{}.lean",
+                        manifest
+                            .work_subdir
+                            .as_ref()
+                            .map(|s| format!("{}/", s.display()))
+                            .unwrap_or_default(),
+                        ob.expected_prop_module
+                    ))
+                    .cloned()
+                    .unwrap_or_default();
+                let spec_path = ob
+                    .spec_path
+                    .as_deref()
+                    .and_then(|p| validate_rel_path(p, "obligations.spec_path").ok());
+                let (eff_feats, decl_src, impl_dig) = if ob.proves_totality {
+                    let prov = totality_provenance.get(&ob.id);
+                    (
+                        extract_effective_features.clone(),
+                        prov.map(|p| p.decl_source_file.clone()),
+                        prov.map(|p| p.impl_digest.clone()),
+                    )
+                } else {
+                    (Vec::new(), None, None)
+                };
+                VerifiedObligation {
+                    id: ob.id.clone(),
+                    obligation_kind: ob.obligation_kind,
+                    target_symbol: ob.target_symbol.clone(),
+                    spec_path,
+                    spec_sha256: ob.spec_sha256.clone(),
+                    totality_verified: ob.proves_totality,
+                    domain_pred_name: ob.domain_pred_name.clone(),
+                    effective_features: eff_feats,
+                    decl_source_file: decl_src,
+                    impl_digest: impl_dig,
+                    expected_prop_module: ob.expected_prop_module.clone(),
+                    expected_prop_name: ob.expected_prop_name.clone(),
+                    expected_prop_sha256: prop_sha,
+                    submitted_theorem: ob.submitted_theorem.clone(),
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let obligation_digest = compute_obligation_digest(
         &snapshot.manifest_sha256,
         &snapshot.source_shas,
@@ -1956,6 +2564,8 @@ pub fn replay_manifest(
         &axioms_union,
         proof_index_helper_sha256.as_deref(),
         expected_index_sha256.as_deref(),
+        extraction_snapshot_sha256.as_deref(),
+        &verified_obligations,
         comparator_report.as_ref(),
     );
 
@@ -1973,6 +2583,8 @@ pub fn replay_manifest(
         },
         proof_index_helper_sha256,
         expected_index_sha256,
+        extraction_snapshot_sha256,
+        verified_obligations,
         obligation_digest,
         claims,
         axioms_union,
@@ -2137,6 +2749,85 @@ pub fn check_receipt_freshness_on_disk(
             }
         }
 
+        // Reconcile verified_obligations binding against live manifest@2 and claims.
+        let claim_theorems: BTreeSet<&str> = receipt
+            .claims
+            .iter()
+            .map(|c| c.theorem.as_str())
+            .collect();
+        let ob_theorems: BTreeSet<&str> = receipt
+            .verified_obligations
+            .iter()
+            .map(|o| o.submitted_theorem.as_str())
+            .collect();
+        if receipt.verified_obligations.is_empty() != m.audit.is_none()
+            || receipt.verified_obligations.len() != m.obligations.len()
+            || claim_theorems != ob_theorems
+        {
+            bindings_ok = false;
+        } else {
+            let prefix = m
+                .work_subdir
+                .as_ref()
+                .map(|s| format!("{}/", s.display()))
+                .unwrap_or_default();
+            for (rec_ob, disk_ob) in receipt.verified_obligations.iter().zip(m.obligations.iter()) {
+                let want_prop_sha = receipt
+                    .source_shas
+                    .get(&format!("{prefix}{}.lean", disk_ob.expected_prop_module))
+                    .cloned()
+                    .unwrap_or_default();
+                let disk_spec_path = disk_ob
+                    .spec_path
+                    .as_deref()
+                    .and_then(|p| validate_rel_path(p, "obligations.spec_path").ok());
+                let spec_ok = match &disk_spec_path {
+                    Some(norm) => verify_obligation_spec_binding(
+                        disk_ob,
+                        live_bytes_by_path.get(norm).map(Vec::as_slice),
+                    )
+                    .is_ok(),
+                    None => !disk_ob.proves_totality,
+                };
+                let want_feats: Vec<String> = if disk_ob.proves_totality {
+                    let mut f = m
+                        .rust_extract
+                        .as_ref()
+                        .map(|ex| ex.features.clone())
+                        .unwrap_or_default();
+                    f.sort();
+                    f.dedup();
+                    f
+                } else {
+                    Vec::new()
+                };
+                let prov_ok = if disk_ob.proves_totality {
+                    rec_ob.decl_source_file.is_some()
+                        && rec_ob.impl_digest.is_some()
+                        && rec_ob.effective_features == want_feats
+                } else {
+                    rec_ob.effective_features.is_empty()
+                };
+                if !spec_ok
+                    || !prov_ok
+                    || rec_ob.id != disk_ob.id
+                    || rec_ob.obligation_kind != disk_ob.obligation_kind
+                    || rec_ob.target_symbol != disk_ob.target_symbol
+                    || rec_ob.spec_path != disk_spec_path
+                    || rec_ob.spec_sha256 != disk_ob.spec_sha256
+                    || rec_ob.totality_verified != disk_ob.proves_totality
+                    || rec_ob.domain_pred_name != disk_ob.domain_pred_name
+                    || rec_ob.expected_prop_module != disk_ob.expected_prop_module
+                    || rec_ob.expected_prop_name != disk_ob.expected_prop_name
+                    || rec_ob.expected_prop_sha256 != want_prop_sha
+                    || rec_ob.submitted_theorem != disk_ob.submitted_theorem
+                {
+                    bindings_ok = false;
+                    break;
+                }
+            }
+        }
+
         // Reconstruct expected axioms_union consistently: audited claims use
         // audit.allowed_axioms, comparator uses permitted_axioms (both subsets
         // of STANDARD_AXIOMS), and axioms_union equals their exact union.
@@ -2153,6 +2844,8 @@ pub fn check_receipt_freshness_on_disk(
         &receipt.axioms_union,
         receipt.proof_index_helper_sha256.as_deref(),
         receipt.expected_index_sha256.as_deref(),
+        receipt.extraction_snapshot_sha256.as_deref(),
+        &receipt.verified_obligations,
         receipt.comparator.as_ref(),
     );
     let expected_receipt_sha = compute_receipt_sha256(receipt);
@@ -2318,14 +3011,102 @@ mod tests {
             None
         )
         .is_err());
+        // expect_substring alone MUST NOT substitute for an affirmative proof rejection.
         assert!(classify_negative_lean_outcome(
             "m",
             "lean M",
             &mk(false, 1, false, false, false, "M.lean:1:0: error: custom domain rejection"),
             Some("custom domain rejection")
         )
+        .is_err());
+        assert!(classify_negative_lean_outcome(
+            "m",
+            "lean M",
+            &mk(false, 1, false, false, false, "M.lean:1:0: error: unknown identifier 'foo'"),
+            None
+        )
+        .is_err());
+        // Real Lean 4.36 mixed diagnostic: declaration failure MUST beat cascading tactic failure.
+        assert!(classify_negative_lean_outcome(
+            "m",
+            "lean M",
+            &mk(
+                false,
+                1,
+                false,
+                false,
+                false,
+                "<stdin>:1:23: error(lean.unknownIdentifier): Unknown identifier `missingName`\n<stdin>:2:32: error: Tactic `rfl` failed: The left-hand side\n  1\nis not definitionally equal to the right-hand side\n  2\n"
+            ),
+            None
+        )
+        .is_err());
+        // Specific runtime panic signature IS inconclusive, while identifier `noPanic` is a valid tactic rejection.
+        assert!(classify_negative_lean_outcome(
+            "m",
+            "lean M",
+            &mk(false, 1, false, false, false, "PANIC at Lean.Meta.whnf src/Lean/Meta/WHNF.lean:10:0"),
+            None
+        )
+        .is_err());
+        assert!(classify_negative_lean_outcome(
+            "m",
+            "lean M",
+            &mk(
+                false,
+                1,
+                false,
+                false,
+                false,
+                "Proof.lean:3:2: error: Tactic `rfl` failed: The left-hand side\n  noPanic\nis not definitionally equal to the right-hand side\n  0\n⊢ noPanic = 0\n"
+            ),
+            None
+        )
         .unwrap()
         .is_some());
+        assert!(classify_negative_lean_outcome(
+            "m",
+            "lean M",
+            &mk(false, 1, false, false, false, "M.lean:1:0: error: type mismatch: custom domain rejection"),
+            Some("custom domain rejection")
+        )
+        .unwrap()
+        .is_some());
+    }
+
+    #[test]
+    fn negative_control_rejects_generated_module_compile_failure() {
+        let mk_err = || CmdOutcome {
+            success: false,
+            exit_code: 1,
+            timed_out: false,
+            killed_by_signal: false,
+            stdout: "Kernels.lean:3:2: error: Type mismatch\n  Nat\nhas type\n  Type".into(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            pipes_open: false,
+        };
+        let mut_gen_mods = vec!["Kernels".to_string()];
+        let err = evaluate_negative_module_step(
+            "mut_bad_gen",
+            "Kernels",
+            &mut_gen_mods,
+            mk_err(),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, VerifyError::NegativeMismatch { .. }), "{err:?}");
+
+        let ok = evaluate_negative_module_step(
+            "mut_bad_gen",
+            "DecideVerify",
+            &mut_gen_mods,
+            mk_err(),
+            None,
+        )
+        .unwrap();
+        assert!(ok.is_some());
     }
 
     #[test]
@@ -2361,7 +3142,7 @@ mod tests {
     #[test]
     fn capture_snapshot_reads_each_unique_path_exactly_once() {
         let manifest_toml = br#"
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "single-read"
 toolchain_file = "lean-toolchain"
 copy_sources = ["lean-toolchain", "comp/lakefile.toml", "comp/lake-manifest.json", "comp/config.json"]
@@ -2467,7 +3248,7 @@ config = "comp/config.json"
         fs::write(repo.path().join("k.rs"), "pub fn k() -> u32 { 1 }\n").unwrap();
         fs::write(
             repo.path().join("verify.toml"),
-            "schema = \"brain-verify/manifest@1\"\nname = \"snap\"\ncopy_sources = [\"k.rs\"]\n[rust_extract]\nentry = \"k.rs\"\n",
+            "schema = \"brain-verify/manifest@2\"\nname = \"snap\"\ncopy_sources = [\"k.rs\"]\n[rust_extract]\nentry = \"k.rs\"\n",
         )
         .unwrap();
         let (manifest, snap) = capture_snapshot(&repo.path().join("verify.toml"), repo.path()).unwrap();

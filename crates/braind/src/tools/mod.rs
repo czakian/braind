@@ -6,37 +6,28 @@
 
 mod attach;
 mod bus;
-mod decide;
 mod descriptors;
 mod exact;
 mod learn;
 mod plan;
 mod think;
-mod verify;
 
 pub(crate) use learn::{build_chunk_rows, chunk_body, embed_chunks};
-pub use verify::{proof_evidence_refs, validate_manifest_arg};
 
 /// Server-level MCP instructions returned from `initialize` on both HTTP
-/// `/mcp` and `braind shim`, covering memory hygiene, `decide` caveats,
-/// and the `verify` proving loop.
+/// `/mcp` and `braind shim`, covering memory hygiene and pointers to the
+/// standalone `braind-decide` and `braind-prove-rs` MCP servers.
 pub const MCP_SERVER_INSTRUCTIONS: &str = "\
-Braind provides shared durable memory, closed-set decision-model calls (`decide`), and Lean 4/Aeneas verification (`verify`).
+Braind provides shared durable memory, exact state, and event-bus coordination (`attach`, `detach`, `discover`, `delete`, `think`, `learn`, `relearn`, `forget`, `plan`, `state`, `query`, `bus`).
 
-Memory loop: call `discover`/`think` before starting work; only main sessions call `attach` (sub-agents pass explicit `brain`/`brains` args). Ground `learn`/`relearn` records with resolving evidence (`file`, `command`, `url`, `record`, or `proof`). Use `plan`/`state`/`query` for exact state and `bus` for notifications.
+Memory loop: call `discover`/`think` before starting work; only main sessions call `attach` (sub-agents pass explicit `brain`/`brains` args). Ground `learn`/`relearn` records with resolving evidence (`file`, `command`, `url`, `record`, or `proof` — e.g. `evidence: [{type: \"proof\", ref: \"<rel-manifest.toml>#<Theorem>@<sha>\"}]`). Use `plan`/`state`/`query` for exact state and `bus` for notifications.
 
-`decide` caveats (stateless): single `profile` returns `answers[qid]`; `profiles` (e.g. `[\"gemini\", \"openai\"]`) compares models and returns `results[profile].answers[qid]`, `comparisons[qid]`, and `summary`. Outputs are probabilistic closed-set estimates — not proofs or ground truth. Treat low confidence or cross-model divergence as signals to escalate or inspect code directly. Live calls need an API key (`~/.braind/gemini_api_key`/`GEMINI_API_KEY` or `~/.braind/openai_api_key`/`OPENAI_API_KEY`) or a local `openai_compat` model and consume quota/spend; `profile: \"fixture\"` is deterministic offline test data only.
+Decision models and Rust verification live in standalone daemon-free MCP servers: use `braind-decide` for closed-set boolean/choice/rubric questions, `braind-prove-rs` for out-of-band Rust IR inspection, `VERIFY_RUBRIC_V2` triage, Kani vacuity checks, clean-room Lean 4/Aeneas replay (which returns `proof_evidence_refs` for `learn`/`relearn`), and receipt freshness, and `lean4` (`lean-beam-mcp`) for interactive Lean tactic stepping.";
 
-`verify` proving loop: (1) `status` checks local Lean 4/Lake/Charon/Aeneas; (2) `triage` runs `VERIFY_RUBRIC_V1` (single `profile` -> `action`; `profiles` -> `receipts[profile]`, `consensus_action`, `unanimous_action`, optional `pair_consensus` for two profiles) — advisory routing only, never a proof: missing evidence or low confidence escalates, while divergent non-escalating routes choose the stronger route in `consensus_action`, so inspect `unanimous_action` and `pair_consensus` to detect disagreement and escalate/review manually; (3) `replay` runs `verify.toml` + negative-control mutants in a disposable scratch dir (commit `verify.toml`, `lean-toolchain`, handwritten `.lean`, `index.json`, and mutants; never `.llbc`/Aeneas `.lean`/`.olean`) and returns `proof_evidence_refs` for `learn`/`relearn` (`evidence: [{type: \"proof\", ref: \"<rel-manifest.toml>#<Theorem>@<sha>\"}]`); (4) `freshness` checks a proof receipt (not triage receipts) against live files. Proofs cover only the stated Lean theorems/extracted kernel under standard axioms — inspect `index.json`, opaque calls, I/O boundaries, and fixed-point/quantization bounds separately. `status`, `replay`, and `freshness` refuse when `[grpc] allow_remote = true`.";
-
-/// Enforce local-only verb policy before gRPC durable receipt lookup so
-/// toggling `[grpc] allow_remote` cannot replay stale successes or refusals.
+/// Enforce local-only verb policy before gRPC durable receipt lookup.
 #[cfg(feature = "grpc")]
-pub(crate) fn check_remote_policy(state: &AppState, name: &str, args: &Value) -> Option<String> {
-    match name {
-        "verify" => verify::check_remote_policy(state, args),
-        _ => None,
-    }
+pub(crate) fn check_remote_policy(_state: &AppState, _name: &str, _args: &Value) -> Option<String> {
+    None
 }
 
 use std::future::Future;
@@ -551,8 +542,6 @@ pub fn registry() -> Vec<Tool> {
     tools.extend(plan::tools());
     tools.extend(exact::tools());
     tools.extend(bus::tools());
-    tools.extend(decide::tools());
-    tools.extend(verify::tools());
     tools
 }
 
@@ -646,8 +635,6 @@ fn is_mutating(name: &str, args: &Value) -> bool {
             args.get("op").and_then(Value::as_str),
             Some("publish" | "delegate" | "resolve" | "pin" | "ack" | "read_ack")
         ),
-        "verify" => verify::is_mutating(args),
-        "decide" => false,
         _ => matches!(
             name,
             "learn" | "relearn" | "forget" | "plan" | "state" | "attach" | "detach" | "delete"
@@ -681,7 +668,7 @@ mod tests {
             names,
             [
                 "attach", "detach", "discover", "delete", "think", "learn", "relearn", "forget",
-                "plan", "state", "query", "bus", "decide", "verify"
+                "plan", "state", "query", "bus"
             ]
         );
         for t in &tools {
@@ -1085,7 +1072,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 14, "ref style lists every verb: {names:?}");
+        assert_eq!(names.len(), 12, "ref style lists every verb: {names:?}");
     }
 
     // M2 integration: every verb stays reachable while either list
@@ -1097,7 +1084,7 @@ mod tests {
 
         for style in [SchemaStyle::Inline, SchemaStyle::Ref] {
             let listed = schemas_with_style(style);
-            assert_eq!(listed.as_array().unwrap().len(), 14, "{style:?}");
+            assert_eq!(listed.as_array().unwrap().len(), 12, "{style:?}");
 
             let home = tempfile::tempdir().unwrap();
             let embedder = Arc::new(HashEmbedder::new(64));

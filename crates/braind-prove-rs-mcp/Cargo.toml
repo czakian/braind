@@ -1,0 +1,22 @@
+[package]
+name = "braind-prove-rs-mcp"
+description = "Standalone daemon-free stdio MCP server for Rust spec-driven IR inspection, VERIFY_RUBRIC_V2 triage, and clean-room Lean 4/Aeneas replay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "braind-prove-rs"
+path = "src/main.rs"
+
+[dependencies]
+brain-core.workspace = true
+brain-decide.workspace = true
+brain-verify.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-std", "io-util"] }
+toml.workspace = true

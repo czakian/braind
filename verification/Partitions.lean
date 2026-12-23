@@ -27,8 +27,12 @@ private theorem localRank (brain : R → Nat) (rows : List R) (limit : Nat)
 -- Truncating each partition and merging preserves the entire ordered
 -- prefix, including ties and the lookahead row. The merge is expressed
 -- as a restriction of a fixed order, so it cannot re-score survivors.
-theorem mergePrefix (brain : R → Nat) (rows : List R) (limit : Nat) :
-    (rows.filter (retained brain limit rows)).take limit = rows.take limit := by
+abbrev mergePrefixProp : Prop :=
+  ∀ {R : Type} [DecidableEq R] (brain : R → Nat) (rows : List R) (limit : Nat),
+    (rows.filter (retained brain limit rows)).take limit = rows.take limit
+
+theorem mergePrefix : mergePrefixProp := by
+  intro R inst brain rows limit
   let keep := retained brain limit rows
   have all : (rows.take limit).filter keep = rows.take limit := by
     apply List.filter_eq_self.mpr
@@ -46,11 +50,15 @@ theorem mergePrefix (brain : R → Nat) (rows : List R) (limit : Nat) :
 
 -- Compose the machine arithmetic with the unbounded list theorem.
 -- Rows have valid pointers and the order is stable during the read.
-theorem exactPage (brain : R → Nat) (rows : List R) (off size : Usize)
-    (fits : rows.length ≤ Usize.max) :
+abbrev exactPageProp : Prop :=
+  ∀ {R : Type} [DecidableEq R] (brain : R → Nat) (rows : List R) (off size : Usize),
+    rows.length ≤ Usize.max →
     page.reach off size ⦃ limit =>
       ((rows.filter (retained brain limit.val rows)).take limit.val).drop off.val =
-      (rows.take (off.val + max size.val 1 + 1)).drop off.val ⦄ := by
+      (rows.take (off.val + max size.val 1 + 1)).drop off.val ⦄
+
+theorem exactPage : exactPageProp := by
+  intro R inst brain rows off size fits
   apply WP.spec_mono (pageLimit off size)
   intro limit h
   rw [mergePrefix, h]
@@ -63,10 +71,12 @@ theorem exactPage (brain : R → Nat) (rows : List R) (off size : Usize)
 
 -- The order hypothesis matters. With K=1 an item dropped by dense
 -- distance can win on MaxSim. Both values here are raw token scores.
-theorem densePruningCanLoseWinner :
-    let denseOrder := [(0, 1), (1, 9)]
-    let rerank := fun xs : List (Nat × Nat) => xs.map Prod.snd |>.foldl max 0
-    rerank (denseOrder.take 1) < rerank denseOrder := by decide
+abbrev densePruningCanLoseWinnerProp : Prop :=
+  let denseOrder := [(0, 1), (1, 9)]
+  let rerank := fun xs : List (Nat × Nat) => xs.map Prod.snd |>.foldl max 0
+  rerank (denseOrder.take 1) < rerank denseOrder
+
+theorem densePruningCanLoseWinner : densePruningCanLoseWinnerProp := by decide
 
 #print axioms densePruningCanLoseWinner
 

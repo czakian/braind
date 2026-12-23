@@ -15,9 +15,13 @@ def decision (skip : Int → Bool) (last seq : Int) :
   | .Err gap => last < gap.val ∧ gap.val < seq ∧ skip gap.val = false ∧
       cleared skip last gap.val
 
-theorem firstGap {S : Type} (api : ack.Skips S) (s : S) (skip : Int → Bool)
-    (lookup : ∀ k : I64, api.contains_slot s k = .ok (skip k.val)) (last seq : I64) :
-    ack.advance api s last seq ⦃ decision skip last.val seq.val ⦄ := by
+abbrev firstGapProp : Prop :=
+  ∀ {S : Type} (api : ack.Skips S) (s : S) (skip : Int → Bool)
+    (_lookup : ∀ k : I64, api.contains_slot s k = .ok (skip k.val)) (last seq : I64),
+    ack.advance api s last seq ⦃ decision skip last.val seq.val ⦄
+
+theorem firstGap : firstGapProp := by
+  intro S api s skip lookup last seq
   unfold ack.advance
   split
   · rename_i h
@@ -69,8 +73,12 @@ private theorem sat (x y : Usize) :
     have p : 0 < 2 ^ UScalarTy.Usize.numBits := by simp
     omega
 
-theorem pageLimit (off size : Usize) :
-    page.reach off size ⦃ r => r.val = min Usize.max (off.val + max size.val 1 + 1) ⦄ := by
+abbrev pageLimitProp : Prop :=
+  ∀ (off size : Usize),
+    page.reach off size ⦃ r => r.val = min Usize.max (off.val + max size.val 1 + 1) ⦄
+
+theorem pageLimit : pageLimitProp := by
+  intro off size
   unfold page.reach
   split
   · subst size

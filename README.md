@@ -44,13 +44,15 @@ The v1 design ([docs/DESIGN-v1.md](docs/DESIGN-v1.md)), revised 2026-09-07:
   SQL rows (never inlined; `view` descriptors say what a table holds and how
   to ask it, and the daemon backfills the live answer). Bridges (§9) are the
   device-driver seam to each source; three ship (corpus, row, view).
-- **Ten user-facing skills** — `/create-brain`, `/create-skill`, `/attach`,
+- **Eleven user-facing skills** — `/create-brain`, `/create-skill`, `/attach`,
   `/detach`, `/learn`, `/relearn`, `/forget`, `/discover`, `/scheme`,
-  `/decide` — over **14 MCP/gRPC wire verbs** (`attach`, `detach`, `discover`,
-  `delete`, `think`, `learn`, `relearn`, `forget`, `plan`, `state`, `query`,
-  `bus`, `decide`, `verify`), plus standalone local CLI subcommands
-  `braind decide` and `braind verify`; skill procedures live as records in
-  `skills/braind` and improve the way every other skill does. Brain names are
+  `/decide`, `/prove-rs` — over **12 `brains` MCP/gRPC wire verbs** (`attach`,
+  `detach`, `discover`, `delete`, `think`, `learn`, `relearn`, `forget`,
+  `plan`, `state`, `query`, `bus`), plus standalone daemon-free MCP servers
+  `braind-decide` (`decide`) and `braind-prove-rs` (`status`, `inspect_ir`,
+  `triage`, `check_spec`, `replay`, `freshness`), `lean4` (`lean-beam-mcp`),
+  and local CLI subcommands `braind decide` / `braind verify`; skill procedures
+  live as records in `skills/braind` and improve the way every other skill does. Brain names are
   hierarchical paths (`plan/foo`, `skills/rust`) with an origin prefix reserved
   for cross-host sharing.
 
@@ -88,8 +90,8 @@ The v1 design ([docs/DESIGN-v1.md](docs/DESIGN-v1.md)), revised 2026-09-07:
 | Encoders: **bge-m3 dense + answerai-colbert MaxSim on candle** (CUDA or CPU), pinned revisions; one geometry only (`brain-embed`, `--features candle[,cuda]`) | ✅ |
 | Retrieval: two-stage think (dense → MaxSim → score blend), envelopes + token budgets + cursor paging, expand, focus reports | ✅ |
 | Eval harness: graded query set over the seed corpora, nDCG/recall/MRR, `--gate` floor, frozen-fixture mode, decision/triage suite (`--decide-gate`, opt-in `--live-decide`) (`cargo run -p brain-evals`) | ✅ |
-| Closed-set decision models (`brain-decide`): 10 typed `InputBlock`s (incl. native `json`/`input_json`), `boolean`/`choice`/`rubric` answers, `StructuredXml` default (`-16.5%` tokens vs `CanonicalJson`), `gemini` (`gemini-decision-2`), `openai` (`gpt-6-luna`, `/v1/decisions`), `openai_compat`, and `fixture` profiles, multi-model `profiles` side-by-side compare (`results[profile].answers[qid]`), free-tier `BudgetGuard` ([docs/DECIDE-CALIBRATION.md](docs/DECIDE-CALIBRATION.md)) | ✅ |
-| Verification triage & replay (`brain-verify`): `VERIFY_RUBRIC_V1` triage, disposable Charon→Aeneas→Lean 4.36 replay, `ProofIndex` audit, negative-control mutants, SHA-256 freshness receipts, `EvidenceType::Proof`, opt-in `verifications` collection | ✅ |
+| Closed-set decision models (`brain-decide`): 10 typed `InputBlock`s (incl. native `json`/`input_json`), `boolean`/`choice`/`rubric` answers, `StructuredXml` default (`-16.5%` tokens vs `CanonicalJson`), `gemini` (`gemini-decision-2`), `openai` (`gpt-6-luna`, `/v1/decisions`), `openai_compat`, and `fixture` profiles, multi-model `profiles` side-by-side compare (`results[profile].answers[qid]`), unthrottled by default (optional `BudgetGuard` caps) ([docs/DECIDE-CALIBRATION.md](docs/DECIDE-CALIBRATION.md)) | ✅ |
+| Verification triage & replay (`brain-verify` + `braind-prove-rs`): out-of-band Rust IR inspection (Charon LLBC, `-O0` MIR, `-O2` LLVM-IR, Clippy), atomic positive-polarity `VERIFY_RUBRIC_V2` triage, Kani vacuity check, disposable Charon→Aeneas→Lean 4.36 replay (`brain-verify/manifest@2`), `ProofIndex` audit, negative-control mutants, SHA-256 freshness receipts, `EvidenceType::Proof` | ✅ |
 | Seed corpora: skill playbooks + starter personas (`skills/`, `personas/`) | ✅ |
 | Claude Code plugin content: command stubs, braind-agent definition, dev-tooling hooks ([clients/claude-code/](clients/claude-code/)) | ✅ |
 | Muse client: the ten skills + aliases, serena skill, braind-agent overlay, dev hooks; `brains` + `serena` MCP auto-registered by `install.sh` ([clients/muse/](clients/muse/)) | ✅ |
@@ -114,29 +116,32 @@ candle: `cargo test -p brain-embed --features candle -- --ignored --test-threads
 frozen offline retrieval floor plus the navigation, routing, and decision/triage suites;
 run live probes separately without `--fixtures`:
 `cargo run -p brain-evals -- --live-decide --decide-gate 0.90`
-under `BudgetLimits { max_total_tokens: 17_999 }`; `--fixtures` refuses `--live-decide`) · crates: `brain-core`
+(unthrottled locally; upstream account spend caps apply; `--fixtures` refuses `--live-decide`) · crates: `brain-core`
 (record model including `EvidenceType::Proof`, chunker, names, pointers), `brain-decide`
-(typed closed-set decisions, providers, `BudgetGuard`), `brain-embed` (encoders +
+(typed closed-set decisions, providers, optional `BudgetGuard`), `brain-embed` (encoders +
 the f16 codec), `brain-store` (partitions + catalog), `brain-search`
 (the think pipeline: pool, rerank, blend, typed envelopes), `brain-verify`
 (verification triage, disposable replay, proof auditing, freshness), `braind`
-(the daemon exposing 14 MCP/gRPC wire verbs including `decide` and `verify`, plus standalone local CLI subcommands `braind decide` and `braind verify`), `brain-evals` (eval harness).
+(the daemon exposing 12 MCP/gRPC memory/ledger/bus verbs, plus standalone local CLI subcommands `braind decide` and `braind verify`), `braind-decide-mcp` (standalone stdio `braind-decide` server), `braind-prove-rs-mcp` (standalone stdio `braind-prove-rs` server), `brain-evals` (eval harness).
 
-Configure decision providers and local verification in `~/.braind/config.toml`
-(unknown keys refuse loudly). Pass `profile` (`"gemini"` or `"openai"`) for a
-single model, or `profiles: ["gemini", "openai"]` (`--profiles gemini,openai`
-on CLI) to submit the same inputs to both models side-by-side (`preflight` runs
-across every model before any API call). Live `decide` and `verify { op: "triage" }`
-calls require **either** an API key (`~/.braind/gemini_api_key` `chmod 600` /
-`GEMINI_API_KEY` for `gemini` / `gemini-decision-2`; `~/.braind/openai_api_key`
-`chmod 600` / `OPENAI_API_KEY` for `openai` / `gpt-6-luna` on `/v1/decisions` —
-**never** commit keys to this repo) **or** a local/self-hosted `openai_compat`
-decision model. `profile = "fixture"` is deterministic offline test data only,
-not real inference:
+Configure decision providers in `~/.braind/config.toml` and verification
+trust roots in `~/.braind/prove-rs.toml` (`0600`, unknown keys refuse loudly).
+Pass `profile` (`"gemini"` or `"openai"`) for a single model, or
+`profiles: ["gemini", "openai"]` (`--profiles gemini,openai` on CLI) to submit
+the same inputs to both models side-by-side (`preflight` runs across every
+model before any API call). Live **`decide`** calls require **either** an API
+key (`~/.braind/gemini_api_key` `chmod 600` / `GEMINI_API_KEY` for `gemini` /
+`gemini-decision-2`; `~/.braind/openai_api_key` `chmod 600` / `OPENAI_API_KEY`
+for `openai` / `gpt-6-luna` on `/v1/decisions` — **never** commit keys to this
+repo) **or** a local/self-hosted `openai_compat` decision model. Live
+**`triage`** (`braind-prove-rs.triage` / `braind verify triage`) requires a
+`zero_output_tokens == true` profile (`gemini` or `openai` `/v1/decisions`
+only; local `openai_compat` is rejected at preflight). `profile = "fixture"`
+is deterministic offline test data only, not real inference:
 
 ```toml
 [decide]
-default = "gemini" # or "openai" / "local" / a named profile under [decide.providers.*]
+default = "gemini" # or "openai" / "local" (decide only) / a named profile under [decide.providers.*]
 
 # Optional OpenAI Decisions override (defaults to gpt-6-luna at https://api.openai.com/v1/decisions):
 # [decide.providers.openai]
@@ -144,27 +149,24 @@ default = "gemini" # or "openai" / "local" / a named profile under [decide.provi
 # model = "gpt-6-luna"
 # prompt_cache_key = "braind-v1"
 
-# Optional local/self-hosted OpenAI-compatible decision model (no cloud key needed):
+# Optional local/self-hosted OpenAI-compatible decision model (for braind-decide only):
 # [decide.providers.local]
 # kind = "openai_compat"
 # endpoint = "http://127.0.0.1:8000/v1/chat/completions"
 # model = "<local-model-name>"
-
-[verify]
-max_concurrent_replays = 1
-replay_timeout_secs = 180
-memory_mib = 4200
-# data_dir = "/path/to/lean4" # optional override
 ```
 
-Proof workflow: commit `verify.toml`, `lean-toolchain`, handwritten `.lean`,
-`index.json`, and negative-control mutants alongside code (never `.llbc`,
-Aeneas `.lean`, or `.olean`). Triage with `brains.verify { op: "triage", bundle }` (or standalone `braind verify triage --bundle <file.json|->`),
-replay with `brains.verify { op: "replay", repo_root, manifest: "verification/verify.toml" }`
-(or standalone `braind verify replay verification/verify.toml` from this repo root), cite
-the resulting `proof_evidence_refs` as `EvidenceType::Proof`
+Proof workflow: commit `verify.toml` (`brain-verify/manifest@2`),
+`lean-toolchain`, handwritten `.lean`, `index.json`, and negative-control
+mutants alongside code (never `.llbc`, Aeneas `.lean`, or `.olean`). Add
+trusted repo roots to `~/.braind/prove-rs.toml` (`trusted_repo_roots = []`
+fails closed), triage with `braind-prove-rs.triage` (or standalone
+`braind verify triage --bundle <file.json|->`), replay with
+`braind-prove-rs.replay` (`repo_root`, `manifest_path: "verification/verify.toml"`)
+(or standalone `braind verify replay verification/verify.toml` from this repo
+root), cite the resulting `proof_evidence_refs` as `EvidenceType::Proof`
 (`<rel-manifest.toml>#<Theorem>@<hex>`, ≥ 6 hex digits) in `learn`/`relearn`,
-and re-check drift with `brains.verify { op: "freshness", repo_root, receipt }`
+and re-check drift with `braind-prove-rs.freshness` (`repo_root`, `receipt`)
 (or standalone `braind verify freshness --receipt <file.json|->`).
 Note the daemon vs standalone CLI boundary: `[grpc] allow_remote = true` refusal
 on `status`/`replay`/`freshness` and opt-in `brain`/`key` cataloguing into the

@@ -28,6 +28,10 @@ fi
 exit 0
 EOF
 chmod +x "$SCRATCH/target/release/braind"
+for b in braind-decide braind-prove-rs; do
+  printf '#!/bin/sh\nexit 0\n' >"$SCRATCH/target/release/$b"
+  chmod +x "$SCRATCH/target/release/$b"
+done
 
 make_stubs() {
   local s="$1" log="$2"
@@ -96,13 +100,23 @@ rc="$(PATH="$S1:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOM
   "$INSTALL" --home "$BH1" --prefix "$P1" --port 28999 >"$H1.out" 2>&1; echo $?)"
 check "fresh 4-harness: exit 0" "$rc" 0
 has "fresh 4-harness: claude brains" "claude mcp add -s user brains -e BRAIND_HOME=$BH1 -- $P1/bin/braind shim --harness claude" "$L1"
+has "fresh 4-harness: claude braind-decide" "claude mcp add -s user braind-decide -e BRAIND_HOME=$BH1 -- $P1/bin/braind-decide" "$L1"
+has "fresh 4-harness: claude braind-prove-rs" "claude mcp add -s user braind-prove-rs -e BRAIND_HOME=$BH1 -- $P1/bin/braind-prove-rs" "$L1"
 has "fresh 4-harness: claude lean4" "claude mcp add -s user lean4 -- $BEAM1" "$L1"
 has "fresh 4-harness: codex brains" "codex mcp add brains --env BRAIND_HOME=$BH1 -- $P1/bin/braind shim --harness codex" "$L1"
+has "fresh 4-harness: codex braind-decide" "codex mcp add braind-decide --env BRAIND_HOME=$BH1 -- $P1/bin/braind-decide" "$L1"
+has "fresh 4-harness: codex braind-prove-rs" "codex mcp add braind-prove-rs --env BRAIND_HOME=$BH1 -- $P1/bin/braind-prove-rs" "$L1"
 has "fresh 4-harness: codex lean4" "codex mcp add lean4 -- $BEAM1" "$L1"
 has "fresh 4-harness: agy brains" "agy mcp add --env BRAIND_HOME=$BH1 brains -- $P1/bin/braind shim --harness agy" "$L1"
+has "fresh 4-harness: agy braind-decide" "agy mcp add --env BRAIND_HOME=$BH1 braind-decide -- $P1/bin/braind-decide" "$L1"
+has "fresh 4-harness: agy braind-prove-rs" "agy mcp add --env BRAIND_HOME=$BH1 braind-prove-rs -- $P1/bin/braind-prove-rs" "$L1"
 has "fresh 4-harness: agy lean4" "agy mcp add lean4 -- $BEAM1" "$L1"
 has "fresh 4-harness: muse brains" "muse mcp add brains --user -e BRAIND_HOME=$BH1 -- $P1/bin/braind connect" "$L1"
+has "fresh 4-harness: muse braind-decide" "muse mcp add braind-decide --user -e BRAIND_HOME=$BH1 -- $P1/bin/braind-decide" "$L1"
+has "fresh 4-harness: muse braind-prove-rs" "muse mcp add braind-prove-rs --user -e BRAIND_HOME=$BH1 -- $P1/bin/braind-prove-rs" "$L1"
 has "fresh 4-harness: muse lean4" "muse mcp add lean4 --user -- $BEAM1" "$L1"
+has "fresh 4-harness: prove-rs.toml created" "trusted_repo_roots = []" "$BH1/prove-rs.toml"
+check "fresh 4-harness: prove-rs.toml mode 600" "$(stat -c '%a' "$BH1/prove-rs.toml")" 600
 has "fresh 4-harness: muse serena" "muse mcp add serena --user -- uvx --from git+https://github.com/oraios/serena serena start-mcp-server" "$L1"
 
 # 2. Idempotent rerun including Muse [REDACTED] verified against settings.json.
@@ -111,7 +125,7 @@ make_home_with_harnesses "$H2" 1; make_stubs "$S2" "$L2"
 mkdir -p "$H2/.config/muse"
 BH2="$H2/.braind"; P2="$H2/prefix"; BEAM2="$H2/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean-beam-mcp"
 cat >"$H2/.claude.json" <<EOF
-{"mcpServers":{"brains":{"command":"$P2/bin/braind","args":["shim","--harness","claude"],"env":{"BRAIND_HOME":"$BH2"}},"lean4":{"command":"$BEAM2","args":[],"env":{}}}}
+{"mcpServers":{"brains":{"command":"$P2/bin/braind","args":["shim","--harness","claude"],"env":{"BRAIND_HOME":"$BH2"}},"braind-decide":{"command":"$P2/bin/braind-decide","args":[],"env":{"BRAIND_HOME":"$BH2"}},"braind-prove-rs":{"command":"$P2/bin/braind-prove-rs","args":[],"env":{"BRAIND_HOME":"$BH2"}},"lean4":{"command":"$BEAM2","args":[],"env":{}}}}
 EOF
 cat >"$H2/.codex/config.toml" <<EOF
 [mcp_servers.brains]
@@ -120,16 +134,26 @@ args = ["shim", "--harness", "codex"]
 [mcp_servers.brains.env]
 BRAIND_HOME = "$BH2"
 
+[mcp_servers.braind-decide]
+command = "$P2/bin/braind-decide"
+[mcp_servers.braind-decide.env]
+BRAIND_HOME = "$BH2"
+
+[mcp_servers.braind-prove-rs]
+command = "$P2/bin/braind-prove-rs"
+[mcp_servers.braind-prove-rs.env]
+BRAIND_HOME = "$BH2"
+
 [mcp_servers.lean4]
 command = "$BEAM2"
 EOF
 cat >"$H2/.gemini/config/mcp_config.json" <<EOF
-{"mcpServers":{"brains":{"command":"$P2/bin/braind","args":["shim","--harness","agy"],"disabled":false,"env":{"BRAIND_HOME":"$BH2"}},"lean4":{"command":"$BEAM2","disabled":false}}}
+{"mcpServers":{"brains":{"command":"$P2/bin/braind","args":["shim","--harness","agy"],"disabled":false,"env":{"BRAIND_HOME":"$BH2"}},"braind-decide":{"command":"$P2/bin/braind-decide","args":[],"disabled":false,"env":{"BRAIND_HOME":"$BH2"}},"braind-prove-rs":{"command":"$P2/bin/braind-prove-rs","args":[],"disabled":false,"env":{"BRAIND_HOME":"$BH2"}},"lean4":{"command":"$BEAM2","disabled":false}}}
 EOF
 cat >"$H2/.config/muse/settings.json" <<EOF
-{"mcpServers":{"brains":{"command":"$P2/bin/braind","args":["shim","--harness","muse"],"env":{"BRAIND_HOME":"$BH2"}}}}
+{"mcpServers":{"brains":{"command":"$P2/bin/braind","args":["shim","--harness","muse"],"env":{"BRAIND_HOME":"$BH2"}},"braind-decide":{"command":"$P2/bin/braind-decide","args":[],"env":{"BRAIND_HOME":"$BH2"}},"braind-prove-rs":{"command":"$P2/bin/braind-prove-rs","args":[],"env":{"BRAIND_HOME":"$BH2"}}}}
 EOF
-MUSE_OK="{\"servers\":[{\"name\":\"brains\",\"command\":\"$P2/bin/braind\",\"args\":[\"shim\",\"--harness\",\"muse\"],\"env\":{\"BRAIND_HOME\":\"[REDACTED]\"}},{\"name\":\"lean4\",\"command\":\"$BEAM2\",\"args\":[],\"env\":{}},{\"name\":\"serena\",\"command\":\"uvx\",\"args\":[\"--from\",\"git+https://github.com/oraios/serena\",\"serena\",\"start-mcp-server\"],\"env\":{}}]}"
+MUSE_OK="{\"servers\":[{\"name\":\"brains\",\"command\":\"$P2/bin/braind\",\"args\":[\"shim\",\"--harness\",\"muse\"],\"env\":{\"BRAIND_HOME\":\"[REDACTED]\"}},{\"name\":\"braind-decide\",\"command\":\"$P2/bin/braind-decide\",\"args\":[],\"env\":{\"BRAIND_HOME\":\"[REDACTED]\"}},{\"name\":\"braind-prove-rs\",\"command\":\"$P2/bin/braind-prove-rs\",\"args\":[],\"env\":{\"BRAIND_HOME\":\"[REDACTED]\"}},{\"name\":\"lean4\",\"command\":\"$BEAM2\",\"args\":[],\"env\":{}},{\"name\":\"serena\",\"command\":\"uvx\",\"args\":[\"--from\",\"git+https://github.com/oraios/serena\",\"serena\",\"start-mcp-server\"],\"env\":{}}]}"
 rc="$(MUSE_LIST_JSON="$MUSE_OK" PATH="$S2:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOME="$H2" \
   "$INSTALL" --home "$BH2" --prefix "$P2" --port 28999 >"$H2.out" 2>&1; echo $?)"
 check "idempotent 4-harness (redacted muse): exit 0" "$rc" 0

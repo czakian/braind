@@ -59,8 +59,8 @@ USAGE:
   braind decide --request <file.json|-> [--profile <name> | --profiles <p1,p2,...>]
                                       run a closed-set decision request (stateless, JSON stdout)
   braind verify status                inspect pinned Lean 4 / Lake / Charon / Aeneas toolchain
-  braind verify triage --bundle <file.json|-> [--profile <name> | --profiles <p1,p2,...>]
-                                      classify a VerificationBundle via VERIFY_RUBRIC_V1
+  braind verify triage --bundle <file.json|-> [--profile <name> | --profiles <p1,p2>]
+                                      evaluate a TriageBundleV2 via VERIFY_RUBRIC_V2
   braind verify replay <manifest.toml> [--repo-root <dir>] [--no-negatives] [--timeout-secs <n>]
                                       replay a verify.toml manifest in disposable scratch
   braind verify freshness --receipt <file.json|-> [--repo-root <dir>]
@@ -557,6 +557,7 @@ async fn connect(home: PathBuf) {
 /// Registration labels come from flags over the `BRAIND_SHIM_*` env.
 #[cfg(feature = "grpc")]
 async fn shim(home: PathBuf, mut args: Args) {
+    #[cfg_attr(not(feature = "grpc"), allow(unused_variables))]
     let remote = args.value("--remote");
     let harness = args.value("--harness");
     let model = args.value("--model");
@@ -680,6 +681,7 @@ async fn corpus(home: PathBuf, mut args: Args) {
     let create = args.flag("--create");
     let update = args.flag("--update");
     let description = args.value("--description");
+    #[cfg_attr(not(feature = "grpc"), allow(unused_variables))]
     let remote = args.value("--remote");
     let transport_arg = args
         .value("--transport")
@@ -928,6 +930,57 @@ async fn decide_cli(home: PathBuf, mut args: Args) {
     print_json(&resp);
 }
 
+fn proof_evidence_refs(receipt: &brain_verify::VerificationReceipt) -> Result<Vec<String>, String> {
+    let sha_len = receipt.receipt_sha256.len().min(12);
+    let sha_prefix = &receipt.receipt_sha256[..sha_len];
+    receipt
+        .claims
+        .iter()
+        .map(|c| {
+            brain_core::standards::format_proof_ref(&receipt.manifest_path, &c.theorem, sha_prefix)
+        })
+        .collect()
+}
+
+fn validate_manifest_arg(manifest: &str, repo_root: &Path) -> Result<(), String> {
+    let mp = Path::new(manifest);
+    let file_name = mp
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("manifest {manifest:?} must be a valid UTF-8 .toml filename"))?;
+    if file_name.len() <= ".toml".len() || !file_name.ends_with(".toml") {
+        return Err(format!(
+            "manifest {manifest:?} must end in .toml with a non-empty stem"
+        ));
+    }
+    let check_rel = |rel: &str| {
+        brain_core::standards::format_proof_ref(rel, "Probe", "000000")
+            .map(|_| ())
+            .map_err(|e| {
+                format!("manifest relative path {rel:?} violates reserved proof-reference grammar: {e}")
+            })
+    };
+    if !mp.is_absolute() {
+        return check_rel(manifest);
+    }
+    let rel_opt = match (std::fs::canonicalize(repo_root), std::fs::canonicalize(mp)) {
+        (Ok(root), Ok(abs_m)) => abs_m.strip_prefix(&root).ok().map(Path::to_path_buf),
+        (Ok(root), Err(_)) => mp
+            .strip_prefix(repo_root)
+            .or_else(|_| mp.strip_prefix(&root))
+            .ok()
+            .map(Path::to_path_buf),
+        (Err(_), _) => mp.strip_prefix(repo_root).ok().map(Path::to_path_buf),
+    };
+    if let Some(rel) = rel_opt {
+        let rel_str = rel
+            .to_str()
+            .ok_or_else(|| format!("manifest {manifest:?} must be valid UTF-8"))?;
+        return check_rel(rel_str);
+    }
+    Ok(())
+}
+
 async fn verify_cli(home: PathBuf, mut args: Args) {
     let sub = args.rest.first().cloned();
     match sub.as_deref() {
@@ -939,13 +992,22 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
         )),
     }
     let config = load_config(&home);
+    let (prove_cfg, prove_cfg_path) =
+        brain_verify::ProveRsConfig::load(&home).unwrap_or_else(|e| die(e.to_string()));
+    let coord_dir = brain_decide::resolve_coord_dir(prove_cfg.coord_dir.as_deref())
+        .unwrap_or_else(|e| die(format!("[coord] {e}")));
     match sub.as_deref().unwrap() {
         "status" => {
             let extra = args.positional();
             if !extra.is_empty() {
                 die(format!("unexpected arguments {extra:?}"));
             }
-            let status = brain_verify::toolchain_status(config.verify.data_dir.as_deref());
+            let status = brain_verify::toolchain_status(
+                prove_cfg
+                    .data_dir
+                    .as_deref()
+                    .or(config.verify.data_dir.as_deref()),
+            );
             print_json(&status);
         }
         "triage" => {
@@ -962,31 +1024,32 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
                 die(format!("unexpected arguments {extra:?}"));
             }
             let raw = read_json_input(&bundle_path, "verify triage --bundle");
-            let bundle: brain_verify::VerificationBundle = serde_json::from_str(&raw)
-                .unwrap_or_else(|e| die(format!("invalid VerificationBundle: {e}")));
-            let registry = brain_decide::DecisionRegistry::from_config(&config.decide, Some(&home))
-                .unwrap_or_else(|e| die(format!("[decide] {e}")));
-            if let Some(csv) = profiles_csv {
+            let input: brain_verify::TriageInputV2 = serde_json::from_str(&raw)
+                .unwrap_or_else(|e| die(format!("invalid TriageInputV2: {e}")));
+            let bundle = input
+                .into_bundle(&prove_cfg)
+                .unwrap_or_else(|e| die(e.to_string()));
+            let registry =
+                brain_decide::DecisionRegistry::from_config(&config.decide, Some(&home))
+                    .unwrap_or_else(|e| die(format!("[decide] {e}")));
+            let selected = if let Some(csv) = profiles_csv {
                 let profiles: Vec<String> = csv.split(',').map(|s| s.trim().to_string()).collect();
                 brain_decide::validate_profile_list(&profiles).unwrap_or_else(|e| die(e.to_string()));
-                let mut selected = Vec::with_capacity(profiles.len());
+                let mut out = Vec::with_capacity(profiles.len());
                 for p in &profiles {
-                    selected.push(
+                    out.push(
                         registry
                             .get(Some(p.as_str()))
                             .unwrap_or_else(|e| die(e.to_string())),
                     );
                 }
-                let multi = brain_verify::triage_many(selected, &bundle)
-                    .await
-                    .unwrap_or_else(|e| die(e.to_string()));
-                print_json(&multi);
-                return;
-            }
-            let provider = registry
-                .get(profile.as_deref())
-                .unwrap_or_else(|e| die(e.to_string()));
-            let receipt = brain_verify::triage(provider.as_ref(), &bundle)
+                out
+            } else {
+                vec![registry
+                    .get(profile.as_deref())
+                    .unwrap_or_else(|e| die(e.to_string()))]
+            };
+            let receipt = brain_verify::triage_v2(selected, &bundle)
                 .await
                 .unwrap_or_else(|e| die(e.to_string()));
             print_json(&receipt);
@@ -996,31 +1059,44 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
                 .value("--repo-root")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|e| die(e)));
+            let canon_root = brain_verify::validate_trusted_repo_root(&repo_root, &prove_cfg)
+                .unwrap_or_else(|e| die(e.to_string()));
             let no_negatives = args.flag("--no-negatives");
-            let timeout_secs = config
-                .verify
-                .resolve_timeout_secs(
+            let timeout_secs = prove_cfg
+                .resolve_replay_timeout_secs(
                     args.value("--timeout-secs").map(|raw| {
                         raw.parse::<u64>()
                             .unwrap_or_else(|_| die(format!("invalid --timeout-secs {raw:?}")))
                     }),
                 )
-                .unwrap_or_else(|e| die(e));
+                .unwrap_or_else(|e| die(e.to_string()));
             let pos = args.positional();
             if pos.len() != 1 {
                 die("verify replay needs exactly one <manifest.toml>");
             }
             let manifest_path = PathBuf::from(&pos[0]);
-            braind::tools::validate_manifest_arg(&pos[0], &repo_root).unwrap_or_else(|e| die(e));
+            validate_manifest_arg(&pos[0], &canon_root).unwrap_or_else(|e| die(e));
+            let _slot = brain_decide::acquire_replay_slot(
+                &coord_dir,
+                prove_cfg
+                    .max_concurrent_replays
+                    .map(|n| (n, prove_cfg_path.as_path())),
+                std::time::Duration::from_secs(timeout_secs),
+            )
+            .unwrap_or_else(|e| die(e));
             let opts = brain_verify::ReplayOptions {
                 run_negatives: !no_negatives,
                 timeout_secs,
-                memory_mib: config.verify.memory_mib,
-                data_dir: config.verify.data_dir.clone(),
+                memory_mib: prove_cfg.memory_mib,
+                data_dir: prove_cfg
+                    .data_dir
+                    .clone()
+                    .or_else(|| config.verify.data_dir.clone()),
             };
-            let receipt = brain_verify::replay_manifest(&manifest_path, &repo_root, &opts)
-                .unwrap_or_else(|e| die(e.to_string()));
-            let refs = braind::tools::proof_evidence_refs(&receipt).unwrap_or_else(|e| die(e));
+            let receipt =
+                brain_verify::replay_manifest(&manifest_path, &canon_root, &opts, &prove_cfg)
+                    .unwrap_or_else(|e| die(e.to_string()));
+            let refs = proof_evidence_refs(&receipt).unwrap_or_else(|e| die(e));
             let mut out = serde_json::to_value(&receipt).unwrap_or_else(|e| die(e));
             out["proof_evidence_refs"] = serde_json::json!(refs);
             print_json(&out);
@@ -1033,6 +1109,8 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
                 .value("--repo-root")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|e| die(e)));
+            let canon_root = brain_verify::validate_trusted_repo_root(&repo_root, &prove_cfg)
+                .unwrap_or_else(|e| die(e.to_string()));
             let extra = args.positional();
             if !extra.is_empty() {
                 die(format!("unexpected arguments {extra:?}"));
@@ -1040,7 +1118,7 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
             let raw = read_json_input(&receipt_path, "verify freshness --receipt");
             let receipt: brain_verify::VerificationReceipt = serde_json::from_str(&raw)
                 .unwrap_or_else(|e| die(format!("invalid VerificationReceipt: {e}")));
-            let report = brain_verify::check_receipt_freshness_on_disk(&receipt, &repo_root)
+            let report = brain_verify::check_receipt_freshness_on_disk(&receipt, &canon_root)
                 .unwrap_or_else(|e| die(e.to_string()));
             print_json(&report);
         }

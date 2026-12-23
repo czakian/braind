@@ -7,9 +7,8 @@
 //! `braind`/`lean4` verification-triage benchmark through `brain_verify::triage`.
 //!
 //! Opt-in `--live-decide` runs the 14 probe requests live against
-//! `gemini-decision-2` under Free-Tier `BudgetLimits` (`max_total_tokens: 17_999`)
-//! while keeping the triage benchmark on offline `FixtureProvider` recordings so
-//! cumulative live spend stays strictly capped.
+//! `gemini-decision-2` (upstream account spend limits govern live API usage)
+//! while keeping the triage benchmark on offline `FixtureProvider` recordings.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -19,25 +18,16 @@ use brain_decide::eval_cases::{
     build_probe_suite, check_expected, CounterfactualAssertion, ExpectedAnswer, ProbeSuite,
 };
 use brain_decide::{
-    BudgetGuard, BudgetLimits, CodeTraits, DecisionAnswer, DecisionProvider, DecisionQuestion,
-    DecisionResponse, FixtureProvider, GeminiDecisionsConfig, GeminiDecisionsProvider, InputBlock,
-    ProseRole, SpecQuantifier,
+    DecisionAnswer, DecisionProvider, DecisionQuestion, DecisionResponse, FixtureProvider,
+    GeminiDecisionsConfig, GeminiDecisionsProvider,
 };
 use brain_verify::{
-    build_triage_request, triage, verify_rubric_v1_questions, SubjectKind, TriageActionWire,
-    VerificationBundle, Q_BLAST_RADIUS, Q_CORE_ISOLABILITY, Q_FORMAL_ROI, Q_MISSING_EVIDENCE,
-    Q_ROUTE, Q_SPEC_CLARITY, ROUTE_AENEAS_LEAN4, ROUTE_AENEAS_PLUS_LEAN4, ROUTE_BOUNDED_KANI,
-    ROUTE_PURE_LEAN4, ROUTE_TESTS_ONLY,
+    build_rubric_v2_request, triage_v2, CheckEvidence, CheckKindCounts, CompileConfig,
+    CoverageState, DomainSpec, LlvmSymbolState, LoopFacts, Obs, ObligationOrigin, PanicKind,
+    PanicPolicy, PayoffKind, ProofGoalSpec, RustIrReport, ScoreOutWire, TargetGuarantees,
+    TriageBundleV2,
 };
 use serde::Serialize;
-
-/// Free-tier cap enforced whenever `--live-decide` is explicitly enabled.
-pub const LIVE_DECIDE_LIMITS: BudgetLimits = BudgetLimits {
-    max_rpm: 30,
-    max_tpm: 25_000,
-    max_rpd: 20,
-    max_total_tokens: 17_999,
-};
 
 #[derive(Debug, Serialize)]
 pub struct AbFormatReport {
@@ -63,10 +53,10 @@ pub struct CounterfactualCheck {
 #[derive(Debug, Serialize)]
 pub struct TriageCaseResult {
     pub id: String,
-    pub expected: TriageActionWire,
-    pub actual: TriageActionWire,
-    pub route_confidence: f64,
-    pub formal_roi: f64,
+    pub coverage: CoverageState,
+    pub aeneas_fit: ScoreOutWire,
+    pub check_elision_payoff: ScoreOutWire,
+    pub mandatory_obligations: Vec<String>,
     pub passed: bool,
 }
 
@@ -91,9 +81,11 @@ pub struct DecideReport {
 
 struct TriageBenchmarkCase {
     id: &'static str,
-    bundle: VerificationBundle,
-    answers: BTreeMap<String, DecisionAnswer>,
-    expected: TriageActionWire,
+    bundle: TriageBundleV2,
+    default_prob: f64,
+    expect_aeneas: ScoreOutWire,
+    expect_elision: ScoreOutWire,
+    expect_mandatory: &'static [&'static str],
 }
 
 async fn load_fixture_responses(
@@ -137,21 +129,13 @@ async fn load_fixture_responses(
 }
 
 async fn run_live_responses(suite: &ProbeSuite) -> BTreeMap<String, DecisionResponse> {
-    let budget = Arc::new(BudgetGuard::new(LIVE_DECIDE_LIMITS));
-    let provider = GeminiDecisionsProvider::with_shared_budget(
-        GeminiDecisionsConfig {
-            budget: LIVE_DECIDE_LIMITS,
-            ..Default::default()
-        },
-        Arc::clone(&budget),
-    )
-    .expect("failed to construct GeminiDecisionsProvider for --live-decide");
+    let provider = GeminiDecisionsProvider::new(GeminiDecisionsConfig::default())
+        .expect("failed to construct GeminiDecisionsProvider for --live-decide");
 
     let all = suite.all_requests();
     assert_eq!(all.len(), 14, "probe suite must contain 14 requests");
 
     let mut responses = BTreeMap::new();
-    let mut total_input_tokens = 0u64;
     for (label, req) in all {
         let resp = provider
             .decide(req)
@@ -161,12 +145,6 @@ async fn run_live_responses(suite: &ProbeSuite) -> BTreeMap<String, DecisionResp
             resp.usage.output_tokens, 0,
             "{label}: expected output_tokens == 0, got {}",
             resp.usage.output_tokens
-        );
-        total_input_tokens = total_input_tokens.saturating_add(resp.usage.input_tokens);
-        assert!(
-            total_input_tokens <= LIVE_DECIDE_LIMITS.max_total_tokens,
-            "live decide cumulative input tokens {total_input_tokens} exceeded {}",
-            LIVE_DECIDE_LIMITS.max_total_tokens
         );
         responses.insert(label, resp);
     }
@@ -344,429 +322,283 @@ fn evaluate_counterfactual_assertion(
     }
 }
 
-fn make_rubric_answer(qid: &str, normalized: f64) -> DecisionAnswer {
-    let questions = verify_rubric_v1_questions();
-    let levels = match &questions[qid] {
-        DecisionQuestion::Rubric { levels, .. } => levels,
-        other => panic!("expected rubric for {qid}, got {other:?}"),
-    };
-    let max_idx = (levels.len() - 1) as f64;
-    let expected = (normalized * max_idx).clamp(0.0, max_idx);
-    let lo = expected.floor() as usize;
-    let hi = (lo + 1).min(levels.len() - 1);
-    let frac = if hi == lo { 0.0 } else { expected - lo as f64 };
-
-    let mut probabilities = BTreeMap::new();
-    let mut legend = BTreeMap::new();
-    let mut top_level = 0usize;
-    let mut best_p = -1.0f64;
-    for (i, desc) in levels.iter().enumerate() {
-        let p = if hi == lo {
-            if i == lo { 1.0 } else { 0.0 }
-        } else if i == lo {
-            1.0 - frac
-        } else if i == hi {
-            frac
-        } else {
-            0.0
-        };
-        if p > best_p {
-            best_p = p;
-            top_level = i;
-        }
-        probabilities.insert(i.to_string(), p);
-        legend.insert(i.to_string(), desc.clone());
-    }
-    DecisionAnswer::Rubric {
-        expected_score: expected,
-        normalized_score: expected / max_idx,
-        top_level,
-        probabilities,
-        legend,
-        confidence: best_p,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn make_triage_answers(
-    missing_prob: f64,
-    route_probs: [(&str, f64); 5],
-    core_isolability: f64,
-    blast_radius: f64,
-    spec_clarity: f64,
-    formal_roi: f64,
-) -> BTreeMap<String, DecisionAnswer> {
-    let mut probabilities = BTreeMap::new();
-    let mut selected = String::new();
-    let mut best_p = -1.0f64;
-    for (k, p) in route_probs {
-        if p > best_p {
-            best_p = p;
-            selected = k.to_string();
-        }
-        probabilities.insert(k.to_string(), p);
-    }
-
-    BTreeMap::from([
-        (
-            Q_MISSING_EVIDENCE.to_string(),
-            DecisionAnswer::Boolean {
-                probability: missing_prob,
-                answer: missing_prob >= 0.5,
-                confidence: missing_prob.max(1.0 - missing_prob),
+fn eval_ir(
+    symbol: &str,
+    coverage: CoverageState,
+    known: CheckKindCounts,
+    surviving: CheckKindCounts,
+    has_loops: bool,
+    opt_elision_complete: bool,
+) -> RustIrReport {
+    RustIrReport {
+        schema: "brain-verify/rust-ir@1".into(),
+        repo_root: "/repo".into(),
+        package: "braind_eval".into(),
+        symbol: symbol.into(),
+        compile_config: CompileConfig {
+            profile: "dev-probe".into(),
+            target_triple: None,
+            features: vec![],
+            overflow_checks: true,
+            opt_level_mir: "0".into(),
+            opt_level_llvm: "2".into(),
+            codegen_units: 1,
+            rustc_version: None,
+            charon_version: None,
+            aeneas_version: None,
+            aeneas_pin: "b89ab1e".into(),
+            monomorphized_instance: None,
+            effective_features: vec![],
+            effective_features_known: false,
+        },
+        coverage,
+        coverage_reasons: vec![],
+        reachable_opaques: vec![],
+        has_unsafe_sig: false,
+        has_unsafe_body: coverage == CoverageState::Blocked,
+        has_dyn_dispatch: false,
+        has_interior_mut: false,
+        loop_obs: Obs::Complete(LoopFacts {
+            has_loops,
+            is_recursive: false,
+            in_mutual_rec_scc: false,
+        }),
+        fan_in_obs: Obs::Complete(2),
+        checks: CheckEvidence {
+            known_mir_and_attributed: known,
+            surviving_opt_checks: surviving,
+            unattributed_caller_panics: 0,
+            mir_complete: true,
+            opt_elision_complete,
+            llvm_symbol_state: if opt_elision_complete {
+                LlvmSymbolState::Emitted
+            } else {
+                LlvmSymbolState::InlinedOnly
             },
-        ),
-        (
-            Q_ROUTE.to_string(),
-            DecisionAnswer::Choice {
-                selected,
-                probabilities,
-                confidence: best_p,
-            },
-        ),
-        (
-            Q_CORE_ISOLABILITY.to_string(),
-            make_rubric_answer(Q_CORE_ISOLABILITY, core_isolability),
-        ),
-        (
-            Q_BLAST_RADIUS.to_string(),
-            make_rubric_answer(Q_BLAST_RADIUS, blast_radius),
-        ),
-        (
-            Q_SPEC_CLARITY.to_string(),
-            make_rubric_answer(Q_SPEC_CLARITY, spec_clarity),
-        ),
-        (
-            Q_FORMAL_ROI.to_string(),
-            make_rubric_answer(Q_FORMAL_ROI, formal_roi),
-        ),
-    ])
+            incomplete_reasons: vec![],
+        },
+        has_safety_doc: false,
+        safety_doc_excerpt: None,
+        has_panics_doc: false,
+        panics_doc_excerpt: None,
+        has_io_or_async: false,
+        clippy_hazards: vec![],
+        pretty_llbc: String::new(),
+        pretty_llbc_truncated: false,
+        raw_llbc_bytes: 0,
+        kani_harnesses: vec![],
+        target_source_excerpt: None,
+        crate_name: None,
+        resolved_symbol: None,
+        target_source_file: None,
+        target_source_sha256: None,
+        target_impl_digest: None,
+    }
 }
 
 fn triage_benchmarks() -> Vec<TriageBenchmarkCase> {
+    let base_spec = |intent: &str, ensures: Vec<&str>, policy: PanicPolicy| ProofGoalSpec {
+        intent: intent.into(),
+        domain: DomainSpec::Unrestricted,
+        ensures: ensures.into_iter().map(str::to_string).collect(),
+        panic_policy: policy,
+        intended_payoffs: vec![PayoffKind::Safety],
+        guarantees: TargetGuarantees::default(),
+        model_wrapper: None,
+    };
+
     vec![
         TriageBenchmarkCase {
             id: "budget_kernel_pure_rust",
-            bundle: VerificationBundle {
-                question: "How should we verify brain-decide's budget admission kernel?".into(),
-                subject_kind: SubjectKind::RustCode,
-                candidate_claim: Some(
-                    "admit_budget admits iff all four ceilings hold without u64 overflow".into(),
+            bundle: TriageBundleV2 {
+                spec: base_spec("Admit quota iff all four ceilings hold", vec!["no wrapping"], PanicPolicy::NoPanic),
+                ir: eval_ir("budget::admit_budget", CoverageState::SupportedConfirmed, CheckKindCounts::default(), CheckKindCounts::default(), false, true),
+                precond_coverage: BTreeMap::new(),
+                caller_context_present: false,
+                caller_context: None,
+                mut_rec_contract: false,
+                agent_questions: BTreeMap::new(),
+            },
+            default_prob: 0.8,
+            expect_aeneas: ScoreOutWire::Assessed { bps: 7_000 },
+            expect_elision: ScoreOutWire::Assessed { bps: 0 },
+            expect_mandatory: &["obl:ensures_clause[0]"],
+        },
+        TriageBenchmarkCase {
+            id: "countdown_elided_keeps_mir_safety",
+            bundle: TriageBundleV2 {
+                spec: base_spec("Decrement until zero", vec!["returns 0"], PanicPolicy::NoPanic),
+                ir: eval_ir(
+                    "demo::countdown",
+                    CoverageState::SupportedConfirmed,
+                    CheckKindCounts { overflow: 1, ..Default::default() },
+                    CheckKindCounts::default(),
+                    true,
+                    true,
                 ),
-                blocks: vec![
-                    InputBlock::Code {
-                        path: "crates/brain-decide/src/budget_kernel.rs".into(),
-                        sha256: None,
-                        language: "rust".into(),
-                        symbol: Some("admit_budget".into()),
-                        source: "pub fn admit_budget(rpm_used: u64, rpm_cap: u64, tpm_used: u64, tpm_cap: u64, rpd_used: u64, rpd_cap: u64, total_used: u64, total_cap: u64, req_tokens: u64) -> bool { if rpm_used >= rpm_cap { return false; } if rpd_used >= rpd_cap { return false; } if tpm_used > tpm_cap || req_tokens > tpm_cap - tpm_used { return false; } if total_used > total_cap || req_tokens > total_cap - total_used { return false; } true }".into(),
-                        traits: Some(CodeTraits {
-                            pure: Some(true),
-                            uses_unsafe: Some(false),
-                            uses_async: Some(false),
-                            uses_floats: Some(false),
-                            external_io: Some(false),
-                        }),
-                    },
-                    InputBlock::Spec {
-                        id: Some("Decide.budgetAdmit".into()),
-                        domain: Some("quota".into()),
-                        quantifier: Some(SpecQuantifier::Invariant),
-                        statement: "Returns true iff rpm/rpd strictly below cap and tpm/total plus req_tokens <= cap.".into(),
-                        assumptions: vec!["all counters and caps are u64".into()],
-                        counterexample_or_boundary: Some("tpm_used + req_tokens == tpm_cap must admit".into()),
-                    },
-                ],
-                min_confidence: Some(0.60),
-                min_formal_roi: Some(0.35),
+                precond_coverage: BTreeMap::new(),
+                caller_context_present: false,
+                caller_context: None,
+                mut_rec_contract: false,
+                agent_questions: BTreeMap::new(),
             },
-            answers: make_triage_answers(
-                0.05,
-                [
-                    (ROUTE_AENEAS_LEAN4, 0.84),
-                    (ROUTE_AENEAS_PLUS_LEAN4, 0.08),
-                    (ROUTE_BOUNDED_KANI, 0.04),
-                    (ROUTE_PURE_LEAN4, 0.02),
-                    (ROUTE_TESTS_ONLY, 0.02),
-                ],
-                0.95,
-                0.75,
-                0.90,
-                0.85,
-            ),
-            expected: TriageActionWire::AeneasLean4,
+            default_prob: 0.8,
+            expect_aeneas: ScoreOutWire::Assessed { bps: 7_000 },
+            expect_elision: ScoreOutWire::Assessed { bps: 0 },
+            expect_mandatory: &["obl:check_overflow", "obl:ensures_clause[0]"],
         },
         TriageBenchmarkCase {
-            id: "colbert_dominance_spec",
-            bundle: VerificationBundle {
-                question: "How should we verify the abstract ColBERT dominance order property?".into(),
-                subject_kind: SubjectKind::DesignOrSpec,
-                candidate_claim: Some(
-                    "If every query-token match in d is dominated by some match in e, total MaxSim(d) <= MaxSim(e)".into(),
+            id: "avg_prefix_inlined_opt_incomplete",
+            bundle: TriageBundleV2 {
+                spec: base_spec("Average non-empty prefix", vec!["safe div"], PanicPolicy::NoPanic),
+                ir: eval_ir(
+                    "demo::avg_prefix",
+                    CoverageState::SupportedConfirmed,
+                    CheckKindCounts { bounds: 1, div_by_zero: 1, overflow: 2, ..Default::default() },
+                    CheckKindCounts::default(),
+                    true,
+                    false,
                 ),
-                blocks: vec![InputBlock::Spec {
-                    id: Some("ColBERT.dominates".into()),
-                    domain: Some("retrieval".into()),
-                    quantifier: Some(SpecQuantifier::Invariant),
-                    statement: "For integer score matrices f, g, if forall i<qn, forall j<d, exists k<e with f(i,j)<=g(i,k), then total(f,d,qn) <= total(g,e,qn).".into(),
-                    assumptions: vec!["each query maximum starts at 0".into()],
-                    counterexample_or_boundary: Some("empty document yields score 0".into()),
-                }],
-                min_confidence: Some(0.60),
-                min_formal_roi: Some(0.35),
+                precond_coverage: BTreeMap::new(),
+                caller_context_present: false,
+                caller_context: None,
+                mut_rec_contract: false,
+                agent_questions: BTreeMap::new(),
             },
-            answers: make_triage_answers(
-                0.06,
-                [
-                    (ROUTE_PURE_LEAN4, 0.86),
-                    (ROUTE_AENEAS_PLUS_LEAN4, 0.06),
-                    (ROUTE_AENEAS_LEAN4, 0.03),
-                    (ROUTE_BOUNDED_KANI, 0.02),
-                    (ROUTE_TESTS_ONLY, 0.03),
-                ],
-                0.85,
-                0.70,
-                0.92,
-                0.80,
-            ),
-            expected: TriageActionWire::PureLean4,
+            default_prob: 0.6,
+            expect_aeneas: ScoreOutWire::Assessed { bps: 6_500 },
+            expect_elision: ScoreOutWire::Unassessed,
+            expect_mandatory: &["obl:incomplete_evidence", "obl:check_div0", "obl:check_overflow", "obl:check_bounds"],
         },
         TriageBenchmarkCase {
-            id: "maxsim_joint_rerank_hybrid",
-            bundle: VerificationBundle {
-                question: "How should we verify maxsim::score preserves global joint reranking order?".into(),
-                subject_kind: SubjectKind::HybridRustAndSpec,
-                candidate_claim: Some(
-                    "Extracted maxsim::score agrees with exact integer MaxSim and preserves ColBERT.blend dominance across brains".into(),
+            id: "safe_wrapper_around_unsafe_blocked",
+            bundle: TriageBundleV2 {
+                spec: base_spec("Read first element", vec!["matches s[0]"], PanicPolicy::NoPanic),
+                ir: eval_ir("demo::safe_wrap", CoverageState::Blocked, CheckKindCounts::default(), CheckKindCounts::default(), false, true),
+                precond_coverage: BTreeMap::new(),
+                caller_context_present: false,
+                caller_context: None,
+                mut_rec_contract: false,
+                agent_questions: BTreeMap::new(),
+            },
+            default_prob: 0.5,
+            expect_aeneas: ScoreOutWire::Assessed { bps: 0 },
+            expect_elision: ScoreOutWire::Assessed { bps: 0 },
+            expect_mandatory: &["obl:extract_blocker"],
+        },
+        TriageBenchmarkCase {
+            id: "unknown_coverage_unassessed",
+            bundle: TriageBundleV2 {
+                spec: base_spec("Dynamic dispatch call", vec!["terminates"], PanicPolicy::NoPanic),
+                ir: eval_ir("demo::dyn_call", CoverageState::Unknown, CheckKindCounts::default(), CheckKindCounts::default(), false, true),
+                precond_coverage: BTreeMap::new(),
+                caller_context_present: false,
+                caller_context: None,
+                mut_rec_contract: false,
+                agent_questions: BTreeMap::new(),
+            },
+            default_prob: 0.5,
+            expect_aeneas: ScoreOutWire::Unassessed,
+            expect_elision: ScoreOutWire::Assessed { bps: 0 },
+            expect_mandatory: &["obl:incomplete_evidence"],
+        },
+        TriageBenchmarkCase {
+            id: "mixed_policy_div_allowed_bounds_required",
+            bundle: TriageBundleV2 {
+                spec: base_spec(
+                    "Index and divide",
+                    vec!["bounds safe"],
+                    PanicPolicy::AllowedPanics(vec![PanicKind::DivByZero]),
                 ),
-                blocks: vec![
-                    InputBlock::Code {
-                        path: "crates/brain-embed/src/maxsim.rs".into(),
-                        sha256: None,
-                        language: "rust".into(),
-                        symbol: Some("score".into()),
-                        source: "pub fn score(q: usize, d: usize, dot: impl Fn(usize, usize) -> i64) -> i64 { let mut acc = 0; for i in 0..q { let mut best = 0; for j in 0..d { best = best.max(dot(i, j)); } acc += best; } acc }".into(),
-                        traits: Some(CodeTraits {
-                            pure: Some(true),
-                            uses_unsafe: Some(false),
-                            uses_async: Some(false),
-                            uses_floats: Some(false),
-                            external_io: Some(false),
-                        }),
-                    },
-                    InputBlock::Spec {
-                        id: Some("ColBERT.jointRerank".into()),
-                        domain: Some("retrieval".into()),
-                        quantifier: Some(SpecQuantifier::Refinement),
-                        statement: "For non-negative weight, joint mean/sd z-score blend is monotone in MaxSim dominance across partitions.".into(),
-                        assumptions: vec!["joint mean and population sd computed across pooled hits".into()],
-                        counterexample_or_boundary: Some("separate singleton normalization loses strict ordering".into()),
-                    },
-                ],
-                min_confidence: Some(0.60),
-                min_formal_roi: Some(0.35),
-            },
-            answers: make_triage_answers(
-                0.04,
-                [
-                    (ROUTE_AENEAS_PLUS_LEAN4, 0.82),
-                    (ROUTE_AENEAS_LEAN4, 0.10),
-                    (ROUTE_PURE_LEAN4, 0.04),
-                    (ROUTE_BOUNDED_KANI, 0.02),
-                    (ROUTE_TESTS_ONLY, 0.02),
-                ],
-                0.90,
-                0.85,
-                0.90,
-                0.90,
-            ),
-            expected: TriageActionWire::AeneasPlusLean4,
-        },
-        TriageBenchmarkCase {
-            id: "http_mcp_plumbing",
-            bundle: VerificationBundle {
-                question: "How should we verify the async /mcp HTTP request handler?".into(),
-                subject_kind: SubjectKind::RustCode,
-                candidate_claim: Some(
-                    "HTTP handler validates bearer token, dispatches JSON-RPC, and streams reply chunks".into(),
+                ir: eval_ir(
+                    "demo::div_idx",
+                    CoverageState::SupportedConfirmed,
+                    CheckKindCounts { div_by_zero: 1, bounds: 1, ..Default::default() },
+                    CheckKindCounts { div_by_zero: 1, bounds: 1, ..Default::default() },
+                    false,
+                    true,
                 ),
-                blocks: vec![InputBlock::Code {
-                    path: "crates/braind/src/server.rs".into(),
-                    sha256: None,
-                    language: "rust".into(),
-                    symbol: Some("handle_mcp".into()),
-                    source: "pub async fn handle_mcp(req: axum::extract::Request) -> axum::response::Response { dispatch_http(req).await }".into(),
-                    traits: Some(CodeTraits {
-                        pure: Some(false),
-                        uses_unsafe: Some(false),
-                        uses_async: Some(true),
-                        uses_floats: Some(false),
-                        external_io: Some(true),
-                    }),
-                }],
-                min_confidence: Some(0.60),
-                min_formal_roi: Some(0.35),
+                precond_coverage: BTreeMap::new(),
+                caller_context_present: false,
+                caller_context: None,
+                mut_rec_contract: false,
+                agent_questions: BTreeMap::new(),
             },
-            answers: make_triage_answers(
-                0.08,
-                [
-                    (ROUTE_TESTS_ONLY, 0.88),
-                    (ROUTE_BOUNDED_KANI, 0.03),
-                    (ROUTE_AENEAS_LEAN4, 0.03),
-                    (ROUTE_PURE_LEAN4, 0.03),
-                    (ROUTE_AENEAS_PLUS_LEAN4, 0.03),
-                ],
-                0.10,
-                0.35,
-                0.55,
-                0.15,
-            ),
-            expected: TriageActionWire::TestsOnly,
+            default_prob: 0.8,
+            expect_aeneas: ScoreOutWire::Assessed { bps: 7_000 },
+            expect_elision: ScoreOutWire::Assessed { bps: 6_150 },
+            expect_mandatory: &["obl:check_bounds", "obl:ensures_clause[0]"],
         },
         TriageBenchmarkCase {
-            id: "missing_spec_evidence",
-            bundle: VerificationBundle {
-                question: "Should we formally prove the compaction scheduler?".into(),
-                subject_kind: SubjectKind::HybridRustAndSpec,
-                candidate_claim: Some("Compaction never drops live records".into()),
-                blocks: vec![InputBlock::Prose {
-                    role: Some(ProseRole::Context),
-                    title: Some("Incomplete context".into()),
-                    text: "No implementation excerpt, failure model, or durability boundary was provided.".into(),
-                }],
-                min_confidence: Some(0.60),
-                min_formal_roi: Some(0.35),
+            id: "straight_line_ensures_only",
+            bundle: TriageBundleV2 {
+                spec: base_spec("Clamp value", vec!["result <= 100", "result >= 0"], PanicPolicy::NoPanic),
+                ir: eval_ir("demo::clamp", CoverageState::SupportedConfirmed, CheckKindCounts::default(), CheckKindCounts::default(), false, true),
+                precond_coverage: BTreeMap::new(),
+                caller_context_present: false,
+                caller_context: None,
+                mut_rec_contract: false,
+                agent_questions: BTreeMap::new(),
             },
-            answers: make_triage_answers(
-                0.91,
-                [
-                    (ROUTE_AENEAS_LEAN4, 0.50),
-                    (ROUTE_AENEAS_PLUS_LEAN4, 0.20),
-                    (ROUTE_PURE_LEAN4, 0.10),
-                    (ROUTE_BOUNDED_KANI, 0.10),
-                    (ROUTE_TESTS_ONLY, 0.10),
-                ],
-                0.40,
-                0.60,
-                0.15,
-                0.50,
-            ),
-            expected: TriageActionWire::EscalateMissingEvidence,
-        },
-        TriageBenchmarkCase {
-            id: "ambiguous_low_confidence",
-            bundle: VerificationBundle {
-                question: "Pick the verification route for this partially extracted bus cursor adapter.".into(),
-                subject_kind: SubjectKind::HybridRustAndSpec,
-                candidate_claim: Some("Cursor skips tombstoned slots while preserving ordering".into()),
-                blocks: vec![
-                    InputBlock::Prose {
-                        role: Some(ProseRole::Context),
-                        title: Some("Mixed boundary".into()),
-                        text: "Loop logic is pure Rust, but caller predicate and SQLite ordering contract are described only informally.".into(),
-                    },
-                    InputBlock::Code {
-                        path: "crates/brain-store/src/bus/adapter.rs".into(),
-                        sha256: None,
-                        language: "rust".into(),
-                        symbol: Some("step_cursor".into()),
-                        source: "pub fn step_cursor(last: i64, seq: i64, skip: impl Fn(i64) -> bool) -> i64 { if last < seq && !skip(seq) { seq } else { last } }".into(),
-                        traits: Some(CodeTraits {
-                            pure: Some(true),
-                            uses_unsafe: Some(false),
-                            uses_async: Some(false),
-                            uses_floats: Some(false),
-                            external_io: Some(false),
-                        }),
-                    },
-                ],
-                min_confidence: Some(0.60),
-                min_formal_roi: Some(0.35),
-            },
-            answers: make_triage_answers(
-                0.12,
-                [
-                    (ROUTE_AENEAS_LEAN4, 0.38),
-                    (ROUTE_AENEAS_PLUS_LEAN4, 0.30),
-                    (ROUTE_BOUNDED_KANI, 0.16),
-                    (ROUTE_PURE_LEAN4, 0.10),
-                    (ROUTE_TESTS_ONLY, 0.06),
-                ],
-                0.55,
-                0.65,
-                0.45,
-                0.60,
-            ),
-            expected: TriageActionWire::EscalateLowConfidence,
-        },
-        TriageBenchmarkCase {
-            id: "trivial_low_roi_helper",
-            bundle: VerificationBundle {
-                question: "Should we extract a tiny display-label helper to Lean 4?".into(),
-                subject_kind: SubjectKind::RustCode,
-                candidate_claim: Some("format_badge maps status enums to static lowercase strings".into()),
-                blocks: vec![InputBlock::Code {
-                    path: "crates/brain-evals/src/labels.rs".into(),
-                    sha256: None,
-                    language: "rust".into(),
-                    symbol: Some("format_badge".into()),
-                    source: "pub fn format_badge(ok: bool) -> &'static str { if ok { \"ok\" } else { \"fail\" } }".into(),
-                    traits: Some(CodeTraits {
-                        pure: Some(true),
-                        uses_unsafe: Some(false),
-                        uses_async: Some(false),
-                        uses_floats: Some(false),
-                        external_io: Some(false),
-                    }),
-                }],
-                min_confidence: Some(0.60),
-                min_formal_roi: Some(0.35),
-            },
-            answers: make_triage_answers(
-                0.05,
-                [
-                    (ROUTE_AENEAS_LEAN4, 0.78),
-                    (ROUTE_TESTS_ONLY, 0.14),
-                    (ROUTE_BOUNDED_KANI, 0.04),
-                    (ROUTE_PURE_LEAN4, 0.02),
-                    (ROUTE_AENEAS_PLUS_LEAN4, 0.02),
-                ],
-                0.95,
-                0.05,
-                0.80,
-                0.20,
-            ),
-            expected: TriageActionWire::TestsOnly,
+            default_prob: 0.8,
+            expect_aeneas: ScoreOutWire::Assessed { bps: 7_000 },
+            expect_elision: ScoreOutWire::Assessed { bps: 0 },
+            expect_mandatory: &["obl:ensures_clause[0]", "obl:ensures_clause[1]"],
         },
     ]
 }
 
 async fn run_triage_suite() -> (Vec<TriageCaseResult>, usize, usize) {
     let cases = triage_benchmarks();
-    let fp = FixtureProvider::new("fixture");
+    let fp = Arc::new(FixtureProvider::new("fixture"));
     for case in &cases {
-        let req = build_triage_request(&case.bundle)
+        let (req, _) = build_rubric_v2_request(&case.bundle)
             .unwrap_or_else(|e| panic!("triage case {} invalid bundle: {e}", case.id));
-        fp.record_for_request(&req, case.answers.clone())
+        let mut answers = BTreeMap::new();
+        for (qid, q) in &req.questions {
+            if let DecisionQuestion::Boolean { .. } = q {
+                answers.insert(
+                    qid.clone(),
+                    DecisionAnswer::Boolean {
+                        probability: case.default_prob,
+                        answer: case.default_prob >= 0.5,
+                        confidence: case.default_prob.max(1.0 - case.default_prob),
+                    },
+                );
+            }
+        }
+        fp.record_for_request(&req, answers)
             .unwrap_or_else(|e| panic!("triage case {} invalid fixture answers: {e}", case.id));
     }
 
     let mut results = Vec::with_capacity(cases.len());
     let mut passed = 0usize;
     for case in cases {
-        let receipt = triage(&fp, &case.bundle)
+        let receipt = triage_v2(vec![Arc::clone(&fp) as Arc<dyn DecisionProvider>], &case.bundle)
             .await
             .unwrap_or_else(|e| panic!("triage case {} failed: {e}", case.id));
-        let ok = receipt.action == case.expected;
+        let mand_ids: Vec<String> = receipt
+            .obligations
+            .iter()
+            .filter(|o| o.origin == ObligationOrigin::Mandatory)
+            .map(|o| o.id.clone())
+            .collect();
+        let all_mand_present = case
+            .expect_mandatory
+            .iter()
+            .all(|want| mand_ids.iter().any(|got| got == want));
+        let ok = receipt.scores.aeneas_fit == case.expect_aeneas
+            && receipt.scores.check_elision_payoff == case.expect_elision
+            && all_mand_present;
         if ok {
             passed += 1;
         }
         results.push(TriageCaseResult {
             id: case.id.to_string(),
-            expected: case.expected,
-            actual: receipt.action,
-            route_confidence: receipt.scores.route_confidence,
-            formal_roi: receipt.scores.formal_roi,
+            coverage: case.bundle.ir.coverage,
+            aeneas_fit: receipt.scores.aeneas_fit,
+            check_elision_payoff: receipt.scores.check_elision_payoff,
+            mandatory_obligations: mand_ids,
             passed: ok,
         });
     }
@@ -874,10 +706,7 @@ mod tests {
     }
 
     #[test]
-    fn live_decide_limits_stay_within_free_tier_cap() {
-        assert_eq!(LIVE_DECIDE_LIMITS.max_rpm, 30);
-        assert_eq!(LIVE_DECIDE_LIMITS.max_tpm, 25_000);
-        assert_eq!(LIVE_DECIDE_LIMITS.max_rpd, 20);
-        assert_eq!(LIVE_DECIDE_LIMITS.max_total_tokens, 17_999);
+    fn live_decide_defaults_to_unbounded_without_local_throttle() {
+        assert!(GeminiDecisionsConfig::default().budget.is_unbounded());
     }
 }

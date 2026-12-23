@@ -12,7 +12,7 @@ use std::process::{Command, Output};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-const SKILLS: [&str; 10] = [
+const SKILLS: [&str; 11] = [
     "attach",
     "create-brain",
     "create-skill",
@@ -21,6 +21,7 @@ const SKILLS: [&str; 10] = [
     "discover",
     "forget",
     "learn",
+    "prove-rs",
     "relearn",
     "scheme",
 ];
@@ -145,8 +146,8 @@ fn fresh_install_writes_ten_files_and_a_live_shaped_manifest() {
     );
     let files = obj["files"].as_object().unwrap();
     let payload = payload();
-    assert_eq!(payload.len(), 11);
-    assert_eq!(files.len(), 11);
+    assert_eq!(payload.len(), 12);
+    assert_eq!(files.len(), 12);
     for (rel, bytes) in &payload {
         assert_eq!(&fs::read(s.home().join(rel)).unwrap(), bytes, "{rel}");
         assert_eq!(files[rel].as_str().unwrap(), sha(bytes), "digest of {rel}");
@@ -230,9 +231,9 @@ fn foreign_unrecorded_file_is_refused_without_a_manifest() {
     let o = s.install(&[]);
     assert!(!o.status.success());
     assert_eq!(fs::read(&learn).unwrap(), b"foreign learn\n");
-    // The other ten files still landed; the refused one is not claimed.
+    // The other eleven files still landed; the refused one is not claimed.
     let files = manifest(&s.home())["files"].clone();
-    assert_eq!(files.as_object().unwrap().len(), 10);
+    assert_eq!(files.as_object().unwrap().len(), 11);
     assert!(files.get("skills/learn/SKILL.md").is_none());
 }
 
@@ -252,7 +253,7 @@ fn identical_unrecorded_copy_is_left_unowned_and_uninstall_keeps_it() {
         manifest(&s.home())["files"].get(&rel).is_none(),
         "left unowned"
     );
-    assert_eq!(manifest(&s.home())["files"].as_object().unwrap().len(), 10);
+    assert_eq!(manifest(&s.home())["files"].as_object().unwrap().len(), 11);
 
     ok(&s
         .cmd()
@@ -2483,7 +2484,7 @@ mod recorded {
         assert_eq!(rows2.len(), 1, "same row settled");
         assert_eq!(rows2[0].0, op_id);
         assert_eq!(rows2[0].1["status"], "done");
-        assert_eq!(manifest(&h)["files"].as_object().unwrap().len(), 11);
+        assert_eq!(manifest(&h)["files"].as_object().unwrap().len(), 12);
         assert_eq!(cfg_bytes(&h), orig_cfg);
     }
 

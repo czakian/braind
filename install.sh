@@ -217,6 +217,10 @@ UNIT_DIR="$HOME/.config/systemd/user"
 UNIT="$UNIT_DIR/$NAME.service"
 MARKER="# installed by braind v1 install.sh"
 BIN_MARKER="$BIN/.$NAME.braind-v1"
+DECIDE_BIN="$BIN/braind-decide"
+DECIDE_MARKER="$BIN/.braind-decide.braind-v1"
+PROVE_RS_BIN="$BIN/braind-prove-rs"
+PROVE_RS_MARKER="$BIN/.braind-prove-rs.braind-v1"
 # The headersHelper a user-scope registration runs: installed beside the
 # binary so the registration outlives the source checkout.
 HELPER="$BIN/$NAME-auth-headers"
@@ -471,6 +475,15 @@ if kind == "brains":
         )
     )
     print("same" if ok_args and ok_env else "different")
+elif kind in ("decide", "prove-rs"):
+    ok_args = len(args) == 0
+    env = row.get("env")
+    ok_env = (
+        isinstance(env, dict)
+        and isinstance(env.get("BRAIND_HOME"), str)
+        and os.path.realpath(env["BRAIND_HOME"]) == os.path.realpath(expected_home)
+    )
+    print("same" if ok_args and ok_env else "different")
 elif kind == "lean4":
     ok_args = len(args) == 0
     ok_env = True
@@ -667,6 +680,7 @@ if check_codex:
         "skills/create-brain/SKILL.md",
         "skills/create-skill/SKILL.md",
         "skills/decide/SKILL.md",
+        "skills/prove-rs/SKILL.md",
         "skills/detach/SKILL.md",
         "skills/discover/SKILL.md",
         "skills/forget/SKILL.md",
@@ -786,6 +800,16 @@ detect_mcp_harnesses() { # prints comma-separated subset of claude,codex,agy
 if [ -e "$BIN/$NAME" ] && [ ! -e "$BIN_MARKER" ] && [ "$REPLACE" = 0 ]; then
   die "$BIN/$NAME exists and was not installed by this script (another braind?). Pick another --name, or pass --replace."
 fi
+STANDALONE_MCP_INSTALL=0
+if [ "$CLIENT_ONLY" = 0 ] && [ "$NAME" = braind ]; then
+  STANDALONE_MCP_INSTALL=1
+  if [ -e "$DECIDE_BIN" ] && [ ! -e "$DECIDE_MARKER" ] && [ "$REPLACE" = 0 ]; then
+    die "$DECIDE_BIN exists and was not installed by this script. Pass --replace to replace it."
+  fi
+  if [ -e "$PROVE_RS_BIN" ] && [ ! -e "$PROVE_RS_MARKER" ] && [ "$REPLACE" = 0 ]; then
+    die "$PROVE_RS_BIN exists and was not installed by this script. Pass --replace to replace it."
+  fi
+fi
 # The helper has its own marker: an install from before the helper existed
 # left the binary's marker, which cannot vouch for a file at the helper's
 # path. A byte-identical copy of ours is adopted.
@@ -868,6 +892,18 @@ if [ "$MCP_REGISTER" = 1 ] && [ "$DRY" = 0 ] && command -v muse >/dev/null && [ 
     different) die "muse: an MCP server named $MUSE_BRAINS_NAME already exists with a different command or BRAIND_HOME. Rerun with --replace to replace it." ;;
     *) die "muse: cannot determine whether an MCP server named $MUSE_BRAINS_NAME is already registered (the muse query failed or its output did not parse); nothing has been changed yet. Fix the muse CLI, or rerun with --replace to replace any such entry." ;;
   esac
+  if [ "$STANDALONE_MCP_INSTALL" = 1 ]; then
+    case "$(MUSE_SETTINGS_EFF="$MUSE_SETTINGS_EFF" muse_state braind-decide BRAIND_HOME "$HOME_DIR" "$DECIDE_BIN")" in
+      absent|same) ;;
+      different) die "muse: an MCP server named braind-decide already exists with a different command or BRAIND_HOME. Rerun with --replace to replace it." ;;
+      *) die "muse: cannot determine whether an MCP server named braind-decide is already registered; nothing has been changed yet. Fix the muse CLI, or rerun with --replace." ;;
+    esac
+    case "$(MUSE_SETTINGS_EFF="$MUSE_SETTINGS_EFF" muse_state braind-prove-rs BRAIND_HOME "$HOME_DIR" "$PROVE_RS_BIN")" in
+      absent|same) ;;
+      different) die "muse: an MCP server named braind-prove-rs already exists with a different command or BRAIND_HOME. Rerun with --replace to replace it." ;;
+      *) die "muse: cannot determine whether an MCP server named braind-prove-rs is already registered; nothing has been changed yet. Fix the muse CLI, or rerun with --replace." ;;
+    esac
+  fi
   if [ "$LEAN4_WILL_REGISTER" = 1 ]; then
     case "$(muse_state lean4 "" "" "$LEAN_BEAM_BIN")" in
       absent|same) ;;
@@ -938,6 +974,18 @@ if [ "$MCP_REGISTER" = 1 ]; then
         different) release_agents_lock; die "$_h: an MCP server named $MUSE_BRAINS_NAME already exists in $_cfg with a different command/config. Rerun with --replace to replace it." ;;
         *) release_agents_lock; die "$_h: cannot parse MCP config at $_cfg; nothing has been changed yet." ;;
       esac
+      if [ "$STANDALONE_MCP_INSTALL" = 1 ]; then
+        case "$(harness_mcp_state "$_h" "$_cfg" braind-decide "$DECIDE_BIN" "$HOME_DIR" decide "$CLIENT_ONLY")" in
+          absent|same) ;;
+          different) release_agents_lock; die "$_h: an MCP server named braind-decide already exists in $_cfg with a different command/config. Rerun with --replace to replace it." ;;
+          *) release_agents_lock; die "$_h: cannot parse MCP config at $_cfg; nothing has been changed yet." ;;
+        esac
+        case "$(harness_mcp_state "$_h" "$_cfg" braind-prove-rs "$PROVE_RS_BIN" "$HOME_DIR" prove-rs "$CLIENT_ONLY")" in
+          absent|same) ;;
+          different) release_agents_lock; die "$_h: an MCP server named braind-prove-rs already exists in $_cfg with a different command/config. Rerun with --replace to replace it." ;;
+          *) release_agents_lock; die "$_h: cannot parse MCP config at $_cfg; nothing has been changed yet." ;;
+        esac
+      fi
       if [ "$LEAN4_WILL_REGISTER" = 1 ]; then
         case "$(harness_mcp_state "$_h" "$_cfg" lean4 "$LEAN_BEAM_BIN" "" lean4 "$CLIENT_ONLY")" in
           absent|same) ;;
@@ -987,7 +1035,11 @@ braind_md_args=(--home "$HOME_DIR")
 
 # --- build + install ----------------------------------------------------
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
-run cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" -p braind --features "$FEATURES"
+if [ "$STANDALONE_MCP_INSTALL" = 1 ]; then
+  run cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" -p braind --features "$FEATURES" -p braind-decide-mcp -p braind-prove-rs-mcp
+else
+  run cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" -p braind --features "$FEATURES"
+fi
 if [ "$CLIENT_ONLY" = 1 ]; then
   run mkdir -p "$BIN" "$HOME_DIR"
   run install -m755 "$TARGET_DIR/release/braind" "$BIN/$NAME"
@@ -999,10 +1051,20 @@ else
   run mkdir -p "$BIN" "$HOME_DIR" "$UNIT_DIR"
   run install -m755 "$TARGET_DIR/release/braind" "$BIN/$NAME"
   run install -m755 "$HELPER_SRC" "$HELPER"
+  if [ "$STANDALONE_MCP_INSTALL" = 1 ]; then
+    run install -m755 "$TARGET_DIR/release/braind-decide" "$DECIDE_BIN"
+    run install -m755 "$TARGET_DIR/release/braind-prove-rs" "$PROVE_RS_BIN"
+  fi
   if [ "$DRY" = 0 ]; then
     git -C "$REPO_ROOT" rev-parse HEAD >"$BIN_MARKER" 2>/dev/null || date -u >"$BIN_MARKER"
     cp "$BIN_MARKER" "$HELPER_MARKER"
-    say "installed $BIN/$NAME and $HELPER"
+    if [ "$STANDALONE_MCP_INSTALL" = 1 ]; then
+      cp "$BIN_MARKER" "$DECIDE_MARKER"
+      cp "$BIN_MARKER" "$PROVE_RS_MARKER"
+      say "installed $BIN/$NAME, $HELPER, $DECIDE_BIN, and $PROVE_RS_BIN"
+    else
+      say "installed $BIN/$NAME and $HELPER"
+    fi
   fi
 fi
 
@@ -1037,6 +1099,25 @@ CFG
   fi
 else
   say "keeping existing $HOME_DIR/config.toml"
+fi
+if [ "$STANDALONE_MCP_INSTALL" = 1 ]; then
+  if [ ! -f "$HOME_DIR/prove-rs.toml" ]; then
+    if [ "$DRY" = 1 ]; then
+      echo "  would write $HOME_DIR/prove-rs.toml (trusted_repo_roots = [])"
+    else
+      (
+        umask 077
+        cat >"$HOME_DIR/prove-rs.toml" <<PROVE_CFG
+# Fail-closed repository allowlist for braind-prove-rs and braind verify replay/freshness.
+# Add absolute repo root paths to allow local Cargo/Charon/Aeneas/Kani/Lean execution.
+trusted_repo_roots = []
+PROVE_CFG
+      )
+      say "wrote $HOME_DIR/prove-rs.toml (trusted_repo_roots = [])"
+    fi
+  else
+    say "keeping existing $HOME_DIR/prove-rs.toml"
+  fi
 fi
 
 # --- systemd user unit (skipped for --client-only) ------------------------
@@ -1094,7 +1175,7 @@ if [ "$SEED_RUN" = 1 ]; then
   # installer-owned local seeding to another daemon.
   (cd "$REPO_ROOT" && run env -u BRAIND_GRPC_URL BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" corpus import seeds/braind \
     --transport http --brain skills/braind --create \
-    --description "how to use braind: the procedures behind the ten skills")
+    --description "how to use braind: the procedures behind the eleven skills")
   (cd "$REPO_ROOT" && run env -u BRAIND_GRPC_URL BRAIND_HOME="$HOME_DIR" "$BIN/$NAME" corpus import seeds/review \
     --transport http --brain skills/review --create \
     --description "how to request and handle independent reviews by other models (codex, claude, gemini, muse)")
@@ -1139,6 +1220,10 @@ REGISTERED_HARNESSES=""
 if [ "$MCP_REGISTER" = 1 ]; then
   if command -v muse >/dev/null; then
     MUSE_SETTINGS_EFF="$MUSE_SETTINGS_EFF" register_muse "$MUSE_BRAINS_NAME" "BRAIND_HOME=$HOME_DIR" "${MUSE_BRAINS_CMD[@]}"
+    if [ "$STANDALONE_MCP_INSTALL" = 1 ]; then
+      MUSE_SETTINGS_EFF="$MUSE_SETTINGS_EFF" register_muse braind-decide "BRAIND_HOME=$HOME_DIR" "$DECIDE_BIN"
+      MUSE_SETTINGS_EFF="$MUSE_SETTINGS_EFF" register_muse braind-prove-rs "BRAIND_HOME=$HOME_DIR" "$PROVE_RS_BIN"
+    fi
     if [ "$LEAN4_WILL_REGISTER" = 1 ] && { [ -x "$LEAN_BEAM_BIN" ] || [ "$DRY" = 1 ]; }; then
       register_muse lean4 "" "$LEAN_BEAM_BIN"
     fi
@@ -1160,6 +1245,10 @@ if [ "$MCP_REGISTER" = 1 ]; then
         continue
       fi
       register_harness "$_h" "$MUSE_BRAINS_NAME" brains "$BIN/$NAME" "$HOME_DIR" shim --harness "$_h"
+      if [ "$STANDALONE_MCP_INSTALL" = 1 ]; then
+        register_harness "$_h" braind-decide decide "$DECIDE_BIN" "$HOME_DIR"
+        register_harness "$_h" braind-prove-rs prove-rs "$PROVE_RS_BIN" "$HOME_DIR"
+      fi
       if [ "$LEAN4_WILL_REGISTER" = 1 ] && { [ -x "$LEAN_BEAM_BIN" ] || [ "$DRY" = 1 ]; }; then
         register_harness "$_h" lean4 lean4 "$LEAN_BEAM_BIN" ""
       fi

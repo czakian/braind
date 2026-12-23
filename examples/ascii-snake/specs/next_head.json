@@ -1,0 +1,12 @@
+{
+  "intent": "Compute the next head cell strictly inside 0..width x 0..height without integer overflow or underflow, returning None on invalid dimensions, out-of-bounds head, or wall hit.",
+  "domain": { "kind": "unrestricted" },
+  "ensures": [
+    "Some(p) implies p.x < width && p.y < height",
+    "Some(p) implies p is exactly one cell from head in dir",
+    "None implies invalid dimensions, head out of bounds, or moving past wall"
+  ],
+  "panic_policy": { "kind": "no_panic" },
+  "intended_payoffs": ["check_elision", "upstack_refinement"],
+  "guarantees": { "totality_no_panic": true }
+}

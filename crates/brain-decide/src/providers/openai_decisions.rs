@@ -90,7 +90,7 @@ impl Default for OpenAiDecisionsConfig {
             api_key_env: None,
             prompt_cache_key: None,
             timeout: Duration::from_secs(30),
-            budget: BudgetLimits::free_tier(),
+            budget: BudgetLimits::unbounded(),
         }
     }
 }

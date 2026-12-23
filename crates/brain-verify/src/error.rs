@@ -16,6 +16,8 @@ pub enum VerifyError {
     InvalidReceipt(String),
     #[error("path containment violation: {0}")]
     PathViolation(String),
+    #[error("untrusted repository root: {0}")]
+    UntrustedRepoRoot(String),
     #[error("toolchain error: {0}")]
     Toolchain(String),
     #[error("invalid Charon LLBC output: {0}")]

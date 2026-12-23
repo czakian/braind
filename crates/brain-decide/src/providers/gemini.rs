@@ -78,7 +78,7 @@ impl Default for GeminiDecisionsConfig {
             api_key_file: None,
             api_key_env: None,
             timeout: Duration::from_secs(30),
-            budget: BudgetLimits::free_tier(),
+            budget: BudgetLimits::unbounded(),
         }
     }
 }

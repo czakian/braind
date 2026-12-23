@@ -1,0 +1,12 @@
+{
+  "intent": "Render a bordered width x height ASCII Snake frame into caller buffer without panicking, returning Err(1) for invalid dimensions, Err(2) for short buffer, and Ok(needed) otherwise.",
+  "domain": { "kind": "unrestricted" },
+  "ensures": [
+    "Ok(n) implies n == (height + 2) * (width + 3)",
+    "Err(1) iff width/height outside 1..=256",
+    "Err(2) iff valid dims and out.len() < (height + 2) * (width + 3)"
+  ],
+  "panic_policy": { "kind": "no_panic" },
+  "intended_payoffs": ["check_elision"],
+  "guarantees": { "totality_no_panic": true }
+}

@@ -9,21 +9,18 @@ description: "Run calibrated closed-set boolean, choice, and rubric decisions ov
 
 - **For:** closed-set classification, routing, gating, and rubric scoring over
   shared typed `InputBlock`s (`prose`, `code`, `diff`, `spec`, `record`,
-  `command_output`, `table`, `json`, `image`, `document`). Stateless; works with zero
-  attached brains. For verification routing, prefer `mcp__brains__verify`
-  (`op: "triage"`).
-- **Tools:** the `brains` MCP server's `mcp__brains__decide` (and
-  `mcp__brains__verify` for triage/replay, `mcp__brains__think` to read the
-  procedure). CLI equivalent:
-  `braind decide --request <file.json|-> [--profile <name>]`.
+  `command_output`, `table`, `json`, `image`, `document`). Stateless and
+  daemon-free. For Rust verification triage/replay, use `braind-prove-rs`
+  (`$prove-rs`).
+- **Tools:** the standalone `braind-decide` MCP server (`decide`). CLI
+  equivalent: `braind decide --request <file.json|-> [--profile <name> | --profiles <p1,p2>]`.
 - **Defaults:** keep `render_format` unset (`structured_xml`, `-16.5%` tokens
   vs `canonical_json`). Default profile is `gemini` (`gemini-decision-2`).
   Pass `profile: "gemini"` or `profile: "openai"` (`gpt-6-luna` on
   `/v1/decisions`; 1–400 questions, 2–10 rubric levels, no `document`) for a
   single model (`answers[qid]`), or `profiles: ["gemini", "openai"]`
   (`--profiles gemini,openai` on CLI) to evaluate both side-by-side
-  (`results[profile].answers[qid]`; prepares and reserves budget across every
-  model before any call).
+  (`results[profile].answers[qid]`; preflights every model before any call).
 - **Credentials / Local Model:** live calls require **either** an API key
   (`~/.braind/gemini_api_key` `0600` / `GEMINI_API_KEY` for `gemini`;
   `~/.braind/openai_api_key` `0600` / `OPENAI_API_KEY` for `openai`) **or** a
@@ -32,9 +29,10 @@ description: "Run calibrated closed-set boolean, choice, and rubric decisions ov
   produces deterministic offline test data only (not real inference); if a
   requested model has no key or local endpoint configured, stop and ask the
   user to configure one.
-- **Never:** paste API keys into requests or logs, bypass `BudgetGuard` caps,
-  or retry `402`/`429` quota errors in a loop. Treat low confidence as
-  uncertainty, not a forced verdict.
+- **Never:** paste API keys into requests or logs or retry `402`/`429` quota
+  errors in a loop. No local throttle is enabled by default — upstream
+  OpenAI/Gemini account spend limits govern live usage. Treat low confidence
+  as uncertainty, not a forced verdict.
 
 **The procedure** lives in the `skills/braind` brain, where agents improve
 it by relearning — not in this file. Fetch it first:

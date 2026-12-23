@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VerifyError};
 
-pub const MANIFEST_SCHEMA: &str = "brain-verify/manifest@1";
-pub const PROOF_RECEIPT_SCHEMA: &str = "brain-verify/proof-receipt@1";
+pub const MANIFEST_SCHEMA: &str = "brain-verify/manifest@2";
+pub const PROOF_RECEIPT_SCHEMA: &str = "brain-verify/proof-receipt@2";
 pub const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
 
 fn default_toolchain_file() -> PathBuf {
@@ -48,6 +48,8 @@ pub struct VerifyManifest {
     #[serde(default)]
     pub audit: Option<AuditSpec>,
     #[serde(default)]
+    pub obligations: Vec<ObligationSpec>,
+    #[serde(default)]
     pub negatives: Vec<NegativeMutationSpec>,
     #[serde(default)]
     pub comparator: Option<ComparatorSpec>,
@@ -62,6 +64,8 @@ pub struct RustExtractSpec {
     pub edition: String,
     #[serde(default)]
     pub crate_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -70,6 +74,39 @@ pub struct LeanModuleSpec {
     pub name: String,
     #[serde(default = "default_true")]
     pub emit_olean: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ObligationKind {
+    RustImpl,
+    LeanSpec,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ObligationSpec {
+    pub id: String,
+    pub obligation_kind: ObligationKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub proves_totality: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_pred_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_witness_theorem: Option<String>,
+    pub expected_prop_module: String,
+    pub expected_prop_name: String,
+    pub submitted_theorem: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -287,6 +324,22 @@ pub fn resolve_contained_manifest(manifest_path: &Path, repo_root: &Path) -> Res
         .map_err(|_| VerifyError::PathViolation("manifest escaped repo_root".into()))?;
     let norm = validate_rel_path(rel, "manifest_path")?;
     Ok((canonical_manifest, norm))
+}
+
+pub(crate) fn validate_lean_ident(name: &str, label: &str) -> Result<()> {
+    if name.is_empty()
+        || !name.split('.').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'')
+        })
+    {
+        return Err(VerifyError::InvalidManifest(format!(
+            "{label}: invalid Lean identifier {name:?}"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_module_name(name: &str, label: &str) -> Result<()> {
@@ -508,6 +561,17 @@ impl VerifyManifest {
                     "rust_extract.entry must have a UTF-8 file stem".into(),
                 ));
             }
+            for feat in &extract.features {
+                if feat.is_empty()
+                    || !feat
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "invalid rust_extract.features entry {feat:?}"
+                    )));
+                }
+            }
         }
 
         let mut seen_modules = BTreeSet::new();
@@ -557,6 +621,113 @@ impl VerifyManifest {
                     return Err(VerifyError::InvalidManifest(format!(
                         "module name {reserved_mod:?} is reserved for the engine audit driver"
                     )));
+                }
+            }
+        }
+
+        if self.audit.is_some() && self.obligations.is_empty() {
+            return Err(VerifyError::InvalidManifest(
+                "manifest@2 with [audit] requires at least one [[obligations]] entry".into(),
+            ));
+        }
+        if !self.obligations.is_empty() && self.audit.is_none() {
+            return Err(VerifyError::InvalidManifest(
+                "manifest@2 with [[obligations]] requires an [audit] section".into(),
+            ));
+        }
+
+        let mut seen_obligations = BTreeSet::new();
+        for (idx, ob) in self.obligations.iter().enumerate() {
+            let label = format!("obligations[{idx}]");
+            if ob.id.trim().is_empty() {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "{label}.id must not be empty"
+                )));
+            }
+            if !seen_obligations.insert(ob.id.clone()) {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "duplicate obligation id {:?}",
+                    ob.id
+                )));
+            }
+            validate_module_name(&ob.expected_prop_module, &format!("{label}.expected_prop_module"))?;
+            let prop_mod_emitted = self
+                .lean_modules
+                .iter()
+                .any(|m| m.name == ob.expected_prop_module && m.emit_olean);
+            if !prop_mod_emitted {
+                return Err(VerifyError::InvalidManifest(format!(
+                    "{label}.expected_prop_module {:?} must be listed in lean_modules with emit_olean=true",
+                    ob.expected_prop_module
+                )));
+            }
+            validate_lean_ident(&ob.expected_prop_name, &format!("{label}.expected_prop_name"))?;
+            validate_lean_ident(&ob.submitted_theorem, &format!("{label}.submitted_theorem"))?;
+            if let Some(sp) = &ob.spec_path {
+                let _ = validate_rel_path(sp, &format!("{label}.spec_path"))?;
+                if ob.spec_sha256.is_none() {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "{label}.spec_path requires spec_sha256"
+                    )));
+                }
+            }
+            if let Some(sha) = &ob.spec_sha256 {
+                if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "{label}.spec_sha256 must be 64 hex chars, got {sha:?}"
+                    )));
+                }
+            }
+            match ob.obligation_kind {
+                ObligationKind::RustImpl => {
+                    if self.rust_extract.is_none() {
+                        return Err(VerifyError::InvalidManifest(format!(
+                            "{label}: obligation_kind=\"rust_impl\" requires [rust_extract]"
+                        )));
+                    }
+                    let sym = ob.target_symbol.as_deref().ok_or_else(|| {
+                        VerifyError::InvalidManifest(format!(
+                            "{label}: obligation_kind=\"rust_impl\" requires target_symbol"
+                        ))
+                    })?;
+                    validate_lean_ident(sym, &format!("{label}.target_symbol"))?;
+                }
+                ObligationKind::LeanSpec => {
+                    if ob.target_symbol.is_some() {
+                        return Err(VerifyError::InvalidManifest(format!(
+                            "{label}: obligation_kind=\"lean_spec\" must omit target_symbol"
+                        )));
+                    }
+                }
+            }
+            if !ob.proves_totality {
+                if ob.domain_pred_name.is_some() || ob.domain_witness_theorem.is_some() {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "{label}: domain_pred_name/domain_witness_theorem require proves_totality=true"
+                    )));
+                }
+            } else {
+                if ob.obligation_kind != ObligationKind::RustImpl {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "{label}: proves_totality=true requires obligation_kind=\"rust_impl\""
+                    )));
+                }
+                if ob.spec_path.is_none() || ob.spec_sha256.is_none() {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "{label}: proves_totality=true requires spec_path and spec_sha256"
+                    )));
+                }
+                match (&ob.domain_pred_name, &ob.domain_witness_theorem) {
+                    (Some(dom), Some(wit)) => {
+                        validate_lean_ident(dom, &format!("{label}.domain_pred_name"))?;
+                        validate_lean_ident(wit, &format!("{label}.domain_witness_theorem"))?;
+                    }
+                    (None, None) => {}
+                    _ => {
+                        return Err(VerifyError::InvalidManifest(format!(
+                            "{label}: domain_pred_name and domain_witness_theorem must be provided together"
+                        )));
+                    }
                 }
             }
         }
@@ -672,6 +843,11 @@ impl VerifyManifest {
         }
         if let Some(comp) = &self.comparator {
             paths.insert(validate_rel_path(&comp.config, "comparator.config")?);
+        }
+        for ob in &self.obligations {
+            if let Some(sp) = &ob.spec_path {
+                paths.insert(validate_rel_path(sp, "obligations.spec_path")?);
+            }
         }
         Ok(paths)
     }

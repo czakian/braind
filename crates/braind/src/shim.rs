@@ -184,10 +184,10 @@ impl ShimLabels {
     }
 }
 
-/// The closed fourteen, in registry order — membership decides the RPC.
-const VERBS: [&str; 14] = [
+/// The closed twelve, in registry order — membership decides the RPC.
+const VERBS: [&str; 12] = [
     "attach", "detach", "discover", "delete", "think", "learn", "relearn", "forget", "plan",
-    "state", "query", "bus", "decide", "verify",
+    "state", "query", "bus",
 ];
 
 /// The OS-level cause under a transport error (the `io::Error` a
@@ -1403,8 +1403,6 @@ impl ShimClient {
             "state" => client.state(req).await,
             "query" => client.query(req).await,
             "bus" => client.bus(req).await,
-            "decide" => client.decide(req).await,
-            "verify" => client.verify(req).await,
             // Gated on VERBS membership by callers; refuse loudly
             // rather than guess an RPC if that ever drifts.
             other => {

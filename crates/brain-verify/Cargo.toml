@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 brain-decide.workspace = true
+libc = "0.2"
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

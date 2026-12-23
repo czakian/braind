@@ -890,8 +890,8 @@ async fn main() {
     }
     for t in &decide.triage_cases {
         println!(
-            "  triage {:<28} exp={:?} got={:?} conf={:.2} roi={:.2} {}",
-            t.id, t.expected, t.actual, t.route_confidence, t.formal_roi, t.passed
+            "  triage {:<28} cov={:?} aeneas={:?} elision={:?} mand={:?} {}",
+            t.id, t.coverage, t.aeneas_fit, t.check_elision_payoff, t.mandatory_obligations, t.passed
         );
     }
     println!(

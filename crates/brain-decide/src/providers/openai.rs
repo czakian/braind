@@ -51,7 +51,7 @@ impl Default for OpenAiCompatConfig {
             use_logprobs: false,
             max_output_tokens: DEFAULT_OPENAI_MAX_OUTPUT_TOKENS,
             timeout: Duration::from_secs(60),
-            budget: BudgetLimits::free_tier(),
+            budget: BudgetLimits::unbounded(),
         }
     }
 }

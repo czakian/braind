@@ -831,22 +831,6 @@ impl pb::braind_server::Braind for BraindService {
         self.verb("bus", request).await
     }
 
-    type DecideStream = ReplyStream;
-    async fn decide(
-        &self,
-        request: Request<VerbRequest>,
-    ) -> Result<Response<Self::DecideStream>, Status> {
-        self.verb("decide", request).await
-    }
-
-    type VerifyStream = ReplyStream;
-    async fn verify(
-        &self,
-        request: Request<VerbRequest>,
-    ) -> Result<Response<Self::VerifyStream>, Status> {
-        self.verb("verify", request).await
-    }
-
     type DetachStream = ReplyStream;
     async fn detach(
         &self,

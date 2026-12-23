@@ -1,4 +1,4 @@
-schema = "brain-verify/manifest@1"
+schema = "brain-verify/manifest@2"
 name = "braind-kernels"
 toolchain_file = "verification/lean-toolchain"
 work_subdir = "verification"
@@ -49,19 +49,175 @@ module = "Audit"
 expected_index = "verification/index.json"
 allowed_axioms = ["propext", "Classical.choice", "Quot.sound"]
 
+[[obligations]]
+id = "delivery-first-gap"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.ack.advance"
+expected_prop_module = "Controls"
+expected_prop_name = "Delivery.firstGapProp"
+submitted_theorem = "Delivery.firstGap"
+
+[[obligations]]
+id = "search-page-limit"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.page.reach"
+expected_prop_module = "Controls"
+expected_prop_name = "Search.pageLimitProp"
+submitted_theorem = "Search.pageLimit"
+
+[[obligations]]
+id = "search-merge-prefix"
+obligation_kind = "lean_spec"
+expected_prop_module = "Partitions"
+expected_prop_name = "Search.mergePrefixProp"
+submitted_theorem = "Search.mergePrefix"
+
+[[obligations]]
+id = "search-exact-page"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.page.reach"
+expected_prop_module = "Partitions"
+expected_prop_name = "Search.exactPageProp"
+submitted_theorem = "Search.exactPage"
+
+[[obligations]]
+id = "search-dense-pruning-counterexample"
+obligation_kind = "lean_spec"
+expected_prop_module = "Partitions"
+expected_prop_name = "Search.densePruningCanLoseWinnerProp"
+submitted_theorem = "Search.densePruningCanLoseWinner"
+
+[[obligations]]
+id = "colbert-score"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.maxsim.score"
+expected_prop_module = "MaxSim"
+expected_prop_name = "ColBERT.scoreProp"
+submitted_theorem = "ColBERT.score"
+
+[[obligations]]
+id = "colbert-best-le"
+obligation_kind = "lean_spec"
+expected_prop_module = "MaxSim"
+expected_prop_name = "ColBERT.bestLeProp"
+submitted_theorem = "ColBERT.best_le"
+
+[[obligations]]
+id = "colbert-dominates"
+obligation_kind = "lean_spec"
+expected_prop_module = "MaxSim"
+expected_prop_name = "ColBERT.dominatesProp"
+submitted_theorem = "ColBERT.dominates"
+
+[[obligations]]
+id = "colbert-joint-rerank"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.maxsim.score"
+expected_prop_module = "MaxSim"
+expected_prop_name = "ColBERT.jointRerankProp"
+submitted_theorem = "ColBERT.jointRerank"
+
+[[obligations]]
+id = "colbert-singleton-pools"
+obligation_kind = "lean_spec"
+expected_prop_module = "MaxSim"
+expected_prop_name = "ColBERT.singletonPoolsProp"
+submitted_theorem = "ColBERT.singletonPools"
+
+[[obligations]]
+id = "decide-budget-admit"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.budget.admit_budget"
+expected_prop_module = "DecideVerify"
+expected_prop_name = "Decide.budgetAdmitProp"
+submitted_theorem = "Decide.budgetAdmit"
+
+[[obligations]]
+id = "decide-boolean-pair-consensus"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.consensus.adjudicate_boolean_pair"
+expected_prop_module = "DecideVerify"
+expected_prop_name = "Decide.booleanPairConsensusProp"
+submitted_theorem = "Decide.booleanPairConsensus"
+
+[[obligations]]
+id = "verify-has-any-check-iff"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.triage.has_any_check_counts"
+expected_prop_module = "DecideVerify"
+expected_prop_name = "Verify.hasAnyCheckIffProp"
+submitted_theorem = "Verify.hasAnyCheckIff"
+
+[[obligations]]
+id = "verify-triage-eval-v2"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.triage.eval_triage_v2"
+expected_prop_module = "DecideVerify"
+expected_prop_name = "Verify.triageEvalV2Prop"
+submitted_theorem = "Verify.triageEvalV2"
+
+[[obligations]]
+id = "verify-aeneas-fit-bounds"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.triage.eval_triage_v2"
+expected_prop_module = "DecideVerify"
+expected_prop_name = "Verify.aeneasFitBoundsProp"
+submitted_theorem = "Verify.aeneasFitBounds"
+
+[[obligations]]
+id = "verify-check-elision-bounds"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.triage.eval_triage_v2"
+expected_prop_module = "DecideVerify"
+expected_prop_name = "Verify.checkElisionBoundsProp"
+submitted_theorem = "Verify.checkElisionBounds"
+
+[[obligations]]
+id = "verify-halting-bounds"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.triage.eval_triage_v2"
+expected_prop_module = "DecideVerify"
+expected_prop_name = "Verify.haltingBoundsProp"
+submitted_theorem = "Verify.haltingBounds"
+
+[[obligations]]
+id = "verify-kani-fit-precedence"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.triage.eval_triage_v2"
+expected_prop_module = "DecideVerify"
+expected_prop_name = "Verify.kaniFitPrecedenceProp"
+submitted_theorem = "Verify.kaniFitPrecedence"
+
+[[obligations]]
+id = "verify-pool-signal-pair"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.triage.pool_signal_pair"
+expected_prop_module = "DecideVerify"
+expected_prop_name = "Verify.poolSignalPairSpecProp"
+submitted_theorem = "Verify.poolSignalPairSpec"
+
+[[obligations]]
+id = "verify-obligation-precedes"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.triage.obligation_precedes"
+expected_prop_module = "DecideVerify"
+expected_prop_name = "Verify.obligationPrecedesSpecProp"
+submitted_theorem = "Verify.obligationPrecedesSpec"
+
+[[obligations]]
+id = "verify-freshness-admit"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.freshness.check_receipt_freshness"
+expected_prop_module = "DecideVerify"
+expected_prop_name = "Verify.freshnessAdmitProp"
+submitted_theorem = "Verify.freshnessAdmit"
+
 [[negatives]]
 name = "budget-off-by-one-tpm-boundary"
 file = "crates/brain-decide/src/budget_kernel.rs"
 find = "if tpm_used > tpm_cap || req_tokens > tpm_cap - tpm_used {"
 replace = "if tpm_used > tpm_cap || req_tokens >= tpm_cap - tpm_used {"
 expect_substring = "is not definitionally equal"
-
-[[negatives]]
-name = "triage-off-by-one-roi-downgrade"
-file = "crates/brain-verify/src/triage_kernel.rs"
-find = "if roi_bp < min_formal_roi_bp {"
-replace = "if roi_bp <= min_formal_roi_bp {"
-expect_substring = "unsolved goals"
 
 [[negatives]]
 name = "freshness-inverted-inputs-guard"
@@ -71,8 +227,31 @@ replace = "if !all_inputs_match {"
 expect_substring = "Type mismatch"
 
 [[negatives]]
-name = "consensus-downgrade-on-disagree"
+name = "triage-v2-collapse-opt-incomplete-to-zero"
 file = "crates/brain-verify/src/triage_kernel.rs"
-find = "if route_strength(a) >= route_strength(b) {"
-replace = "if route_strength(a) <= route_strength(b) {"
-expect_substring = "unsolved goals"
+find = """let check_elision_payoff = if !inp.checks.opt_elision_complete {
+        ScoreOut::Unassessed"""
+replace = """let check_elision_payoff = if !inp.checks.opt_elision_complete {
+        ScoreOut::Assessed(0)"""
+
+[[negatives]]
+name = "triage-v2-pool-spread-ge-off-by-one"
+file = "crates/brain-verify/src/triage_kernel.rs"
+find = "let excessive_spread = spread_bps > max_spread_bps;"
+replace = "let excessive_spread = spread_bps >= max_spread_bps;"
+
+[[negatives]]
+name = "triage-v2-invert-supported-confirmed"
+file = "crates/brain-verify/src/triage_kernel.rs"
+find = "Coverage::Blocked => ScoreOut::Assessed(0),"
+replace = "Coverage::Blocked => ScoreOut::Unassessed,"
+
+[[negatives]]
+name = "triage-v2-payoff-before-tier-sort"
+file = "crates/brain-verify/src/triage_kernel.rs"
+find = """if tier_a != tier_b {
+        return tier_a > tier_b;
+    }"""
+replace = """if tier_a != tier_b {
+        return tier_a < tier_b;
+    }"""

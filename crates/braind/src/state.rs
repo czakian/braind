@@ -404,10 +404,6 @@ pub struct AppState {
     pub embedder: Arc<dyn Embedder>,
     pub encoder: Arc<dyn LateInteractionEncoder>,
     pub projector: Projector,
-    /// Decision-model provider registry (`[decide]`).
-    pub decide: Arc<brain_decide::DecisionRegistry>,
-    /// Concurrency gate for local verification replays (`[verify] max_concurrent_replays`).
-    pub verify_permits: Arc<tokio::sync::Semaphore>,
     /// This host's origin: canonical names are `origin/<local name>`.
     pub origin: HostOrigin,
     open: RwLock<HashMap<BrainName, Arc<OpenBrain>>>,
@@ -595,24 +591,6 @@ impl AppState {
         if !sessions.is_empty() {
             tracing::info!(count = sessions.len(), "rehydrated live sessions");
         }
-        let cfg_path = home.root().join("config.toml").display().to_string();
-        config
-            .verify
-            .validate()
-            .map_err(|e| StoreError::InvalidManifest {
-                path: cfg_path.clone(),
-                detail: e,
-            })?;
-        let decide = Arc::new(
-            brain_decide::DecisionRegistry::from_config(&config.decide, Some(home.root()))
-                .map_err(|e| StoreError::InvalidManifest {
-                    path: cfg_path,
-                    detail: format!("[decide] {e}"),
-                })?,
-        );
-        let verify_permits = Arc::new(tokio::sync::Semaphore::new(
-            config.verify.max_concurrent_replays,
-        ));
         let projector = Projector {
             embedder: embedder.clone(),
             encoder: encoder.clone(),
@@ -625,8 +603,6 @@ impl AppState {
             embedder,
             encoder,
             projector,
-            decide,
-            verify_permits,
             origin,
             open: RwLock::new(HashMap::new()),
             sessions: std::sync::Mutex::new(sessions),

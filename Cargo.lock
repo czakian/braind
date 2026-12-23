@@ -569,6 +569,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "libc",
  "reqwest",
  "schemars 1.2.1",
  "serde",
@@ -673,6 +674,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "brain-decide",
+ "libc",
  "schemars 1.2.1",
  "serde",
  "serde_json",
@@ -717,6 +719,34 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ulid",
+]
+
+[[package]]
+name = "braind-decide-mcp"
+version = "0.1.0"
+dependencies = [
+ "brain-decide",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "braind-prove-rs-mcp"
+version = "0.1.0"
+dependencies = [
+ "brain-core",
+ "brain-decide",
+ "brain-verify",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
 ]
 
 [[package]]

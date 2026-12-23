@@ -52,8 +52,13 @@ private theorem token (h : Backend op dot api s q d) (i : Usize) (hi : i.val < q
       rwa [show d.val = j.val by omega]
   · exact ⟨Nat.zero_le _, rfl⟩
 
-theorem score (h : Backend op dot api s q d) :
-    maxsim.score api s q d ⦃ z => z = total op dot d.val q.val ⦄ := by
+abbrev scoreProp : Prop :=
+  ∀ {S V : Type} (op : Ops V) (dot : Nat → Nat → V) {api : maxsim.Scores S V} {s : S} {q d : Usize},
+    Backend op dot api s q d →
+    maxsim.score api s q d ⦃ z => z = total op dot d.val q.val ⦄
+
+theorem score : scoreProp := by
+  intro S V op dot api s q d h
   unfold maxsim.score
   simp [h.init]
   unfold maxsim.score_loop0
@@ -83,8 +88,12 @@ theorem score (h : Backend op dot api s q d) :
 -- bounds. This characterization includes negative matches and empty rows.
 def exactOps : Ops Int := ⟨0, 0, max, (· + ·)⟩
 
-theorem best_le (f : Nat → Nat → Int) (i d : Nat) (limit : Int) :
-    row exactOps f i d ≤ limit ↔ 0 ≤ limit ∧ ∀ j < d, f i j ≤ limit := by
+abbrev bestLeProp : Prop :=
+  ∀ (f : Nat → Nat → Int) (i d : Nat) (limit : Int),
+    row exactOps f i d ≤ limit ↔ 0 ≤ limit ∧ ∀ j < d, f i j ≤ limit
+
+theorem best_le : bestLeProp := by
+  intro f i d limit
   induction d with
   | zero => simp [row, exactOps]
   | succ d ih =>
@@ -101,9 +110,13 @@ theorem best_le (f : Nat → Nat → Int) (i d : Nat) (limit : Int) :
 
 -- Covers adding document tokens, improving a match, or reordering rows
 -- when each old match has a witness in the new document.
-theorem dominates (f g : Nat → Nat → Int) (d e qn : Nat)
-    (covers : ∀ i < qn, ∀ j < d, ∃ k < e, f i j ≤ g i k) :
-    total exactOps f d qn ≤ total exactOps g e qn := by
+abbrev dominatesProp : Prop :=
+  ∀ (f g : Nat → Nat → Int) (d e qn : Nat),
+    (∀ i < qn, ∀ j < d, ∃ k < e, f i j ≤ g i k) →
+    total exactOps f d qn ≤ total exactOps g e qn
+
+theorem dominates : dominatesProp := by
+  intro f g d e qn covers
   induction qn with
   | zero => exact Int.le_refl _
   | succ n ih =>
@@ -124,14 +137,18 @@ theorem dominates (f g : Nat → Nat → Int) (d e qn : Nat)
 def blend (weight mean sd prior : ℚ) (score : Int) : ℚ :=
   weight * (if sd > 1 / 1000000 then ((score : ℚ) - mean) / sd else 0) + prior
 
-theorem jointRerank {api : maxsim.Scores S Int} {a b : S} {e : Usize}
-    (f g : Nat → Nat → Int)
-    (left : Backend exactOps f api a q d) (right : Backend exactOps g api b q e)
-    (covers : ∀ i < q.val, ∀ j < d.val, ∃ k < e.val, f i j ≤ g i k)
-    (weight mean sd prior : ℚ) (nonneg : 0 ≤ weight) :
+abbrev jointRerankProp : Prop :=
+  ∀ {S : Type} {q d : Usize} {api : maxsim.Scores S Int} {a b : S} {e : Usize}
+    (f g : Nat → Nat → Int),
+    Backend exactOps f api a q d → Backend exactOps g api b q e →
+    (∀ i < q.val, ∀ j < d.val, ∃ k < e.val, f i j ≤ g i k) →
+    ∀ (weight mean sd prior : ℚ), 0 ≤ weight →
     maxsim.score api a q d ⦃ x =>
       maxsim.score api b q e ⦃ y =>
-        blend weight mean sd prior x ≤ blend weight mean sd prior y ⦄ ⦄ := by
+        blend weight mean sd prior x ≤ blend weight mean sd prior y ⦄ ⦄
+
+theorem jointRerank : jointRerankProp := by
+  intro S q d api a b e f g left right covers weight mean sd prior nonneg
   apply WP.spec_mono (score exactOps f left)
   rintro x rfl
   apply WP.spec_mono (score exactOps g right)
@@ -162,10 +179,12 @@ example (f : Nat → Nat → Int) (q d : Usize) :
 
 -- One candidate per partition. Normalizing each in isolation discards
 -- a strict preference that survives joint population normalization.
-theorem singletonPools :
-    blend 1 1 0 0 1 = blend 1 9 0 0 9 ∧
-    blend 1 5 4 0 1 < blend 1 5 4 0 9 := by
-  norm_num [blend]
+abbrev singletonPoolsProp : Prop :=
+  blend 1 1 0 0 1 = blend 1 9 0 0 9 ∧
+  blend 1 5 4 0 1 < blend 1 5 4 0 9
+
+theorem singletonPools : singletonPoolsProp := by
+  norm_num [singletonPoolsProp, blend]
 
 #print axioms singletonPools
 

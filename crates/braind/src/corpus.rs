@@ -224,8 +224,6 @@ impl Caller for GrpcCaller {
             "state" => client.state(req).await,
             "query" => client.query(req).await,
             "bus" => client.bus(req).await,
-            "decide" => client.decide(req).await,
-            "verify" => client.verify(req).await,
             other => return Err(format!("no verb RPC for tool {other:?}")),
         }
         .map_err(|s| {

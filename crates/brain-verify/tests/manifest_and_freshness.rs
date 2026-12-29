@@ -766,7 +766,7 @@ fn recompute_receipt_digests(receipt: &mut VerificationReceipt) {
         format!("{:x}", h.finalize())
     };
     let payload = json!({
-        "replay_policy": "engine-driver@8",
+        "replay_policy": "engine-driver@9",
         "manifest_sha256": receipt.manifest_sha256,
         "source_shas": receipt.source_shas,
         "claims": receipt.claims,

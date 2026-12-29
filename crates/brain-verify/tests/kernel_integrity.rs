@@ -143,3 +143,63 @@ fn verification_kernels_are_registered_for_extraction_and_audit() {
         }
     }
 }
+
+/// Cross-check the receipt's declared Rust inputs against rustc's actual
+/// module and include graph. The filename convention above cannot find
+/// indirect dependencies or an input that was removed from the crate.
+#[test]
+fn rustc_dependencies_match_the_proof_snapshot() {
+    use brain_verify::VerifyManifest;
+    use std::path::Path;
+    use std::process::Command;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let (manifest, _, _) =
+        VerifyManifest::load(&root.join("verification/verify.toml"), &root).unwrap();
+    let extract = manifest.rust_extract.unwrap();
+    let work = root.join(manifest.work_subdir.unwrap());
+    let out = tempfile::tempdir().unwrap();
+    let mut rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+    rustc
+        .current_dir(&work)
+        .args([
+            "--crate-name=kernels",
+            "--crate-type=lib",
+            "--emit=dep-info",
+        ])
+        .arg(format!("--edition={}", extract.edition))
+        .arg("--out-dir")
+        .arg(out.path());
+    for feature in extract.features {
+        rustc.args(["--cfg", &format!("feature=\"{feature}\"")]);
+    }
+    let status = rustc.arg(extract.entry).status().unwrap();
+    assert!(status.success(), "rustc could not enumerate proof inputs");
+    let deps = std::fs::read_to_string(out.path().join("kernels.d")).unwrap();
+    // Read rustc's individual empty rules, avoiding the multi-path target
+    // line. This repository's kernels must not depend on environment values.
+    let mut actual = BTreeSet::new();
+    for line in deps.lines().skip(1).filter(|s| !s.is_empty()) {
+        let dep = line
+            .strip_suffix(':')
+            .unwrap_or_else(|| panic!("unexpected proof dependency: {line}"));
+        let full = work.join(dep.replace("\\ ", " ")).canonicalize().unwrap();
+        actual.insert(
+            full.strip_prefix(&root)
+                .expect("external kernel input")
+                .to_owned(),
+        );
+    }
+    let declared: BTreeSet<_> = manifest
+        .copy_sources
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+        .collect();
+    assert_eq!(
+        declared, actual,
+        "align copy_sources with the actual Rust extraction inputs"
+    );
+}

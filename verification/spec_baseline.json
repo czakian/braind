@@ -4,30 +4,32 @@
   "modules": {
     "verification/Audit.lean": {
       "order_digest": "bf58c90bff70343c176c88c44ed9af3c907531f619ec7ee20f93acdd3eb1a858",
-      "module_digest": "9394871876fb27d964d89f34621b3a9993d202a982ee20ab2744f0d04db222dd",
+      "module_digest": "5b1faeaedd9ed0844b7ec5455b26fb51bd3bf296e7a2fb41e0338e2d352e240b",
       "decls": {
-        "<prelude>": "9394871876fb27d964d89f34621b3a9993d202a982ee20ab2744f0d04db222dd"
+        "<prelude>": "5b1faeaedd9ed0844b7ec5455b26fb51bd3bf296e7a2fb41e0338e2d352e240b"
       }
     },
     "verification/ClassifyVerify.lean": {
-      "order_digest": "5539bdd89ec237a9d3ac853ddb9fc4c75f1eac618792aa33a8f0e3bf05b6e34a",
-      "module_digest": "7503b453b3420b89aafd4330a45bf6ad9eec7bd184054afd96ce4bc78d75100c",
+      "order_digest": "be5c38e8f91c8c07dee21f34d12c1d946572c2cf6cab8b41e465d12c6a6273e0",
+      "module_digest": "f0a1bee31c2bdab1d083342cdac0393a80b2ad288b7d30754b1fefc62f83613e",
       "decls": {
         "<prelude>": "e64491d7bd0d45851f1f011366a202b77a9045a70a2814ff6498013634f61882",
+        "abbrev acceptRecordsProp": "27b78ec7fa60a5af4965fab603ea418446ac9f1816cfb96701c33088a1cf9feb",
         "abbrev affirmativeShapeProp": "0357fdb234b0d226fe7455f04c5f441abd1ef486458b1e4702ce7481d858f450",
         "abbrev baselineCleanProp": "bc30271116eb7f4a090c1d16a6a97b37d5497bfeba97dd041e6134a98a9f87da",
         "abbrev blindSpotProp": "19cdd4ed614ed5a640f0892be2097f4eb3b28d106e490f3177f96f02d4ba7991",
-        "abbrev classifyErrorProp": "a5641391d92e2b9f3f58f0820fa8579ed6119406b2d687af550882d7fc1f1eb5",
+        "abbrev classifyErrorProp": "7f21a4099bb75d5312a066d30d639964dd3c66f75a14a2441155912d906c3475",
         "abbrev markerTablesProp": "60395da54c6e6941cbd38b619bbf0ad4814d8c2e47d8d25cf7af2c590629bed8",
         "abbrev matchesAllProp": "3ec5518005c45042264633d60e97a84d494144a751a4ec8dfde6c1c149f76a21",
         "abbrev matchesAnyProp": "40d809115f8f862a4140a3f75a81a25b197583214f12136c83a9de4e21466ae7",
         "abbrev processGateProp": "698dad8afd4e906ba7bd6531d8db82132d77fc5a6239b670622ae44065a613f6",
         "abbrev workerLimitProp": "6f5980f2e01a866df72278573f7eeeda2a4f9ff8057ab289d93ab8c4b92cfa3f",
         "def expectedVeto": "8527709f210d9d4437eb2e52e73742af5063bb6af438992ee4928eed295c1ede",
+        "theorem acceptRecords": "f09d2ee6f7539b07f79038b211913d2137a815a90c2a6aa56ba64cf4c8ca45ba",
         "theorem affirmativeShape": "d7658e9ac187122229ff7e5cce23f33d1905ab0f45836206fe8332759bc619b9",
         "theorem baselineClean": "5d4b9221282b6c5f3f5212c166b8788b7b65beaf8294fecb765b16de2574b114",
         "theorem blindSpot": "2d5177712f0ee3e257e85cece25a38949ebb240ad2d964706606c7d1fac0a746",
-        "theorem classifyError": "a701c952c1ae997831818a8ca4dd516f6f0d6105db3873a442e17a1cc1d7c726",
+        "theorem classifyError": "737c5fb21bf5d1f86a8dce8e0651ed8545ba94f4408cd3284d4f247dfa82cb2a",
         "theorem countFull": "ac66a6c9d61fde00864687761c0e2001e9838e3652f4d7665072e29e69086349",
         "theorem countZero": "4db00ce4f3a5101c04e44c20610e848bfb9b5715ffcf0d374e87441145729bed",
         "theorem markerTables": "077f7b29a39c7badd005e6a5a36fe797cd627669e5a0c10baa0b38b997b1dcd2",

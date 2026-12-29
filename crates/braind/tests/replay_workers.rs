@@ -124,3 +124,49 @@ fn replay_parallel_and_memoized_are_identical_and_invalidate_on_drift() {
     let (_, log) = run(&[], false);
     assert!(log.contains("first") && log.contains("survived"), "{log}");
 }
+
+#[test]
+fn quoted_failure_and_linter_do_not_credit_a_successful_proof() {
+    for (source, find, replace, diagnostic) in [
+        (
+            "/--\nerror: Tactic `decide` proved that the proposition\n  0 = 1\nis false\n-/\n#guard_msgs in\nexample : 0 = 1 := by decide\n",
+            "0 = 1 :=",
+            "0 = 0 :=",
+            "Docstring on `#guard_msgs`",
+        ),
+        (
+            "def f («No goals to be solved» : Nat) := «No goals to be solved»\ntheorem t : f 0 = 0 := rfl\n",
+            ":= «No goals to be solved»",
+            ":= 0",
+            "is not explicitly referenced",
+        ),
+    ] {
+        let repo = tempfile::tempdir().unwrap();
+        let path = repo.path();
+        fs::write(
+            path.join("prove-rs.toml"),
+            format!("trusted_repo_roots = [{path:?}]\n"),
+        )
+        .unwrap();
+        fs::write(path.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        fs::write(path.join("Check.lean"), source).unwrap();
+        let header = MANIFEST.split_once("[[negatives]]").unwrap().0;
+        fs::write(
+            path.join("verify.toml"),
+            format!("{header}[[negatives]]\nname = \"false-credit\"\nfile = \"Check.lean\"\nfind = {find:?}\nreplace = {replace:?}\n"),
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_braind"))
+            .env("BRAIND_HOME", path)
+            .env("BRAIND_COORD_DIR", path)
+            .current_dir(path)
+            .args(["verify", "replay", "verify.toml"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success());
+        assert!(log.contains("unrecognized error diagnostic") && log.contains(diagnostic), "{log}");
+        let cache = path.join("negative-cache-v1");
+        assert!(!cache.exists() || fs::read_dir(cache).unwrap().next().is_none());
+    }
+}

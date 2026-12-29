@@ -1415,7 +1415,7 @@ fn normalize_claims(raw_claims: Vec<RawProofClaim>) -> Vec<ClaimRecord> {
 /// proof rejection and binds sorryAx reports to declared theorems.
 /// @7 permits paired Unit exhaustiveness consequences of a rejected Bool branch.
 /// @8 accepts the pinned Aeneas scalar_tac failure with its solver note and goal.
-const REPLAY_POLICY_VERSION: &str = "engine-driver@8";
+const REPLAY_POLICY_VERSION: &str = "engine-driver@9";
 
 fn parse_expected_index_ordered(expected_bytes: &[u8]) -> Result<Vec<RawProofClaim>> {
     let expected_val: Value = serde_json::from_slice(expected_bytes).map_err(|e| {
@@ -1924,7 +1924,7 @@ pub(crate) fn has_exact_once(haystack: &str, needle: &str) -> bool {
 /// header (plain `: error:` or qualified `: error(code):` shape). Returns
 /// `None` for non-header lines (`#eval` output, message continuations),
 /// which never classify on their own.
-fn diagnostic_severity(line: &str) -> Option<&str> {
+fn diagnostic_header(line: &str) -> Option<(&str, &str)> {
     for sev in ["error", "warning", "information"] {
         let needle = format!(": {sev}");
         let mut search = line;
@@ -1942,7 +1942,8 @@ fn diagnostic_severity(line: &str) -> Option<&str> {
                     .next()
                     .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
                 if col_ok && line_ok {
-                    return Some(sev);
+                    let (_, body) = after.split_once(':')?;
+                    return Some((sev, body.trim_start_matches(' ')));
                 }
             }
             search = &line[abs + 1..];
@@ -1959,8 +1960,8 @@ fn diagnostic_severity(line: &str) -> Option<&str> {
 fn split_lean_diagnostics(combined: &str) -> Vec<(String, String)> {
     let mut records: Vec<(String, String)> = Vec::new();
     for line in combined.split_inclusive('\n') {
-        if let Some(sev) = diagnostic_severity(line) {
-            records.push((sev.to_string(), line.to_string()));
+        if let Some((sev, body)) = diagnostic_header(line) {
+            records.push((sev.to_string(), body.to_string()));
         } else if let Some((_, text)) = records.last_mut() {
             text.push_str(line);
         }
@@ -2010,15 +2011,31 @@ fn is_inconclusive_lean_diagnostic(record: &str) -> bool {
 /// manufacture even a full shape, so negative sources remain trusted
 /// to be operator-authored tests rather than adversarial payloads.
 fn is_affirmative_proof_rejection(combined: &str, engine_path: bool) -> bool {
-    let lower = combined.to_ascii_lowercase();
+    // Check the beginning of the diagnostic, never an embedded example,
+    // a quoted guard_msgs expectation, or an arbitrary continuation line.
+    let message = combined.trim_end();
+    let lower = message.to_ascii_lowercase();
     policy::affirmative(
-        matches_any(policy::STRUCTURED.iter().map(|parts| matches_all(combined, parts))),
-        matches_any(policy::ATOMIC.iter().map(|m| combined.contains(m))),
-        matches_any(policy::ENGINE.iter().map(|m| combined.contains(m))),
+        matches_any(policy::STRUCTURED.iter().map(|parts| {
+            message.starts_with(parts[0]) && matches_all(message, parts)
+        })),
+        matches_any(policy::ATOMIC.iter().map(|m| {
+            message == *m || (*m == "(kernel) " && message.starts_with(m))
+        })),
+        matches_any(policy::ENGINE.iter().map(|m| message.starts_with(m))),
         engine_path,
-        matches_any(policy::TACTIC.iter().map(|parts| matches_all(&lower, parts))),
-        combined.contains(policy::GOALS),
-        crate::contains_token(combined.as_bytes(), policy::TURNSTILE),
+        matches_any(policy::TACTIC.iter().map(|parts| {
+            lower.strip_prefix(parts[0]).is_some_and(|text| {
+                let quote = if parts[0].ends_with('`') { '`' } else { '\'' };
+                text.split_once(quote).is_some_and(|(name, rest)| {
+                    !name.is_empty() && !name.contains('\n')
+                        && rest.strip_prefix(' ').and_then(|s| s.strip_prefix(parts[1]))
+                            .is_some_and(|tail| tail.is_empty() || tail.starts_with([':', '\n']))
+                })
+            })
+        })),
+        message.starts_with(policy::GOALS),
+        crate::contains_token(message.as_bytes(), policy::TURNSTILE),
     )
 }
 
@@ -2168,13 +2185,16 @@ fn classify_negative_lean_json(
         }
         let err = &diag.data;
         let veto = is_inconclusive_lean_diagnostic(err);
-        let ancillary = diag.unused_simp_argument() || diag.missing_unit_case();
+        let ancillary = diag.unused_simp_argument() || diag.missing_unit_case()
+            || diag.failed_equation_rewrite();
         missing_unit_case |= diag.missing_unit_case();
         rejected_bool_branch |= diag.invalid_unit_alternative();
-        let (admissible, primary) = policy::classify(
+        let (admissible, primary, searchable) = policy::classify(
             veto,
+            diag.primary_origin(),
             is_affirmative_proof_rejection(err, false),
-            ancillary || diag.reports_declared_sorry(obligations),
+            ancillary,
+            diag.reports_declared_sorry(obligations),
         );
         if veto {
             return Err(VerifyError::NegativeMismatch {
@@ -2193,20 +2213,19 @@ fn classify_negative_lean_json(
             });
         }
         independent.push(primary);
-        if !ancillary {
+        if searchable {
             errors.push(diag.data);
         }
     }
-    if missing_unit_case && !rejected_bool_branch {
+    if !policy::accept_records(&independent, missing_unit_case, rejected_bool_branch) {
+        let reason = if missing_unit_case && !rejected_bool_branch {
+            "reported an unpaired missing match alternative"
+        } else {
+            "exited 1 with no independent proof rejection"
+        };
         return Err(VerifyError::NegativeMismatch {
             name: neg_name.to_string(),
-            detail: format!("{step} reported an unpaired missing match alternative:\n{combined}"),
-        });
-    }
-    if !policy::any(&independent) {
-        return Err(VerifyError::NegativeMismatch {
-            name: neg_name.to_string(),
-            detail: format!("{step} exited 1 with no independent proof rejection:\n{combined}"),
+            detail: format!("{step} {reason}:\n{combined}"),
         });
     }
     Ok(Some((errors, combined)))
@@ -2254,7 +2273,7 @@ pub(crate) fn classify_negative_lean_outcome(
                 ),
             });
         }
-        if !policy::classify(false, is_affirmative_proof_rejection(err, true), false).1 {
+        if !is_affirmative_proof_rejection(err, true) {
             return Err(VerifyError::NegativeMismatch {
                 name: neg_name.to_string(),
                 detail: format!(
@@ -3923,7 +3942,7 @@ mod tests {
         let trailing = "{\"caption\":\"\",\"data\":\"unexpected character\",\"endPos\":null,\"fileName\":\"j7.lean\",\"isSilent\":false,\"keepFullRange\":true,\"kind\":\"[anonymous]\",\"pos\":{\"column\":11,\"line\":3},\"severity\":\"error\"}\n{\"caption\":\"\",\"data\":\"\\\"Function expected\\\"\",\"endPos\":{\"column\":5,\"line\":4},\"fileName\":\"j7.lean\",\"isSilent\":false,\"keepFullRange\":false,\"kind\":\"[anonymous]\",\"pos\":{\"column\":0,\"line\":4},\"severity\":\"information\"}\n";
         assert!(classify_negative_lean_json("m", "lean M", &mk(trailing), &[]).is_err());
         // Leading information before a parser-only failure: inconclusive.
-        let leading = "{\"severity\":\"information\",\"data\":\"\\\"Function expected\\\"\"}\n{\"severity\":\"error\",\"data\":\"unexpected character\"}\n";
+        let leading = "{\"kind\":\"[anonymous]\",\"severity\":\"information\",\"data\":\"\\\"Function expected\\\"\"}\n{\"kind\":\"[anonymous]\",\"severity\":\"error\",\"data\":\"unexpected character\"}\n";
         assert!(classify_negative_lean_json("m", "lean M", &mk(leading), &[]).is_err());
         // Genuine decide refutation: credit.
         let decide = "{\"caption\":\"\",\"data\":\"Tactic `decide` proved that the proposition\\n  0 = 1\\nis false\",\"endPos\":{\"column\":30,\"line\":1},\"fileName\":\"j1.lean\",\"isSilent\":false,\"keepFullRange\":false,\"kind\":\"[anonymous]\",\"pos\":{\"column\":24,\"line\":1},\"severity\":\"error\"}\n";
@@ -3933,14 +3952,14 @@ mod tests {
         // Multiple recognized proof errors: credit.
         let multi = format!(
             "{}\n{}\n",
-            serde_json::json!({"severity": "error", "data": "unsolved goals\ncase left\n\u{22a2} True"}),
-            serde_json::json!({"severity": "error", "data": "Type mismatch\n \"s\"\nhas type\n String\nbut is expected to have type\n Nat"}),
+            serde_json::json!({"severity": "error", "kind": "Tactic.unsolvedGoals", "data": "unsolved goals\ncase left\n\u{22a2} True"}),
+            serde_json::json!({"severity": "error", "kind": "[anonymous]", "data": "Type mismatch\n \"s\"\nhas type\n String\nbut is expected to have type\n Nat"}),
         );
         assert!(classify_negative_lean_json("m", "lean M", &mk(&multi), &[])
             .unwrap()
             .is_some());
         // Sorry-as-error renders with backticks in `--json`: credit.
-        let sorry = "{\"severity\":\"error\",\"data\":\"declaration uses `sorry`\"}\n";
+        let sorry = "{\"kind\":\"hasSorry\",\"severity\":\"error\",\"data\":\"declaration uses `sorry`\"}\n";
         assert!(classify_negative_lean_json("m", "lean M", &mk(sorry), &[])
             .unwrap()
             .is_some());
@@ -3951,7 +3970,7 @@ mod tests {
         noisy.stderr = "elan: toolchain error\n".into();
         assert!(classify_negative_lean_json("m", "lean M", &noisy, &[]).is_err());
         // Exit 1 with no error diagnostic: inconclusive.
-        let no_errors = "{\"severity\":\"information\",\"data\":\"42\"}\n";
+        let no_errors = "{\"kind\":\"[anonymous]\",\"severity\":\"information\",\"data\":\"42\"}\n";
         assert!(classify_negative_lean_json("m", "lean M", &mk(no_errors), &[]).is_err());
         // Verbatim `IO.userError "Function expected"` exception (review
         // turn 4): severity error, but the bare phrase without the

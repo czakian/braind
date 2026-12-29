@@ -303,6 +303,14 @@ expected_prop_name = "Verify.classifyErrorProp"
 submitted_theorem = "Verify.classifyError"
 
 [[obligations]]
+id = "verify-accept-records"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.classify.accept_records"
+expected_prop_module = "ClassifyVerify"
+expected_prop_name = "Verify.acceptRecordsProp"
+submitted_theorem = "Verify.acceptRecords"
+
+[[obligations]]
 id = "verify-process-gate"
 obligation_kind = "rust_impl"
 target_symbol = "kernels.classify.process"
@@ -345,6 +353,12 @@ name = "diagnostic-ignore-veto"
 file = "crates/brain-verify/src/classify_kernel.rs"
 find = "!veto && (proof || secondary)"
 replace = "proof || secondary"
+
+[[negatives]]
+name = "diagnostic-ignore-unpaired-exhaustiveness"
+file = "crates/brain-verify/src/classify_kernel.rs"
+find = "(!missing_unit || rejected_branch)"
+replace = "(!missing_unit || missing_unit || rejected_branch)"
 
 [[negatives]]
 name = "diagnostic-drop-timeout"

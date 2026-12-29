@@ -135,13 +135,29 @@ theorem affirmativeShape : affirmativeShapeProp := by
   cases s <;> cases a <;> cases e <;> cases audit <;> cases t <;> cases g <;> rfl
 
 abbrev classifyErrorProp : Prop :=
-  ∀ veto proof secondary : Bool,
-    classify.classify veto proof secondary =
-      ok (if veto then (false, false) else (proof || secondary, proof && !secondary))
+  ∀ veto origin shape ancillary report : Bool,
+    classify.classify veto origin shape ancillary report =
+      ok (if veto then (false, false, false)
+          else if ancillary then (true, false, false)
+          else if report then (true, false, true)
+          else (origin && shape, origin && shape, origin && shape))
 
 theorem classifyError : classifyErrorProp := by
-  intro v p s
-  cases v <;> cases p <;> cases s <;> simp [classify.classify, bind_ok]
+  intro v o s a r
+  cases v <;> cases o <;> cases s <;> cases a <;> cases r <;>
+    simp [classify.classify, bind_ok]
+
+abbrev acceptRecordsProp : Prop :=
+  ∀ (flags : Slice Bool) (missing branch : Bool),
+    classify.accept_records flags missing branch
+      ⦃ r => (r = true ↔ true ∈ flags.val ∧ (missing = true → branch = true)) ⦄
+
+theorem acceptRecords : acceptRecordsProp := by
+  intro flags missing branch
+  unfold classify.accept_records
+  apply WP.spec_bind (matchesAny flags)
+  intro b hb
+  cases b <;> cases missing <;> cases branch <;> simp_all [WP.spec_ok]
 
 abbrev processGateProp : Prop :=
   ∀ clean success one : Bool,

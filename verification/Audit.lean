@@ -38,6 +38,7 @@ run_cmd Lean.Elab.Command.liftTermElabM do
     `Verify.markerTables,
     `Verify.affirmativeShape,
     `Verify.classifyError,
+    `Verify.acceptRecords,
     `Verify.processGate,
     `Verify.blindSpot,
     `Verify.baselineClean,

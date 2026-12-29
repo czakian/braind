@@ -37,12 +37,15 @@ of true values on arbitrary slices. [ClassifyVerify](ClassifyVerify.lean)
 uses the extracted [Rust decisions](../crates/brain-verify/src/classify_kernel.rs)
 to prove the following properties.
 
-- A substring expectation succeeds only if one record matches it in full.
-  A conjunction accepts exactly when no phrase is absent. The proof pins
-  each primary and veto marker and the UTF-8 bytes for `⊢`.
+- Given one correct match flag per record, the expectation succeeds exactly
+  when some flag is true. A conjunction accepts exactly when no phrase is absent.
+  The proof pins the marker tables and the UTF-8 bytes for `⊢`.
 - Process failures, successful compilation, candidate rejection, veto
-  precedence, and the difference between primary and secondary errors are
-  checked for every input combination. The audit path has its own markers.
+  precedence, independent rejection and eligibility for expectation matching
+  are checked for every input combination. Given admissible records,
+  [acceptRecords](ClassifyVerify.lean) requires an independent rejection and
+  pairs a missing Unit case with a rejected Boolean branch. The audit path
+  has its own markers.
 - Missing modules, changed declarations, additions, removals, reordered
   declarations, and unexplained module changes each prevent a clean report.
 - The worker limit is exactly the minimum of requested jobs, host slots
@@ -108,6 +111,15 @@ source as a dependency. Each mutation is keyed separately, so adding or
 editing one control preserves unrelated checks. This also covers reads of
 declared files outside the Lean import graph.
 
+For Braind's own kernel, `cargo test -p brain-verify --test kernel_integrity`
+runs [rustc dependency discovery](https://doc.rust-lang.org/rustc/command-line-arguments.html#--emit-specifies-the-types-of-output-files-to-generate)
+on the entry point and compares the files read to the manifest's Rust
+inputs. This catches indirect inputs and stale registrations. Charon does
+not produce a dependency file in the pinned extraction, so this is a
+separate cross-check. [Lake build traces](https://lean-lang.org/doc/reference/4.36.0/Build-Tools-and-Distribution/Lake/)
+can track a Lean build. A negative control also depends on the mutated
+Rust, extracted definitions, diagnostic policy and expected rejection.
+
 Use `--refresh` (MCP `refresh: true`) to invalidate and repopulate matching
 entries. Use `--no-memoize` (`memoize: false`) to bypass reads and writes
 entirely, including for independent validation or proofs that depend on
@@ -119,4 +131,4 @@ external state. `--no-negatives` skips all controls, including hits.
 
 [Audit.lean](Audit.lean) reuses the client's [proof indexer](../clients/lean4/example/ProofIndex.lean). It requires theorem declarations and permits only `propext`, `Classical.choice` and `Quot.sound` in the transitive axiom set. Warnings fail the build. The driver compares the Lean version, statements, selected dependency edges and axioms to the reviewed [index](index.json). A changed index needs human review alongside the definitions and assumptions behind each name. The printed statements omit definition bodies and the selected edges omit some dependencies. Git versions all inputs together.
 
-Rerun the replay and test commands after changes to the kernels, adapters, ordering, normalization, skip policy, quota ceilings, triage scoring, signal pooling, obligation precedence, freshness checks or proof inputs. Review the surrounding Rust as well as the proofs. [verify.toml](verify.toml) declares the same closed input set for `brain-verify` (`brain-verify/manifest@2`, **33** claims) along with **14** automated negative-control mutants, each required to fail with an affirmative Lean proof rejection during replay. For manual negative controls on the earlier kernels in a disposable checkout, return the old position after a successful advance, omit the lookahead increment, or read column `i` instead of `j` in the inner score loop. Each change breaks its respective proof.
+Rerun the replay and test commands after changes to the kernels, adapters, ordering, normalization, skip policy, quota ceilings, triage scoring, signal pooling, obligation precedence, freshness checks or proof inputs. Review the surrounding Rust as well as the proofs. [verify.toml](verify.toml) declares the same closed input set for `brain-verify` (`brain-verify/manifest@2`, **34** claims) along with **15** automated negative-control mutants, each required to fail with an affirmative Lean proof rejection during replay. For manual negative controls on the earlier kernels in a disposable checkout, return the old position after a successful advance, omit the lookahead increment, or read column `i` instead of `j` in the inner score loop. Each change breaks its respective proof.

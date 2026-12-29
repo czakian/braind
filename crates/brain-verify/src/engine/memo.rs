@@ -234,7 +234,7 @@ mod tests {
             module: "Proof".into(),
             outcome: CmdOutcome {
                 success: false, exit_code: 1, timed_out: false, killed_by_signal: false,
-                stdout: r#"{"severity":"error","data":"Tactic `decide` proved that the proposition 5 = 6 is false"}"#.into(),
+                stdout: r#"{"severity":"error","kind":"[anonymous]","data":"Tactic `decide` proved that the proposition\n  5 = 6\nis false"}"#.into(),
                 stderr: String::new(), stdout_truncated: false, stderr_truncated: false, pipes_open: false,
             },
         };
@@ -256,6 +256,16 @@ mod tests {
             assert!(!different.matches(&manifest, neg, &[]));
         }
 
+        let original = record.outcome.stdout.clone();
+        for invalid in [
+            original.replace("[anonymous]", "linter.unusedVariables"),
+            original.replace("Tactic", "Docstring mismatch\\nTactic"),
+        ] {
+            record.outcome.stdout = invalid;
+            entry.store(&record).unwrap();
+            assert!(!entry.matches(&manifest, neg, &[]));
+        }
+        record.outcome.stdout = original;
         record.outcome.timed_out = true;
         entry.store(&record).unwrap();
         assert!(!entry.matches(&manifest, neg, &[]));

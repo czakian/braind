@@ -97,9 +97,29 @@ pub fn affirmative(
     structured || atomic || (engine && audit) || tactic || (goals && turnstile)
 }
 
-/// A secondary error may accompany an independent rejection but cannot supply it.
-pub fn classify(veto: bool, proof: bool, secondary: bool) -> (bool, bool) {
-    (!veto && (proof || secondary), !veto && proof && !secondary)
+/// Return (admissible, independent rejection, searchable for expectations).
+/// Ancillary messages give no credit. A declared sorryAx report may identify
+/// the affected theorem, but it cannot establish the rejection on its own.
+pub fn classify(
+    veto: bool,
+    origin: bool,
+    shape: bool,
+    ancillary: bool,
+    declared_sorry: bool,
+) -> (bool, bool, bool) {
+    let proof = origin && shape;
+    let secondary = ancillary || declared_sorry;
+    (
+        !veto && (proof || secondary),
+        !veto && proof && !secondary,
+        !veto && !ancillary && (proof || declared_sorry),
+    )
+}
+
+/// Given admissible records, require independent evidence and reject
+/// exhaustiveness fallout without a corresponding invalid branch.
+pub fn accept_records(independent: &[bool], missing_unit: bool, rejected_branch: bool) -> bool {
+    any(independent) && (!missing_unit || rejected_branch)
 }
 
 /// The two outputs distinguish successful compilation from a candidate rejection.

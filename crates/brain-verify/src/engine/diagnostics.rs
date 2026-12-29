@@ -6,11 +6,36 @@ use crate::manifest::ObligationSpec;
 pub(super) struct Diagnostic {
     pub severity: String,
     pub data: String,
-    #[serde(default)]
     kind: String,
 }
 
 impl Diagnostic {
+    /// Lean 4.36 emits most elaboration failures anonymously. Typed
+    /// diagnostics must agree with their own format. No linter can serve
+    /// as a primary, even if an identifier contains a rejection message.
+    pub fn primary_origin(&self) -> bool {
+        match self.kind.as_str() {
+            "[anonymous]" => {
+                !self.data.starts_with("declaration uses ")
+                    && !self.data.starts_with(super::policy::GOALS)
+            }
+            "Tactic.unsolvedGoals" => self.data.starts_with(super::policy::GOALS),
+            "hasSorry" => self.data == "declaration uses `sorry`",
+            _ => false,
+        }
+    }
+
+    // Lean.Elab.Tactic.Rewrite reports this alongside the type mismatch
+    // when an extracted equation's argument types change.
+    pub fn failed_equation_rewrite(&self) -> bool {
+        self.kind == "[anonymous]"
+            && self
+                .data
+                .strip_prefix("Failed to rewrite using equation theorems for `")
+                .and_then(|s| s.strip_suffix('`'))
+                .is_some_and(|name| crate::manifest::validate_lean_ident(name, "equation").is_ok())
+    }
+
     pub fn unused_simp_argument(&self) -> bool {
         self.kind == "linter.unusedSimpArgs"
             && self.data.starts_with("This simp argument is unused:\n")
@@ -74,7 +99,7 @@ mod tests {
         let error = |kind: &str, data: &str| {
             json!({"severity":"error","kind":kind,"data":data}).to_string()
         };
-        let primary = error("[anonymous]", "unsolved goals\n⊢ False");
+        let primary = error("Tactic.unsolvedGoals", "unsolved goals\n⊢ False");
         let report = "unapproved axiom sorryAx in CoverageProof.exact";
         let sorry = error("[anonymous]", report);
         let message = "This simp argument is unused:\n  h\n\nHint: Omit it from the simp argument list.\n\nNote: This linter can be disabled with `set_option linter.unusedSimpArgs false`";
@@ -111,7 +136,18 @@ mod tests {
         assert!(check(&[&linter, &sorry]).is_err());
         assert!(check(&[&linter]).is_err());
         assert!(check(&[&sorry]).is_err());
+        let equation = "Failed to rewrite using equation theorems for `foo_loop`";
+        let rewrite = error("[anonymous]", equation);
+        assert!(check(&[&rewrite]).is_err());
+        assert_eq!(
+            check(&[&primary, &rewrite]).unwrap().unwrap().0,
+            ["unsolved goals\n⊢ False"]
+        );
         for other in [
+            error("linter.unusedVariables", "No goals to be solved"),
+            error("linter.unusedVariables", equation),
+            error("[anonymous]", &format!("{equation} more")),
+            error("[anonymous]", "Docstring mismatch\nTactic `decide` proved that the proposition\n  False\nis false"),
             error("[anonymous]", &format!("{report}_other")),
             error("other", report),
             error("[anonymous]", message),

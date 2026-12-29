@@ -65,12 +65,26 @@ fn replay_parallel_and_memoized_are_identical_and_invalidate_on_drift() {
     let serial = run(&["--jobs", "1", "--no-memoize"], true).0;
     let cache = coord.path().join("negative-cache-v1");
     assert!(!cache.exists());
-    let (cold, log) = run(&["--jobs", "2"], true);
+    let module_profile = |log: &str| {
+        let profile: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        profile["modules"]["Check"].clone()
+    };
+    let (cold, log) = run(&["--jobs", "2", "--timings"], true);
     assert_eq!(cold, serial);
     assert!(log.contains("reused 0/2"), "{log}");
-    let (warm, log) = run(&[], true);
+    let module = module_profile(&log);
+    assert_eq!(module["source_lines"], 3);
+    assert!(module["positive_ms"].is_u64());
+    assert_eq!(module["negative_runs"], 2);
+    assert_eq!(module["negative_rejections"], 2);
+    assert!(module["negative_ms"].is_u64());
+    let (warm, log) = run(&["--timings"], true);
     assert_eq!(warm, serial);
     assert!(log.contains("reused 2/2"), "{log}");
+    let module = module_profile(&log);
+    assert_eq!(module["negative_runs"], 0);
+    assert_eq!(module["negative_rejections"], 0);
+    assert_eq!(module["negative_ms"], 0);
     let (rebuilt, log) = run(&["--refresh"], true);
     assert_eq!(rebuilt, serial);
     assert!(log.contains("reused 0/2"), "{log}");
@@ -147,6 +161,15 @@ fn replay_parallel_and_memoized_are_identical_and_invalidate_on_drift() {
     .unwrap();
     let (_, log) = run(&[], false);
     assert!(log.contains("first") && log.contains("survived"), "{log}");
+
+    // A large proof prompts review without changing the receipt or its verdict.
+    let long = format!("{proof}{}", "-- padding\n".repeat(997));
+    fs::write(repo.path().join("Check.lean"), long).unwrap();
+    let (reported, log) = run(&[], true);
+    assert!(log.contains("Consider splitting independent proof families in Check"));
+    let (timed, log) = run(&["--timings"], true);
+    assert_eq!(reported, timed);
+    assert_eq!(module_profile(&log)["review_split"], true);
 }
 
 #[test]

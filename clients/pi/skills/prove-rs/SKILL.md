@@ -30,7 +30,7 @@ description: "Run spec-driven Rust IR inspection, VERIFY_RUBRIC_V2 triage, Kani 
      (`brain-verify/manifest@2`), `lean-toolchain`, handwritten `.lean`,
      `index.json`, and `[[negatives]]` mutants (never `.llbc`, Aeneas `.lean`,
      or `.olean`).
-  6. `replay` (acquires host-user replay slot lock) returns `proof_evidence_refs`
+  6. `replay` (acquires host-user replay slot lock) returns `receipt.proof_evidence_refs`
      for `brains.learn`/`brains.relearn` (`evidence: [{type: "proof", ref: ...}]`).
   7. `freshness` validates a proof receipt against live files.
 - **Security:** executing tools fail closed unless `repo_root` is under
@@ -50,3 +50,22 @@ For iteration use `check` with the same root and manifest as `replay`. Read
 `profile.reused_receipt` and pass the inner `receipt` to `freshness`. Supply
 `symbol` for direct and downstream theorem hints. Use `refresh: true` to
 invalidate, or `replay` with `memoize: false` for independent validation.
+
+## When to split a proof
+
+Review handwritten modules at 1,000 lines or 10 seconds of positive compile
+time. Run `braind verify replay <manifest> --no-memoize --timings --jobs N`
+or use MCP `replay` with `memoize: false`. Both MCP `replay` and `check`
+return `{profile, receipt}`. Read `profile.refactor_hint` when present,
+including on a cache hit. Only save or pass the inner `receipt` to
+`freshness`. Inspect `profile.modules` on a fresh replay
+for `review_split`, `negative_ms`, `negative_runs` and `negative_rejections`.
+Split independent families when an early rejection can save later compiles.
+Keep shared definitions small, failing helpers with their claims and
+composition proofs downstream. Extra imports cost time too.
+
+Declare handwritten files in `copy_sources`, order `[[lean_modules]]` by
+imports and bind each `expected_prop_module` to its defining file. Keep the
+full audit, exact statements, axiom policy, reviewed index and all mutants.
+Compare cold elapsed time at the same worker limit. Require one complete
+fresh receipt. Never share compiled proofs across mutants.

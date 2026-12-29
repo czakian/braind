@@ -22,7 +22,7 @@ Braind provides shared durable memory, exact state, and event-bus coordination (
 
 Memory loop: call `discover`/`think` before starting work; only main sessions call `attach` (sub-agents pass explicit `brain`/`brains` args). Ground `learn`/`relearn` records with resolving evidence (`file`, `command`, `url`, `record`, or `proof` — e.g. `evidence: [{type: \"proof\", ref: \"<rel-manifest.toml>#<Theorem>@<sha>\"}]`). Use `plan`/`state`/`query` for exact state and `bus` for notifications.
 
-Decision models and Rust verification live in standalone daemon-free MCP servers: use `braind-decide` for closed-set boolean/choice/rubric questions, `braind-prove-rs` for out-of-band Rust IR inspection, `VERIFY_RUBRIC_V2` triage, Kani vacuity checks, clean-room Lean 4/Aeneas replay (which returns `proof_evidence_refs` for `learn`/`relearn`), and receipt freshness, and `lean4` (`lean-beam-mcp`) for interactive Lean tactic stepping.";
+Use the standalone `braind-decide` MCP for boolean, choice and rubric questions. Use `braind-prove-rs` for Rust IR inspection, `VERIFY_RUBRIC_V2` triage, Kani vacuity checks, clean-room Lean 4/Aeneas replay and receipt freshness. Both `check` and `replay` return {profile, receipt}. Review `profile.refactor_hint` when present, pass the inner receipt to `freshness` and cite `receipt.proof_evidence_refs` in `learn` or `relearn`. Use `lean4` (`lean-beam-mcp`) for interactive Lean tactic stepping.";
 
 /// Enforce local-only verb policy before gRPC durable receipt lookup.
 #[cfg(feature = "grpc")]

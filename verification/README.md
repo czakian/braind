@@ -5,10 +5,21 @@ From the repository root, install the [Lean client](../clients/lean4/README.md) 
 ```sh
 ./install.sh --lean4 --verify-braind
 cargo test --locked -p brain-decide -p brain-embed -p brain-search -p brain-store -p brain-verify --lib
-cargo test --locked -p brain-verify --test repo_verification_manifest
 ```
 
-The first command reads this checkout and uses a private build directory. It leaves the running daemon, data, harness registrations and global instructions alone. The installer pins Aeneas b89ab1e and its matching Charon and Rust compiler. The [toolchain](lean-toolchain) pins Lean 4.36.0. Set an absolute disk-backed `TMPDIR` if the default `/var/tmp` has insufficient quota. Standalone agents can replay [verify.toml](verify.toml) directly via the `braind-prove-rs` MCP `replay` tool (after adding the repo root to `trusted_repo_roots` in `$BRAIND_HOME/prove-rs.toml`).
+The first command runs the `brain-verify` integration tests `kernel_integrity`
+and `repo_verification_manifest` in a private build directory. The
+[registration check](../crates/brain-verify/tests/kernel_integrity.rs)
+compares [rustc dependency output](https://doc.rust-lang.org/rustc/command-line-arguments.html#--emit-specifies-the-types-of-output-files-to-generate)
+with the declared Rust files. The full cold replay also checks the Lean
+sources, reviewed baseline, index and every control. Use
+`braind verify check verification/verify.toml` for repeated local checks.
+Neither command needs the daemon.
+
+The installer pins Aeneas b89ab1e and its matching Charon and Rust compiler.
+The [toolchain](lean-toolchain) pins Lean 4.36.0. Standalone agents can
+replay [verify.toml](verify.toml) via the `braind-prove-rs` MCP `replay` tool
+after adding the repo root to `trusted_repo_roots` in `$BRAIND_HOME/prove-rs.toml`.
 
 ## What can we rely on?
 
@@ -84,8 +95,8 @@ For a local edit loop, choose `check`. The result contains `profile` and
 complete receipt without acquiring a slot or running extraction and proofs.
 A miss runs replay and requires a fresh result, including all controls.
 Use `replay` when a new proof run is required. CLI `--timings` writes phase
-times in milliseconds to stderr. MCP `timings: true` wraps a replay result
-like `check`. Pass the inner receipt to MCP `freshness`. CLI `freshness`
+times in milliseconds to stderr. Both MCP tools always return
+`{profile, receipt}`. Pass the inner receipt to MCP `freshness`. CLI `freshness`
 accepts either format. Use `--require-fresh` to exit 1 on drift. Supply
 `--symbol` (MCP `symbol`) with an exact Rust target to find the directly
 bound claims, selected downstream claims and control hints. This graph is
@@ -162,6 +173,71 @@ Use `--refresh` (MCP `refresh: true`) to invalidate and repopulate matching
 entries, including translation traces. Use `--no-memoize` (`memoize: false`) to bypass reads and writes
 entirely, including for independent validation or proofs that depend on
 external state. `--no-negatives` skips all controls, including hits.
+
+## Splitting Lean modules for faster replay
+
+Review a handwritten file when it reaches **1,000 lines** or a positive
+compile takes **10 seconds**. These are prompts for investigation. A slow
+machine can trigger one, and a tightly connected family may belong together.
+Also look at small files that run for nearly every control. Start with a
+full cold profile at the same worker limit before and after the change.
+
+```sh
+braind verify replay verification/verify.toml --jobs 6 --no-memoize --timings \
+  > receipt.json 2> replay.log
+tail -1 replay.log | jq '.modules | to_entries | sort_by(-.value.negative_ms)'
+braind verify freshness --receipt receipt.json --require-fresh
+```
+
+Ordinary CLI replay names files to review on stderr. With `--timings` the
+last stderr line is the JSON profile. Both MCP calls and CLI `check` return
+`profile.refactor_hint` when review is warranted. A receipt hit uses current
+source lengths and the previous compile time when recorded. Only a fresh
+run reports `profile.modules`. Each named manifest module reports `positive_ms` and the
+number of controls that reached it (`negative_runs`) and failed there
+(`negative_rejections`). The sum of their process times (`negative_ms`)
+includes overlapping work. Compare `phase_ms.negatives` and `elapsed_ms`
+for actual wall time, accounting for `phase_ms.slot_wait`. Cache hits have
+no invented timings. Only handwritten sources have a line count and can
+trigger `review_split`. These measurements never enter proof evidence.
+
+**Choose a boundary by failure behavior.** The positive run builds every
+manifest module and audits the complete result. Each Rust control starts
+with its own extraction. Lean builds modules in manifest order until the
+first rejection, which must pass the diagnostic checks for that control.
+For example, if the first of two independent families rejects 30 of 40
+controls, the second compiles only ten times instead of 40. If both families
+are needed for every control, extra imports and process starts can cost
+more than the split saves.
+
+In this repository, [FoldVerify](FoldVerify.lean) and
+[ClassifyVerify](ClassifyVerify.lean) cover eight controls between them.
+[DecideVerify](DecideVerify.lean) keeps the quota, consensus, signal pooling,
+ordering and freshness proofs together. [TriageVerify](TriageVerify.lean)
+imports two shared cast lemmas from it and proves scoring and its bounds.
+Only the two scoring mutants reach that module. [Audit](Audit.lean) still
+imports the entire graph.
+
+1. Group each kernel's propositions, supporting lemmas, exactness and
+   totality proofs together. Put genuinely shared definitions in a small
+   base. Keep helpers private where possible. Import only prerequisites
+   and put composition proofs downstream. A final import module can
+   preserve the public namespace and the complete axiom check.
+2. List all handwritten files and the audit in `copy_sources`. Order
+   `[[lean_modules]]` by dependencies with generated definitions first.
+   Between independent siblings, try the most rejections per second first.
+   Keep the audit in `[audit]`. Point each `expected_prop_module` at the
+   actual defining module. Keep names, specs and the reviewed index stable.
+   Follow [Lean's module and import rules](https://lean-lang.org/doc/reference/4.36.0/Source-Files-and-Modules/).
+3. Keep diagnostic checks beside the proofs that fail. A later module
+   cannot import a failed predecessor. Preserve the original controls,
+   expected messages, axiom policy and full final audit. Never share
+   compiled proof files across mutants or commit generated artifacts.
+4. Compare claims, selected dependencies, axioms, specs and every control
+   with the baseline. Expect new hashes for moved sources and their
+   bindings. Publish a single complete, fresh receipt and update its
+   consumers. A positive-only run helps debug imports but cannot validate
+   the split.
 
 ## Replay and review
 

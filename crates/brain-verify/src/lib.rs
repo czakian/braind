@@ -25,9 +25,9 @@ pub use baseline::{
 pub use engine::{
     check_kernel_integrity, check_llbc, check_receipt_freshness_on_disk, lean_path,
     replay_manifest, replay_manifest_with_workers, toolchain_status, ClaimRecord, CmdOutcome,
-    ComparatorReport, FreshnessReport, LocalReplay, ReplayOptions, ReplayProfile, ReplayWorkers,
-    ToolProbe, ToolchainReceipt, ToolchainStatus, VerificationReceipt, VerifiedObligation,
-    DEFAULT_AENEAS_PIN, PROOF_INDEX_LEAN,
+    ComparatorReport, FreshnessReport, LocalReplay, ModuleTiming, ReplayOptions, ReplayProfile,
+    ReplayWorkers, ToolProbe, ToolchainReceipt, ToolchainStatus, VerificationReceipt,
+    VerifiedObligation, DEFAULT_AENEAS_PIN, PROOF_INDEX_LEAN,
 };
 pub use error::{Result, VerifyError};
 pub use exec_boundary::{

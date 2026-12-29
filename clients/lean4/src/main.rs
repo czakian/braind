@@ -9,7 +9,6 @@ use std::{
 };
 mod setup;
 mod smoke;
-mod verify;
 
 const BEAM: &str = ".elan/toolchains/leanprover--lean4---v4.36.0/bin/lean-beam-mcp";
 const CLIENTS: [(&str, &str, &str); 4] = [
@@ -186,7 +185,21 @@ fn main() -> Result<()> {
     let beam = home.join(BEAM);
     let data = home.join(".local/share/braind/lean4");
     if mode == "--verify-braind" {
-        return verify::verify(&data);
+        // Use this checkout's standalone verifier and the same closed manifest
+        // as CI. A second hand-maintained list of Rust and Lean files drifted.
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        return run(Command::new("cargo").current_dir(repo).args([
+            "test",
+            "--locked",
+            "-p",
+            "brain-verify",
+            "--test",
+            "kernel_integrity",
+            "--test",
+            "repo_verification_manifest",
+            "--",
+            "--nocapture",
+        ]));
     }
     let skill = home.join(".agents/skills/lean4");
     let payload = data.join("skill/SKILL.md");

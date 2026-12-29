@@ -89,6 +89,78 @@ fn sample_ir(symbol: &str) -> RustIrReport {
 }
 
 #[test]
+fn replay_always_returns_advice_outside_the_receipt() {
+    let home = tempfile::tempdir().unwrap();
+    let coord = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("prove-rs.toml"),
+        format!("trusted_repo_roots = [{:?}]\n", repo.path()),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.path().join("lean-toolchain"),
+        "leanprover/lean4:v4.36.0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.path().join("verify.toml"),
+        r#"schema = "brain-verify/manifest@2"
+name = "profile"
+copy_sources = ["Check.lean"]
+[[lean_modules]]
+name = "Check"
+"#,
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_braind-prove-rs"))
+        .env("BRAIND_HOME", home.path())
+        .env("BRAIND_COORD_DIR", coord.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    for lines in [999, 1_000] {
+        let source = format!(
+            "theorem t : True := trivial\n{}",
+            "-- padding\n".repeat(lines - 1)
+        );
+        std::fs::write(repo.path().join("Check.lean"), source).unwrap();
+        let response = send(
+            &mut stdin,
+            &mut reader,
+            json!({
+                "jsonrpc":"2.0", "id":lines, "method":"tools/call",
+                "params":{"name":"replay","arguments":{
+                    "repo_root":repo.path(),"manifest_path":"verify.toml","memoize":false
+                }}
+            }),
+        );
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let body: Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(body["receipt"]["schema"], "brain-verify/proof-receipt@2");
+        assert!(body["receipt"].get("refactor_hint").is_none());
+        let profile = &body["profile"];
+        let module = &profile["modules"]["Check"];
+        assert_eq!(module["source_lines"], lines);
+        if lines >= 1_000 || module["positive_ms"].as_u64().unwrap() >= 10_000 {
+            assert!(profile["refactor_hint"]
+                .as_str()
+                .unwrap()
+                .contains("Check.lean"));
+        } else {
+            assert!(profile.get("refactor_hint").is_none());
+        }
+    }
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
 fn stdio_lifecycle_untrusted_refusal_and_fixture_triage() {
     let home = tempfile::tempdir().unwrap();
     let coord = tempfile::tempdir().unwrap();
@@ -156,7 +228,8 @@ fn stdio_lifecycle_untrusted_refusal_and_fixture_triage() {
     assert!(replay["jobs"].is_object());
     assert_eq!(replay["memoize"]["type"], "boolean");
     assert_eq!(replay["refresh"]["type"], "boolean");
-    assert_eq!(replay["timings"]["type"], "boolean");
+    assert!(replay.get("timings").is_none());
+    assert!(instr.contains("profile.refactor_hint"));
     assert!(list["result"]["tools"][5]["inputSchema"]["properties"]["symbol"].is_object());
 
     // 3. status reports empty trusted_repo_roots and coord_dir

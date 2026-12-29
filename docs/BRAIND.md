@@ -51,7 +51,9 @@ live `triage` requires `zero_output_tokens == true` (`gemini` or `openai`
 `profile: "fixture"` is offline test data only; never commit keys or store them
 in records. Outputs are uncalibrated probabilistic estimates — not proofs.
 `braind-prove-rs` fails closed outside `~/.braind/prove-rs.toml`
-`trusted_repo_roots`; replay returns `proof_evidence_refs` for `learn`/`relearn`
+`trusted_repo_roots`. Both `replay` and `check` return `{profile, receipt}`.
+Consider any `profile.refactor_hint` and save only the inner receipt.
+Use `receipt.proof_evidence_refs` for `learn`/`relearn`
 (`type: "proof"`). Exact syntax lives in the eleven skills (`attach`, `detach`,
 `discover`, `learn`, `relearn`, `forget`, `create-brain`, `create-skill`,
 `scheme`, `decide`, `prove-rs`) inside `skills/braind`.

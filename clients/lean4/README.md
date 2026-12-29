@@ -29,6 +29,14 @@ Record the exact inputs, exported declarations, versions, verifier result and au
 
 ## Reuse and change impact
 
+For normal iteration, use `braind verify check verification/verify.toml`.
+MCP `check` and `replay` both return `{profile, receipt}`. Read
+`profile.refactor_hint` when present and see the
+[module layout guide](../../verification/README.md#splitting-lean-modules-for-faster-replay).
+For independent verification, `./install.sh --lean4 --verify-braind` builds
+this checkout's standalone verifier and runs the complete manifest test
+without memoization, including negative controls and baseline drift checks.
+
 [Hierarchy.lean](example/Hierarchy.lean) proves an 850 mA project bound from a panel, an assembly and two uses of one receiver theorem. The system result needs a wiring equation. A separate proof transfers a current budget across a mount edit while a clearance claim fails. The general reuse theorem requires proof that the chosen inputs determine the property on every admissible snapshot. A missing dependency cannot establish that premise.
 
 [ProofIndex.lean](example/ProofIndex.lean) uses Lean's declaration and axiom APIs. The installer rebuilds all seven theorems and compares the [index](example/index.json) to the expected statements, selected direct dependencies and transitive axioms. To adapt it, import ProofIndex and pass your declaration names to `printProofIndex` as in the example. Preserve the source files with the result.

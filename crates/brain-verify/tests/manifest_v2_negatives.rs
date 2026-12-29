@@ -279,6 +279,9 @@ submitted_theorem = "a_thm"
 "#
     );
     write_file(&repo.path().join("m6.toml"), &m6);
+    let source = repo.path().join("PairProof.lean");
+    let padded = fs::read_to_string(&source).unwrap() + &"-- module review\n".repeat(1_000);
+    write_file(&source, &padded);
     let coord = tempfile::tempdir().unwrap();
     let config_path = coord.path().join("prove-rs.toml");
     let local = brain_verify::LocalReplay {
@@ -299,6 +302,11 @@ submitted_theorem = "a_thm"
     };
     let (receipt, profile) = run(false).unwrap();
     assert!(!profile.reused_receipt);
+    assert_eq!(profile.modules["Pair"].source_lines, None);
+    let proof = &profile.modules["PairProof"];
+    assert_eq!(proof.source_lines, Some(padded.lines().count()));
+    assert!(proof.review_split);
+    assert!(profile.refactor_hint.unwrap().contains("PairProof.lean"));
     assert_eq!(receipt.verdict, "proved");
     let fresh = check_receipt_freshness_on_disk(&receipt, repo.path()).unwrap();
     assert!(fresh.fresh);
@@ -316,6 +324,12 @@ submitted_theorem = "a_thm"
         let (again, hit) = run(true).unwrap();
         assert!(hit.reused_receipt, "cache status: {}", hit.cache);
         assert!(!hit.phase_ms.contains_key("slot_wait"));
+        assert!(hit.modules.is_empty());
+        assert!(hit.refactor_hint.unwrap().contains(&format!(
+            "PairProof.lean ({} lines, previous compile {} ms)",
+            padded.lines().count(),
+            proof.positive_ms
+        )));
         assert_eq!(receipt, again);
         let proof = repo.path().join("PairProof.lean");
         let original = fs::read(&proof).unwrap();

@@ -45,10 +45,11 @@ loop/fan-in facts, surviving vs known check sites, and bounded pretty LLBC; \
 returns under harness assumptions only); \
 (5) use the `lean4` (`lean-beam-mcp`) MCP server directly for interactive tactic stepping; \
 (6) `replay` acquires a host-user replay slot (`<coord_dir>/replay-<slot>.lock`), runs \
-`verify.toml` + mutants in a disposable scratch dir, and returns `proof_evidence_refs` to cite \
+`verify.toml` + mutants in a disposable scratch dir, and returns `receipt.proof_evidence_refs` to cite \
 in `brains.learn`/`brains.relearn` (`evidence: [{type: \"proof\", ref: \"<manifest>#<Theorem>@<sha>\"}]`); \
-(7) `freshness` validates a proof receipt against live files.\n\
-(8) Prefer `check` for repeated local checks. It returns profile and receipt, reuses complete \
+(7) Both `replay` and `check` return {profile, receipt}. Read profile.refactor_hint when present \
+and consider splitting costly proof families. Pass only receipt to `freshness`.\n\
+(8) Prefer `check` for repeated local checks. It reuses complete \
 audited local evidence on a match and replays on a miss. Use replay with memoize=false for independent evidence.\n\n\
 Security & caveats: executing tools fail closed unless `repo_root` is under \
 `prove-rs.toml` `trusted_repo_roots` (empty by default). Child env strips API keys and \
@@ -194,9 +195,6 @@ struct ReplayArgs {
     /// Invalidate matching entries and recheck every negative control.
     #[serde(default)]
     refresh: bool,
-    /// Return a profile and nested receipt. Always enabled by check.
-    #[serde(default)]
-    timings: bool,
     /// Optional per-step timeout override (bounded by `prove-rs.toml` `replay_timeout_secs`).
     #[serde(default)]
     timeout_secs: Option<u64>,
@@ -321,7 +319,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "replay",
-            "description": "Acquire a host-user replay slot, replay a `brain-verify/manifest@2` `verify.toml` plus negative-control mutants in a disposable scratch dir, and return a `brain-verify/proof-receipt@2` with `proof_evidence_refs` for `brains.learn` (`type: \"proof\"`). Refuses untrusted repos pre-exec.",
+            "description": "Replay manifest@2 and controls in disposable scratch under a shared slot. Returns {profile, receipt}. Review profile.refactor_hint when present. Save the inner proof-receipt@2 and cite receipt.proof_evidence_refs. Refuses untrusted repos pre-exec.",
             "inputSchema": schema_for::<ReplayArgs>(),
         },
         {
@@ -331,7 +329,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "check",
-            "description": "Check trusted, previously audited local evidence against declared inputs and installed tools. Replay all required proofs and controls on a miss. Returns {profile, receipt}. Requires run_negatives=true. Set refresh=true to replace prior results.",
+            "description": "Check audited local evidence against inputs and tools. Replay all proofs and controls on a miss. Returns {profile, receipt}. Review profile.refactor_hint even on a hit. Requires run_negatives=true. Set refresh=true to replace prior results.",
             "inputSchema": schema_for::<ReplayArgs>(),
         }
     ])
@@ -632,10 +630,7 @@ async fn handle_replay(
     let refs = proof_evidence_refs(&receipt)?;
     let mut out = serde_json::to_value(&receipt).map_err(|e| e.to_string())?;
     out["proof_evidence_refs"] = json!(refs);
-    if check || a.timings {
-        out = json!({"profile": profile, "receipt": out});
-    }
-    Ok(out)
+    Ok(json!({"profile": profile, "receipt": out}))
 }
 
 async fn handle_freshness(prove_cfg: &ProveRsConfig, args: Value) -> Result<Value, String> {

@@ -22,6 +22,7 @@ copy_sources = [
   "verification/Partitions.lean",
   "verification/MaxSim.lean",
   "verification/DecideVerify.lean",
+  "verification/TriageVerify.lean",
   "verification/ScanVerify.lean",
   "verification/FoldVerify.lean",
   "verification/ClassifyVerify.lean",
@@ -33,14 +34,10 @@ copy_sources = [
 entry = "kernels.rs"
 edition = "2021"
 
-# Keep dependencies first. Most mutants fail in DecideVerify or ClassifyVerify,
-# before the unrelated search and scoring proofs. The positive audit checks all.
+# Fold and classification reject eight controls before the decision proofs.
+# Only two controls require the full scoring proof. The audit builds everything.
 [[lean_modules]]
 name = "Kernels"
-emit_olean = true
-
-[[lean_modules]]
-name = "DecideVerify"
 emit_olean = true
 
 [[lean_modules]]
@@ -52,11 +49,19 @@ name = "ClassifyVerify"
 emit_olean = true
 
 [[lean_modules]]
+name = "DecideVerify"
+emit_olean = true
+
+[[lean_modules]]
 name = "ScanVerify"
 emit_olean = true
 
 [[lean_modules]]
 name = "EqVerify"
+emit_olean = true
+
+[[lean_modules]]
+name = "TriageVerify"
 emit_olean = true
 
 [[lean_modules]]
@@ -171,7 +176,7 @@ submitted_theorem = "Decide.booleanPairConsensus"
 id = "verify-has-any-check-iff"
 obligation_kind = "rust_impl"
 target_symbol = "kernels.triage.has_any_check_counts"
-expected_prop_module = "DecideVerify"
+expected_prop_module = "TriageVerify"
 expected_prop_name = "Verify.hasAnyCheckIffProp"
 submitted_theorem = "Verify.hasAnyCheckIff"
 
@@ -179,7 +184,7 @@ submitted_theorem = "Verify.hasAnyCheckIff"
 id = "verify-triage-eval-v2"
 obligation_kind = "rust_impl"
 target_symbol = "kernels.triage.eval_triage_v2"
-expected_prop_module = "DecideVerify"
+expected_prop_module = "TriageVerify"
 expected_prop_name = "Verify.triageEvalV2Prop"
 submitted_theorem = "Verify.triageEvalV2"
 
@@ -187,7 +192,7 @@ submitted_theorem = "Verify.triageEvalV2"
 id = "verify-aeneas-fit-bounds"
 obligation_kind = "rust_impl"
 target_symbol = "kernels.triage.eval_triage_v2"
-expected_prop_module = "DecideVerify"
+expected_prop_module = "TriageVerify"
 expected_prop_name = "Verify.aeneasFitBoundsProp"
 submitted_theorem = "Verify.aeneasFitBounds"
 
@@ -195,7 +200,7 @@ submitted_theorem = "Verify.aeneasFitBounds"
 id = "verify-check-elision-bounds"
 obligation_kind = "rust_impl"
 target_symbol = "kernels.triage.eval_triage_v2"
-expected_prop_module = "DecideVerify"
+expected_prop_module = "TriageVerify"
 expected_prop_name = "Verify.checkElisionBoundsProp"
 submitted_theorem = "Verify.checkElisionBounds"
 
@@ -203,7 +208,7 @@ submitted_theorem = "Verify.checkElisionBounds"
 id = "verify-halting-bounds"
 obligation_kind = "rust_impl"
 target_symbol = "kernels.triage.eval_triage_v2"
-expected_prop_module = "DecideVerify"
+expected_prop_module = "TriageVerify"
 expected_prop_name = "Verify.haltingBoundsProp"
 submitted_theorem = "Verify.haltingBounds"
 
@@ -211,7 +216,7 @@ submitted_theorem = "Verify.haltingBounds"
 id = "verify-kani-fit-precedence"
 obligation_kind = "rust_impl"
 target_symbol = "kernels.triage.eval_triage_v2"
-expected_prop_module = "DecideVerify"
+expected_prop_module = "TriageVerify"
 expected_prop_name = "Verify.kaniFitPrecedenceProp"
 submitted_theorem = "Verify.kaniFitPrecedence"
 

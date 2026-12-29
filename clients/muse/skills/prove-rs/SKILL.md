@@ -17,7 +17,7 @@ allowed-tools: mcp__brains.think, mcp__braind-prove-rs.status, mcp__braind-prove
   `VERIFY_RUBRIC_V2` atomic booleans; advisory uncalibrated estimates only,
   never proofs) -> `check_spec` (bounded Kani vacuity) -> interactive Lean 4
   (`lean4` MCP) -> `replay` (`brain-verify/manifest@2`, returns
-  `proof_evidence_refs` for `brains.learn` `type: "proof"`) -> `freshness`.
+  `receipt.proof_evidence_refs` for `brains.learn` `type: "proof"`) -> `freshness`.
 - **Security:** executing tools fail closed unless `repo_root` is under
   `$BRAIND_HOME/prove-rs.toml` `trusted_repo_roots` (empty by default). Child
   env clears API keys and `BRAIND_TOKEN`. Live triage requires a
@@ -35,3 +35,22 @@ For iteration use `check` with the same root and manifest as `replay`. Read
 `profile.reused_receipt` and pass the inner `receipt` to `freshness`. Supply
 `symbol` for direct and downstream theorem hints. Use `refresh: true` to
 invalidate, or `replay` with `memoize: false` for independent validation.
+
+## When to split a proof
+
+Review handwritten modules at 1,000 lines or 10 seconds of positive compile
+time. Run `braind verify replay <manifest> --no-memoize --timings --jobs N`
+or use MCP `replay` with `memoize: false`. Both MCP `replay` and `check`
+return `{profile, receipt}`. Read `profile.refactor_hint` when present,
+including on a cache hit. Only save or pass the inner `receipt` to
+`freshness`. Inspect `profile.modules` on a fresh replay
+for `review_split`, `negative_ms`, `negative_runs` and `negative_rejections`.
+Split independent families when an early rejection can save later compiles.
+Keep shared definitions small, failing helpers with their claims and
+composition proofs downstream. Extra imports cost time too.
+
+Declare handwritten files in `copy_sources`, order `[[lean_modules]]` by
+imports and bind each `expected_prop_module` to its defining file. Keep the
+full audit, exact statements, axiom policy, reviewed index and all mutants.
+Compare cold elapsed time at the same worker limit. Require one complete
+fresh receipt. Never share compiled proofs across mutants.

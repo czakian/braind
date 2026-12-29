@@ -170,13 +170,15 @@ fails closed), triage with `braind-prove-rs.triage` (or standalone
 `braind verify triage --bundle <file.json|->`), replay with
 `braind-prove-rs.replay` (`repo_root`, `manifest_path: "verification/verify.toml"`)
 (or standalone `braind verify replay verification/verify.toml` from this repo
-root), cite the resulting `proof_evidence_refs` as `EvidenceType::Proof`
+root), cite MCP `receipt.proof_evidence_refs` or CLI `proof_evidence_refs` as `EvidenceType::Proof`
 (`<rel-manifest.toml>#<Theorem>@<hex>`, ≥ 6 hex digits) in `learn`/`relearn`,
 and re-check drift with `braind-prove-rs.freshness` (`repo_root`, `receipt`)
 (or standalone `braind verify freshness --receipt <file.json|->`).
 
 During iteration, run `braind verify check verification/verify.toml` or use
-`braind-prove-rs.check`. Inspect `profile.reused_receipt` and `receipt`.
+`braind-prove-rs.check`. Both MCP calls return `{profile, receipt}`. Save
+the inner receipt. Inspect `profile.reused_receipt` and follow any
+[`profile.refactor_hint`](verification/README.md#splitting-lean-modules-for-faster-replay).
 An unchanged check can reuse the complete audited result. Use
 `verify freshness --require-fresh --receipt <file>` as an exit gate.
 Add `--symbol <target>` for direct claims and selected downstream proofs.

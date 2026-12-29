@@ -39,7 +39,7 @@ mod impact;
 mod local;
 mod memo;
 mod workers;
-pub use local::{LocalReplay, ReplayProfile};
+pub use local::{LocalReplay, ModuleTiming, ReplayProfile};
 pub use workers::ReplayWorkers;
 
 pub const DEFAULT_AENEAS_PIN: &str = "b89ab1e";
@@ -1817,8 +1817,10 @@ fn run_lean_and_audit(
     opts: &ReplayOptions,
     expected_index_bytes: Option<&[u8]>,
     generated_lean_files: &[String],
+    profile: &mut ReplayProfile,
 ) -> Result<Option<AuditResult>> {
     for module in &manifest.lean_modules {
+        let start = Instant::now();
         require_success(
             run_lean_module(
                 &module.name,
@@ -1831,6 +1833,9 @@ fn run_lean_and_audit(
             )?,
             &format!("lean {}", module.name),
         )?;
+        if let Some(timing) = profile.modules.get_mut(&module.name) {
+            timing.positive(start.elapsed());
+        }
     }
     if let Some(audit) = &manifest.audit {
         // Compile the declared audit module for compatibility, but ignore its
@@ -2623,6 +2628,7 @@ fn replay_profiled(
     } else {
         None
     };
+    profile.init_modules(&manifest, &snapshot, &generated_lean_files);
     let audit_result = run_lean_and_audit(
         &manifest,
         &work_dir,
@@ -2630,6 +2636,7 @@ fn replay_profiled(
         opts,
         snapshot.expected_index_bytes.as_deref(),
         &generated_lean_files,
+        profile,
     )?;
     profile.mark("positive_lean_and_audit", &mut phase);
     let (audit_lean_ver, claims, claim_axioms_union) = match audit_result {
@@ -2913,6 +2920,7 @@ fn replay_profiled(
             }
 
             for module in &manifest.lean_modules {
+                let start = Instant::now();
                 let out = run_lean_module(
                     &module.name,
                     module.emit_olean,
@@ -2922,6 +2930,9 @@ fn replay_profiled(
                     opts.memory_mib,
                     true,
                 )?;
+                if let Some(timing) = profile.modules.get(&module.name) {
+                    timing.negative(start.elapsed(), !out.success);
+                }
                 if entry.is_some() && !out.success {
                     rejection = Some(memo::Rejection {
                         module: module.name.clone(),

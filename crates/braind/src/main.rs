@@ -68,6 +68,7 @@ USAGE:
                                       use up to n host slots for mutants (default all idle)
                                       --refresh invalidates and rebuilds matching local results
                                       --no-memoize bypasses the cache entirely
+                                      --timings reports phase and module costs and split suggestions on stderr
   braind verify freshness --receipt <file.json|-> [--repo-root <dir>] [--require-fresh] [--symbol <rust-symbol>]
                                       check a VerificationReceipt against live files on disk
   braind verify baseline freeze <manifest.toml> [--repo-root <dir>] [--out <file>]
@@ -1119,6 +1120,10 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
             .unwrap_or_else(|e| die(e.to_string()));
             if timings {
                 eprintln!("{}", serde_json::json!(profile));
+            } else if !check {
+                if let Some(hint) = &profile.refactor_hint {
+                    eprintln!("{hint}");
+                }
             }
             let refs = proof_evidence_refs(&receipt).unwrap_or_else(|e| die(e));
             let mut out = serde_json::to_value(&receipt).unwrap_or_else(|e| die(e));

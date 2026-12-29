@@ -11,8 +11,27 @@ Use Braind `attach` with `brains: ["lean4"]` and `think` with that brain and a f
 
 1. **Inspect IR and triage (`braind-prove-rs`).** Call `braind-prove-rs.status`, then `braind-prove-rs.inspect_ir` (`repo_root`, `symbol`) to extract Pass A (Clippy/docs/IO), Pass B (Charon LLBC + Aeneas dry-run -> `supported_confirmed`/`blocked`/`unknown`), and Pass C (`-O0` MIR vs `-O2` LLVM-IR check provenance) strictly out-of-band in `$TMPDIR`. Then call `braind-prove-rs.triage` with a concise `ProofGoalSpec` (plus optional `ir`; or `braind verify triage --bundle <file.json|->`). Live triage requires 1 or 2 `zero_output_tokens == true` profiles (`gemini` or `openai` `/v1/decisions` only; local `openai_compat` is rejected at preflight — use `braind-decide` for `openai_compat`; `fixture` is offline test data only) and evaluates atomic positive-polarity `VERIFY_RUBRIC_V2` booleans. Outputs are uncalibrated probabilistic advisories — never proofs; inspect `calibration_notice`, `assessments`, `worst_contract_status`, and mandatory vs advisory `obligations`.
 2. **Author and commit proof sources with the code.** Isolate the pure Rust kernel or mathematical spec, freeze units, quantifiers, input authority, nonempty domain and a counterexample, and commit **`verify.toml` (`brain-verify/manifest@2`)**, **`lean-toolchain`**, **handwritten `.lean`**, **`index.json`**, and **negative-control mutants** (`[[negatives]]`, each required to fail Lean with its diagnostic) alongside the code in git. **Never commit generated `.llbc`, Aeneas-generated `.lean`, or `.olean` artifacts.** Use `braind-prove-rs.check_spec` for optional bounded Kani vacuity checks and the `lean4` (`lean-beam-mcp`) server directly for interactive tactic stepping.
-3. **Replay in disposable scratch.** Run `braind-prove-rs.replay` (`repo_root`, `manifest_path`) or standalone `braind verify replay verify.toml --repo-root <dir> [--no-negatives] [--timeout-secs <n>]`. All executing tools fail closed outside `$BRAIND_HOME/prove-rs.toml` `trusted_repo_roots` (empty by default) and acquire a host-user replay slot lock under `${XDG_STATE_HOME:-$HOME/.local/state}/braind-coord`. Replay returns a `brain-verify/proof-receipt@2` plus `proof_evidence_refs`.
+3. **Replay in disposable scratch.** Run `braind-prove-rs.replay` (`repo_root`, `manifest_path`) or standalone `braind verify replay verify.toml --repo-root <dir> [--no-negatives] [--timeout-secs <n>]`. All executing tools fail closed outside `$BRAIND_HOME/prove-rs.toml` `trusted_repo_roots` (empty by default) and acquire a host-user replay slot lock under `${XDG_STATE_HOME:-$HOME/.local/state}/braind-coord`. The CLI emits the `brain-verify/proof-receipt@2` directly. MCP returns it as `receipt`, including `receipt.proof_evidence_refs`.
 4. **Reference and maintain freshness in `braind`.** Cite verified theorems in `brains.learn`/`brains.relearn` (`fact`, `insight`, `decision`, `episode`) via `EvidenceType::Proof`: `{"type": "proof", "ref": "<rel-manifest.toml>#<Theorem>@<receipt_sha>"}` (hex prefix ≥ 6; `replay` emits 12-hex `proof_evidence_refs`). After editing covered Rust or Lean inputs, re-check with `braind-prove-rs.freshness` (`repo_root`, `receipt`) or `braind verify freshness --receipt <file.json|-> --repo-root <dir>` and re-replay on drift.
+
+## When to split a proof
+
+Review handwritten modules at 1,000 lines or 10 seconds of positive compile
+time. Run `braind verify replay <manifest> --no-memoize --timings --jobs N`
+or use MCP `replay` with `memoize: false`. Both MCP `replay` and `check`
+return `{profile, receipt}`. Read `profile.refactor_hint` when present,
+including on a cache hit. Only save or pass the inner `receipt` to
+`freshness`. Inspect `profile.modules` on a fresh replay
+for `review_split`, `negative_ms`, `negative_runs` and `negative_rejections`.
+Split independent families when an early rejection can save later compiles.
+Keep shared definitions small, failing helpers with their claims and
+composition proofs downstream. Extra imports cost time too.
+
+Declare handwritten files in `copy_sources`, order `[[lean_modules]]` by
+imports and bind each `expected_prop_module` to its defining file. Keep the
+full audit, exact statements, axiom policy, reviewed index and all mutants.
+Compare cold elapsed time at the same worker limit. Require one complete
+fresh receipt. Never share compiled proofs across mutants.
 
 ## Interactive Authoring & Manual Replay
 

@@ -4,9 +4,9 @@
   "modules": {
     "verification/Audit.lean": {
       "order_digest": "bf58c90bff70343c176c88c44ed9af3c907531f619ec7ee20f93acdd3eb1a858",
-      "module_digest": "4a5eaad2f06b9495af7ad307f3106e951b751d5c0aed98b2d520617a84363f8a",
+      "module_digest": "71ce94d072028587d0dbcd2ffe593ff57884edf8af599337b70e915e4da05cc5",
       "decls": {
-        "<prelude>": "4a5eaad2f06b9495af7ad307f3106e951b751d5c0aed98b2d520617a84363f8a"
+        "<prelude>": "71ce94d072028587d0dbcd2ffe593ff57884edf8af599337b70e915e4da05cc5"
       }
     },
     "verification/ClassifyVerify.lean": {
@@ -58,62 +58,27 @@
       }
     },
     "verification/DecideVerify.lean": {
-      "order_digest": "147a8907acda8ce7cbad04e6b8c8dc29ff909a05f4198bf26a23304dbf8fe1e7",
-      "module_digest": "aceadd902c81290b017fabdbdb4e8ee3172900bfdce77277f784c2861c6b1bb5",
+      "order_digest": "9c76d131004ebdece5448ed846c89c76afedc8f76b99374f694dd188c456b89c",
+      "module_digest": "de939b88d635fb5fffae3b72f4368284a6b64ab42aacf59cb20aae8cf0ad796f",
       "decls": {
         "<prelude>": "67d00656c1892a38b08938ae438d3d2a5e83969b9ebe8ff249bc49587dca7687",
-        "abbrev aeneasFitBoundsProp": "c7c1e345b86cdc31e1f039e29c14cfb3ce6093a9dadf862a0e84a3005f2527ea",
         "abbrev booleanPairConsensusProp": "a843adc5d88e3b2c27c0e231e2e3476cd638af9af0f2e7a6345f67099a4bfaa2",
         "abbrev budgetAdmitProp": "11aab6b8f1a9dc61fa3f0fb258793a2b604a45a617a82b6ed900f4751f1d170e",
-        "abbrev checkElisionBoundsProp": "118863359d6235cab4408047e6b2a18b064d8c7650f91a35cee454faecc16d13",
         "abbrev freshnessAdmitProp": "7d73a93021f6d4a23916fb3c5e2ef1aa1e5afc063c7d1108b25b2b2b586d2c2b",
-        "abbrev haltingBoundsProp": "ce5881517464c438a13c0521cb76611d1e5da522d31e2d702d1679b33fa8e50b",
-        "abbrev hasAnyCheckIffProp": "aa721c37a09ab486945439c5bb5c4451559e7b13c914eca0b28de694ab32454d",
-        "abbrev kaniFitPrecedenceProp": "339f8249dd9c516347f9d4f4767d5c6f560929f42e8e1ce5196112737627b887",
         "abbrev obligationPrecedesSpecProp": "5a3bd9f5f8258c7b012cfbbe25f964e242b946b132fcb9bd25af320d3baed56f",
         "abbrev poolSignalPairSpecProp": "374aa4e9ac1cb2aacded100e97ae98e7add21cbd3616d7b87d6e2b1a198ec0fa",
-        "abbrev triageEvalV2Prop": "a23af64260011d643dd25d91305145e13fc95f09ef2ea5df63fda6362e9784cc",
         "def budgetSpec": "865c71d9b932cf80250f2f6d4a4f7d8558c5d44be398fc0edcba38d624e3080a",
-        "def fanInFactorNat": "4c2e165d2ba015cf0ea042fdba6c826464c967d68c12cd0923cd4fb29356b98f",
         "def freshnessSpec": "6629be9e55e5e42865df599c98d493f1bb2a0e74dfa0b78556a35caaaf3de150",
-        "def missingBitNat": "568dc236dc47042523a2f4654faf7cfe3a1ae8d87a9281015461281ddb4db5ee",
-        "def mulBpNat": "d00840df9c183b2c15649896abee578751e02ea2141f3f5ccb871087d93fc5d5",
         "def pairBoolSpec": "cd81f1e1c204505a297cc45f5801e8cebe22d0fce48d55da53b37ba89df61920",
-        "def scoreNat": "b8a491ca9bda9335dae496c98a58da4ce2bb32e86f80d8b29e7b0f047d5f73ac",
-        "def sig0Nat": "72d6c72c212eb4416e5e7cfca2d41f971c69630a02b37c0c1620013518ba06a9",
-        "def signalValid": "0bf649eee3641feeb44b820156f4ea8623c9848629f26812198f3147ec15fa1a",
-        "def specEvalV2": "ee799edd065c8f37ea82c4611c031b76e327f3b3df54e1ae96666297e2c71213",
-        "def specValidate": "fb00a202a1e6bf1eda18a5f9c7021f7acb3ca931ad42eb5bca0b1bdfad4f9c60",
-        "def wavg2Nat": "17649aaa1b7643936d6762cfc39e25679c45dc2fffc4610103ceb0e0cb9138be",
-        "def wavg3Nat": "1192a23f9cc796fda08e653cfe28dbfb8385913ce87d95aae28f6ef3ce522248",
-        "theorem aeneasFitBounds": "757269c03e0b88de6d555980146473bc15b5fbb8ffeaeac804ffc957b6d2ee63",
         "theorem booleanPairConsensus": "974d45cfe8ee9c8e6c0d90f3625004e4e5297412ca565f0e14d61a9c7d04f054",
         "theorem budgetAdmit": "15bc3253bd86ddbd88d0d1fcddd72e3468d49fd411eae00b92c3e401501e8ec1",
-        "theorem cast_u16_u32": "13ed6f086a4abe0aeb2a21545c912aa205ffc4470e49d03a04404c8cdca58b91",
-        "theorem cast_u32_u16": "b38cbf82589c4716a82c81106d5a33465cd9423575f9ee89df93a88113ab5741",
-        "theorem checkElisionBounds": "d7b001ae2853d4bfeabbd9a8c9cd346e8691d2f450cc703f582e6e69f7df0b9e",
-        "theorem fan_in_bounds": "d8c364197186d1c9a7c2adc7befa856ebdee21737a08ca0fa2334cebd0848dd3",
-        "theorem fan_in_eq": "689f2956da20998c81f59a09afd7d5fce91dec25943ce23f9d2e763034d07741",
+        "theorem cast_u16_u32": "619da7dea3af1eae956172e4d37799f203bdbaa8d0e1b00ae14ab1783912b7de",
+        "theorem cast_u32_u16": "f75896c2f0ff7ec895133d180530d83a21f46d9de0667ab26651a5b7257fe743",
         "theorem freshnessAdmit": "2630237952c5b12d031d9538612867e92ee34680be654ae6a2a947a3fa650088",
-        "theorem haltingBounds": "a2e853c21fd8f0d5f76c0a925fe77c7550f193d36936e794263c18643f3d5468",
-        "theorem hasAnyCheckIff": "05a9ae67c12d7e6aee19431db26fb4175cf6fc238edb65fde92d7a5b5c212727",
         "theorem ite_neg": "6195f94fc43fd0cf6577c1e4895aa4ba137fde9ff31b51375ef991a7fd31ff1a",
         "theorem ite_pos": "5d1dc6a067dd56da016b5a4fec2a1c9b5e1627298849a69e41a5c59b6a95072a",
-        "theorem kaniFitPrecedence": "2a53d9afbc58a631f736d27171d2fca83f55541162f26aafc1df2c2da4f61de7",
-        "theorem missing_bit_eq": "f57b064e13710ad1de0f4ef12215a7a9bccfdca0b019dee4de840766152fb51d",
-        "theorem mulBpNat_le_10000": "0a32f347970abe25373ac8fb6720630929fba92ceba879959f4a63ea12214b5c",
-        "theorem mul_bp_spec": "c1489c1ff922720625b91533a7348113a8494a2b677209f323981d1bb2a5e7cc",
         "theorem obligationPrecedesSpec": "d0d9b4b47465082f1fdc2be8c163e2a85fc1829585064fa6d56895b665752e44",
-        "theorem poolSignalPairSpec": "cd0c05f6e1244d641037d67ca81a21506c9970be0de5ab31fccaad07d205043b",
-        "theorem sig0_eq": "ac97a1d8ab7433fb4332009ef04366c29013ff6fe0ac8c683fd19d0d1b101c4b",
-        "theorem sig0_le_of_valid": "84f6e5930f0d3408a1f5a28b50eee7fc5f0bff5047702874951b69c8f7ccc2f4",
-        "theorem specValidate_signals": "314f42d0e33a5f942ef4f8c4579ccc7a9cf5e6367e876e0c000c8fb9fb9b0d05",
-        "theorem triageEvalV2": "29fdd299b8f7dd6efd8f63fd3ce1c35fae6319eacfc57af51e8b2c6b88868cb5",
-        "theorem validate_signal_eq": "3d931f1d58ed53cd297d38af1d624d942491fca981fa8aaee9a775722dc26b56",
-        "theorem wavg2Nat_le_10000": "cc12d35d8657697ef43e40311c99918e4836a3011f19880e127dd188a8f74a8c",
-        "theorem wavg2_spec": "a0d6913df08d7bce993841c38032e0e42414bdb23226594597fd267b20b4f117",
-        "theorem wavg3Nat_le_10000": "716999f4f3372f0ecda6f80ea7655393722b535daa837ccac779dde57305e9ee",
-        "theorem wavg3_spec": "041d7f57bc22364edacaadb5d329c1be5d300447b8c2c13020b9b01c72fee175"
+        "theorem poolSignalPairSpec": "cd0c05f6e1244d641037d67ca81a21506c9970be0de5ab31fccaad07d205043b"
       }
     },
     "verification/EqVerify.lean": {
@@ -196,6 +161,48 @@
         "theorem outer_spec": "0e9d467c7b05b3c994095f881f12e03928d2507a906d80ce12e19a44bdf90499",
         "theorem segEq_empty": "bcd350c29608c54c0c3c70a85a8abeb28c1ed753b6338a58f459d79e70b508d0",
         "theorem segEq_snoc": "3cd1969f909bb812789fd77689c0c82c8f5b60d3d940d68f343428980862a78b"
+      }
+    },
+    "verification/TriageVerify.lean": {
+      "order_digest": "6f4954e2560a7dab6d9888cef8a6bcd26dc79e43c50703a698818e01afc621de",
+      "module_digest": "84be61f303640d2b3dded32158ae67f4881add13880ef502dca02e5b3de30603",
+      "decls": {
+        "<prelude>": "be2480473bf5b43e60c37c6e7da542130cc158f2068ca05c18dda0af8b719926",
+        "abbrev aeneasFitBoundsProp": "c7c1e345b86cdc31e1f039e29c14cfb3ce6093a9dadf862a0e84a3005f2527ea",
+        "abbrev checkElisionBoundsProp": "118863359d6235cab4408047e6b2a18b064d8c7650f91a35cee454faecc16d13",
+        "abbrev haltingBoundsProp": "ce5881517464c438a13c0521cb76611d1e5da522d31e2d702d1679b33fa8e50b",
+        "abbrev hasAnyCheckIffProp": "aa721c37a09ab486945439c5bb5c4451559e7b13c914eca0b28de694ab32454d",
+        "abbrev kaniFitPrecedenceProp": "339f8249dd9c516347f9d4f4767d5c6f560929f42e8e1ce5196112737627b887",
+        "abbrev triageEvalV2Prop": "a23af64260011d643dd25d91305145e13fc95f09ef2ea5df63fda6362e9784cc",
+        "def fanInFactorNat": "4c2e165d2ba015cf0ea042fdba6c826464c967d68c12cd0923cd4fb29356b98f",
+        "def missingBitNat": "568dc236dc47042523a2f4654faf7cfe3a1ae8d87a9281015461281ddb4db5ee",
+        "def mulBpNat": "d00840df9c183b2c15649896abee578751e02ea2141f3f5ccb871087d93fc5d5",
+        "def scoreNat": "b8a491ca9bda9335dae496c98a58da4ce2bb32e86f80d8b29e7b0f047d5f73ac",
+        "def sig0Nat": "72d6c72c212eb4416e5e7cfca2d41f971c69630a02b37c0c1620013518ba06a9",
+        "def signalValid": "0bf649eee3641feeb44b820156f4ea8623c9848629f26812198f3147ec15fa1a",
+        "def specEvalV2": "ee799edd065c8f37ea82c4611c031b76e327f3b3df54e1ae96666297e2c71213",
+        "def specValidate": "fb00a202a1e6bf1eda18a5f9c7021f7acb3ca931ad42eb5bca0b1bdfad4f9c60",
+        "def wavg2Nat": "17649aaa1b7643936d6762cfc39e25679c45dc2fffc4610103ceb0e0cb9138be",
+        "def wavg3Nat": "1192a23f9cc796fda08e653cfe28dbfb8385913ce87d95aae28f6ef3ce522248",
+        "theorem aeneasFitBounds": "757269c03e0b88de6d555980146473bc15b5fbb8ffeaeac804ffc957b6d2ee63",
+        "theorem checkElisionBounds": "d7b001ae2853d4bfeabbd9a8c9cd346e8691d2f450cc703f582e6e69f7df0b9e",
+        "theorem fan_in_bounds": "d8c364197186d1c9a7c2adc7befa856ebdee21737a08ca0fa2334cebd0848dd3",
+        "theorem fan_in_eq": "689f2956da20998c81f59a09afd7d5fce91dec25943ce23f9d2e763034d07741",
+        "theorem haltingBounds": "a2e853c21fd8f0d5f76c0a925fe77c7550f193d36936e794263c18643f3d5468",
+        "theorem hasAnyCheckIff": "05a9ae67c12d7e6aee19431db26fb4175cf6fc238edb65fde92d7a5b5c212727",
+        "theorem kaniFitPrecedence": "f669fe7aeb9119fffd5d00c9e2cb1a42b87d455a03e9c59dd78a9a57df699413",
+        "theorem missing_bit_eq": "f57b064e13710ad1de0f4ef12215a7a9bccfdca0b019dee4de840766152fb51d",
+        "theorem mulBpNat_le_10000": "0a32f347970abe25373ac8fb6720630929fba92ceba879959f4a63ea12214b5c",
+        "theorem mul_bp_spec": "c1489c1ff922720625b91533a7348113a8494a2b677209f323981d1bb2a5e7cc",
+        "theorem sig0_eq": "ac97a1d8ab7433fb4332009ef04366c29013ff6fe0ac8c683fd19d0d1b101c4b",
+        "theorem sig0_le_of_valid": "84f6e5930f0d3408a1f5a28b50eee7fc5f0bff5047702874951b69c8f7ccc2f4",
+        "theorem specValidate_signals": "314f42d0e33a5f942ef4f8c4579ccc7a9cf5e6367e876e0c000c8fb9fb9b0d05",
+        "theorem triageEvalV2": "29fdd299b8f7dd6efd8f63fd3ce1c35fae6319eacfc57af51e8b2c6b88868cb5",
+        "theorem validate_signal_eq": "3d931f1d58ed53cd297d38af1d624d942491fca981fa8aaee9a775722dc26b56",
+        "theorem wavg2Nat_le_10000": "cc12d35d8657697ef43e40311c99918e4836a3011f19880e127dd188a8f74a8c",
+        "theorem wavg2_spec": "a0d6913df08d7bce993841c38032e0e42414bdb23226594597fd267b20b4f117",
+        "theorem wavg3Nat_le_10000": "716999f4f3372f0ecda6f80ea7655393722b535daa837ccac779dde57305e9ee",
+        "theorem wavg3_spec": "041d7f57bc22364edacaadb5d329c1be5d300447b8c2c13020b9b01c72fee175"
       }
     }
   }

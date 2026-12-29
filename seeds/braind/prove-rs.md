@@ -32,7 +32,8 @@ Spec-driven Rust verification via standalone daemon-free `braind-prove-rs`
    Use `refresh: true` (`--refresh`)
    to invalidate matching checks or `memoize: false` (`--no-memoize`) to run
    independently. Use an independent run for final clean-room validation.
-8. `replay` (slot-locked) emits `proof_evidence_refs`
+8. MCP `replay` returns `{profile, receipt}`. Save only the inner receipt
+   and cite `receipt.proof_evidence_refs`
    (`<manifest>#<Theorem>@<sha12>`) for `brains.learn`/`relearn`
    (`type: "proof"`). Re-check with `freshness` after edits.
 9. During iteration, `check` uses the same arguments as `replay` and returns
@@ -41,3 +42,10 @@ Spec-driven Rust verification via standalone daemon-free `braind-prove-rs`
    slot. Pass the inner receipt to `freshness`. Set `symbol` to an exact
    target to list directly bound proofs and selected downstream dependents.
    These lists guide review only. Use `--require-fresh` for a CLI exit gate.
+10. Read `profile.refactor_hint` on both calls, including a cache hit.
+    Review a handwritten module at 1,000 lines or 10 seconds of positive
+    compile time. Use `--timings` to find high cumulative `negative_ms` and
+    frequent rejections. Split independent families where an early rejection
+    saves later compiles. Keep failing helpers beside their theorems, register
+    files and proposition origins, preserve all controls and the full audit,
+    and compare complete `--no-memoize` runs at the same worker limit.

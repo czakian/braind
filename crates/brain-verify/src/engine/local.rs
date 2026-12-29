@@ -4,6 +4,7 @@
 
 use super::*;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub struct LocalReplay<'a> {
     pub config: &'a ProveRsConfig,
@@ -19,12 +20,104 @@ pub struct ReplayProfile {
     pub reused_receipt: bool,
     pub cache: &'static str,
     pub phase_ms: BTreeMap<&'static str, u64>,
+    /// Only actual Lean invocations, never estimates for cache hits.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub modules: BTreeMap<String, ModuleTiming>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refactor_hint: Option<String>,
     pub diagnostic_hits: usize,
     pub translation_hits: usize,
     pub elapsed_ms: u64,
 }
 
+/// Performance guidance only. Never included in proof evidence or cache keys.
+#[derive(Default, Serialize)]
+pub struct ModuleTiming {
+    pub source_lines: Option<usize>,
+    pub positive_ms: u64,
+    pub negative_runs: AtomicUsize,
+    pub negative_rejections: AtomicUsize,
+    /// Sum of process wall times. Parallel intervals overlap.
+    pub negative_ms: AtomicUsize,
+    pub review_split: bool,
+}
+
+fn review_split(lines: usize, positive_ms: u64) -> bool {
+    lines >= 1_000 || positive_ms >= 10_000
+}
+
+impl ModuleTiming {
+    pub(super) fn positive(&mut self, elapsed: Duration) {
+        self.positive_ms = elapsed.as_millis() as u64;
+        self.review_split = self
+            .source_lines
+            .is_some_and(|lines| review_split(lines, self.positive_ms));
+    }
+
+    pub(super) fn negative(&self, elapsed: Duration, rejected: bool) {
+        self.negative_runs.fetch_add(1, Ordering::Relaxed);
+        self.negative_ms
+            .fetch_add(elapsed.as_millis() as usize, Ordering::Relaxed);
+        if rejected {
+            self.negative_rejections.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 impl ReplayProfile {
+    // Reuse only the previous positive duration for advice. Never label
+    // historical compiles as work performed during a receipt hit.
+    fn suggest_split(&mut self, prior: Option<&BTreeMap<String, u64>>) {
+        let mut candidates = Vec::new();
+        for (name, timing) in &self.modules {
+            let Some(lines) = timing.source_lines else {
+                continue;
+            };
+            let ms = match prior {
+                Some(times) => times.get(name).copied(),
+                None => Some(timing.positive_ms),
+            };
+            if review_split(lines, ms.unwrap_or_default()) {
+                let label = if prior.is_some() {
+                    "previous compile"
+                } else {
+                    "compile"
+                };
+                let cost = ms
+                    .map(|ms| format!(", {label} {ms} ms"))
+                    .unwrap_or_default();
+                candidates.push(format!("{name}.lean ({lines} lines{cost})"));
+            }
+        }
+        if !candidates.is_empty() {
+            self.refactor_hint = Some(format!(
+                "Consider splitting independent proof families in {}. Review at 1,000 lines or 10 seconds. Compare cold replay times with all controls and the full audit.",
+                candidates.join(", ")
+            ));
+        }
+    }
+
+    pub(super) fn init_modules(
+        &mut self,
+        manifest: &VerifyManifest,
+        snapshot: &Snapshot,
+        generated: &[String],
+    ) {
+        let dir = manifest.work_subdir.as_deref().unwrap_or(Path::new(""));
+        for module in &manifest.lean_modules {
+            let filename = format!("{}.lean", module.name);
+            let timing = self.modules.entry(module.name.clone()).or_default();
+            if module.name != "ProofIndex" && !generated.contains(&filename) {
+                timing.source_lines = dir
+                    .join(filename)
+                    .to_str()
+                    .and_then(|path| snapshot.files.get(path))
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .map(|src| src.lines().count());
+            }
+        }
+    }
+
     pub(super) fn mark(&mut self, phase: &'static str, clock: &mut Instant) {
         self.phase_ms
             .insert(phase, clock.elapsed().as_millis() as u64);
@@ -36,6 +129,8 @@ impl ReplayProfile {
 struct Prior {
     installation: String,
     receipt: VerificationReceipt,
+    #[serde(default)]
+    positive_ms: BTreeMap<String, u64>,
 }
 
 struct History {
@@ -185,6 +280,7 @@ fn installation(_: &Snapshot, _: bool, _: &ReplayOptions, _: bool) -> Option<Str
 struct Pending {
     history: History,
     fingerprint: String,
+    manifest: VerifyManifest,
     snapshot: Snapshot,
     rust: bool,
     shared: bool,
@@ -197,7 +293,7 @@ impl Pending {
             && receipt.source_shas == self.snapshot.source_shas
     }
 
-    fn load(&self, root: &Path) -> std::result::Result<VerificationReceipt, &'static str> {
+    fn load(&self, root: &Path) -> std::result::Result<Prior, &'static str> {
         let saved = self
             .history
             .entry
@@ -212,10 +308,15 @@ impl Pending {
         if !check_receipt_freshness_on_disk(&saved.receipt, root).is_ok_and(|f| f.fresh) {
             return Err("failed_freshness");
         }
-        Ok(saved.receipt)
+        Ok(saved)
     }
 
-    fn store(self, opts: &ReplayOptions, receipt: &VerificationReceipt) -> Result<()> {
+    fn store(
+        self,
+        opts: &ReplayOptions,
+        receipt: &VerificationReceipt,
+        profile: &ReplayProfile,
+    ) -> Result<()> {
         if self.same_inputs(receipt)
             && installation(&self.snapshot, self.rust, opts, self.shared).as_ref()
                 == Some(&self.fingerprint)
@@ -223,6 +324,12 @@ impl Pending {
             self.history.entry.store(&Prior {
                 installation: self.fingerprint,
                 receipt: receipt.clone(),
+                positive_ms: profile
+                    .modules
+                    .iter()
+                    .filter(|(_, timing)| timing.source_lines.is_some())
+                    .map(|(name, timing)| (name.clone(), timing.positive_ms))
+                    .collect(),
             })?;
         }
         Ok(())
@@ -288,6 +395,7 @@ impl LocalReplay<'_> {
         Ok(Some(Pending {
             history,
             fingerprint,
+            manifest,
             snapshot,
             rust,
             shared,
@@ -346,12 +454,16 @@ impl LocalReplay<'_> {
             } else {
                 match cache.load(&root) {
                     Err(reason) => reason,
-                    Ok(receipt) => {
+                    Ok(saved) => {
                         profile.cache = "hit";
                         profile.reused_receipt = true;
+                        // Generated modules have no source in the closed snapshot.
+                        profile.init_modules(&cache.manifest, &cache.snapshot, &[]);
+                        profile.suggest_split(Some(&saved.positive_ms));
+                        profile.modules.clear();
                         profile.mark("validation", &mut clock);
                         profile.elapsed_ms = start.elapsed().as_millis() as u64;
-                        return Ok((receipt, profile));
+                        return Ok((saved.receipt, profile));
                     }
                 }
             };
@@ -381,6 +493,7 @@ impl LocalReplay<'_> {
             &mut profile,
         )?;
         drop(slot);
+        profile.suggest_split(None);
         clock = Instant::now();
         if check || pending.is_some() {
             let fresh = check_receipt_freshness_on_disk(&receipt, &root).is_ok_and(|f| f.fresh);
@@ -390,7 +503,7 @@ impl LocalReplay<'_> {
                 ));
             }
             if let Some(cache) = pending.filter(|_| fresh) {
-                if let Err(e) = cache.store(opts, &receipt) {
+                if let Err(e) = cache.store(opts, &receipt, &profile) {
                     eprintln!("could not save audited receipt: {e}");
                 }
             }
@@ -399,6 +512,33 @@ impl LocalReplay<'_> {
         profile.elapsed_ms = start.elapsed().as_millis() as u64;
         Ok((receipt, profile))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn review_thresholds_only_apply_to_handwritten_modules() {
+    let mut timing = ModuleTiming::default();
+    timing.positive(Duration::from_secs(15));
+    assert!(!timing.review_split);
+    timing.source_lines = Some(999);
+    timing.positive(Duration::from_millis(9_999));
+    assert!(!timing.review_split);
+    timing.positive(Duration::from_secs(10));
+    assert!(timing.review_split);
+    timing.source_lines = Some(1_000);
+    timing.positive(Duration::from_millis(1));
+    assert!(timing.review_split);
+
+    std::thread::scope(|scope| {
+        for i in 0..4 {
+            let timing = &timing;
+            scope.spawn(move || timing.negative(Duration::from_millis(i), i > 1));
+        }
+    });
+    let out = serde_json::to_value(timing).unwrap();
+    assert_eq!(out["negative_runs"], 4);
+    assert_eq!(out["negative_rejections"], 2);
+    assert_eq!(out["negative_ms"], 6);
 }
 
 #[cfg(all(test, unix))]

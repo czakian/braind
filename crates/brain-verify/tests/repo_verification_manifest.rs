@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use brain_verify::{
-    check_receipt_freshness_on_disk, replay_manifest_with_workers, ReplayOptions, ReplayWorkers,
-    PROOF_RECEIPT_SCHEMA, STANDARD_AXIOMS,
+    check_receipt_freshness_on_disk, LocalReplay, ReplayOptions, PROOF_RECEIPT_SCHEMA,
+    STANDARD_AXIOMS,
 };
 
 #[test]
@@ -17,21 +17,20 @@ fn replay_repo_verification_manifest_end_to_end() {
         ..Default::default()
     };
     let coord = brain_decide::resolve_coord_dir(None).unwrap();
-    let slot = brain_decide::acquire_replay_slot(&coord, None, std::time::Duration::from_secs(180))
-        .expect("reserve a host replay slot for the clean integration test");
-    let receipt = replay_manifest_with_workers(
-        &manifest_path,
-        &repo_root,
-        &ReplayOptions::default(),
-        &cfg,
-        Some(ReplayWorkers {
-            slot: &slot,
-            jobs: None,
-            memoize: false,
-            refresh: false,
-        }),
-    )
+    let (receipt, profile) = LocalReplay {
+        config: &cfg,
+        config_path: &manifest_path,
+        coord: &coord,
+        jobs: None,
+        memoize: false,
+        refresh: false,
+    }
+    .run(&manifest_path, &repo_root, &ReplayOptions::default(), true)
     .expect("verification/verify.toml must replay cleanly");
+    assert!(!profile.reused_receipt);
+    assert_eq!(profile.cache, "disabled");
+    assert_eq!((profile.diagnostic_hits, profile.translation_hits), (0, 0));
+    eprintln!("{}", serde_json::json!(profile));
 
     assert_eq!(receipt.schema, PROOF_RECEIPT_SCHEMA);
     assert_eq!(receipt.manifest_path, "verification/verify.toml");

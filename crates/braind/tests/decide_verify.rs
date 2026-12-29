@@ -96,6 +96,8 @@ async fn brains_mcp_refuses_removed_decide_and_verify_verbs_and_points_to_standa
     assert!(MCP_SERVER_INSTRUCTIONS.contains("braind-decide"));
     assert!(MCP_SERVER_INSTRUCTIONS.contains("braind-prove-rs"));
     assert!(MCP_SERVER_INSTRUCTIONS.contains("VERIFY_RUBRIC_V2"));
+    assert!(MCP_SERVER_INSTRUCTIONS.contains("profile.refactor_hint"));
+    assert!(MCP_SERVER_INSTRUCTIONS.contains("receipt.proof_evidence_refs"));
     assert!(MCP_SERVER_INSTRUCTIONS.contains("lean4"));
 
     for removed in ["decide", "verify"] {

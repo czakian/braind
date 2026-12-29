@@ -2,6 +2,7 @@ import ProofIndex
 import Partitions
 import MaxSim
 import DecideVerify
+import TriageVerify
 import ScanVerify
 import FoldVerify
 import ClassifyVerify

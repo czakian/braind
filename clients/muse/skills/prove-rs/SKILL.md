@@ -1,7 +1,7 @@
 ---
 name: prove-rs
 description: "Run spec-driven Rust IR inspection, VERIFY_RUBRIC_V2 triage, Kani vacuity checks, and clean-room Lean 4.36/Aeneas replay via braind-prove-rs."
-allowed-tools: mcp__brains.think, mcp__braind-prove-rs.status, mcp__braind-prove-rs.inspect_ir, mcp__braind-prove-rs.triage, mcp__braind-prove-rs.check_spec, mcp__braind-prove-rs.replay, mcp__braind-prove-rs.freshness
+allowed-tools: mcp__brains.think, mcp__braind-prove-rs.status, mcp__braind-prove-rs.inspect_ir, mcp__braind-prove-rs.triage, mcp__braind-prove-rs.check_spec, mcp__braind-prove-rs.check, mcp__braind-prove-rs.replay, mcp__braind-prove-rs.freshness
 ---
 
 # /prove-rs
@@ -10,7 +10,7 @@ allowed-tools: mcp__brains.think, mcp__braind-prove-rs.status, mcp__braind-prove
 
 - **For:** spec-driven verification of **Rust** functions using the standalone
   daemon-free `braind-prove-rs` MCP server (`status`, `inspect_ir`, `triage`,
-  `check_spec`, `replay`, `freshness`). Keep raw `.llbc`, `.mir`, and `.ll` out
+  `check_spec`, `check`, `replay`, `freshness`). Keep raw `.llbc`, `.mir`, and `.ll` out
   of context; use the `lean4` (`lean-beam-mcp`) MCP server directly for
   interactive tactic stepping.
 - **Loop:** `status` -> `inspect_ir` -> `triage` (`ProofGoalSpec` +
@@ -30,3 +30,8 @@ allowed-tools: mcp__brains.think, mcp__braind-prove-rs.status, mcp__braind-prove
 
 Fetch the evolving procedure from `skills/braind`:
 `think {query: "procedure prove-rs VERIFY_RUBRIC_V2 ProofGoalSpec replay", brains: ["skills/braind"], filter: {kind: "skill"}}`.
+
+For iteration use `check` with the same root and manifest as `replay`. Read
+`profile.reused_receipt` and pass the inner `receipt` to `freshness`. Supply
+`symbol` for direct and downstream theorem hints. Use `refresh: true` to
+invalidate, or `replay` with `memoize: false` for independent validation.

@@ -35,8 +35,11 @@ use crate::manifest::{
 use crate::prove_rs_config::ProveRsConfig;
 
 mod diagnostics;
+mod impact;
+mod local;
 mod memo;
 mod workers;
+pub use local::{LocalReplay, ReplayProfile};
 pub use workers::ReplayWorkers;
 
 pub const DEFAULT_AENEAS_PIN: &str = "b89ab1e";
@@ -2406,6 +2409,25 @@ pub fn replay_manifest_with_workers(
     cfg: &ProveRsConfig,
     workers: Option<ReplayWorkers<'_>>,
 ) -> Result<VerificationReceipt> {
+    replay_profiled(
+        manifest_path,
+        repo_root,
+        opts,
+        cfg,
+        workers,
+        &mut ReplayProfile::default(),
+    )
+}
+
+fn replay_profiled(
+    manifest_path: &Path,
+    repo_root: &Path,
+    opts: &ReplayOptions,
+    cfg: &ProveRsConfig,
+    workers: Option<ReplayWorkers<'_>>,
+    profile: &mut ReplayProfile,
+) -> Result<VerificationReceipt> {
+    let mut phase = Instant::now();
     let canon_root = validate_trusted_repo_root(repo_root, cfg)?;
     if opts.timeout_secs == 0 {
         return Err(VerifyError::Toolchain(
@@ -2484,11 +2506,13 @@ pub fn replay_manifest_with_workers(
 
     let shared_host = workers.as_ref().is_some_and(|w| w.slot.max_slots > 1);
     let lp = lean_path(&data_dir, &work_dir)?;
+    profile.mark("setup", &mut phase);
     let generated_lean_files = if let Some(extract) = &manifest.rust_extract {
         let crate_name = manifest
             .effective_crate_name()
             .ok_or_else(|| VerifyError::InvalidManifest("missing crate_name".into()))?;
         run_charon(extract, &crate_name, &work_dir, charon_bin.as_deref().unwrap(), opts.timeout_secs)?;
+        profile.mark("charon", &mut phase);
         run_aeneas(
             &work_dir,
             aeneas_bin.as_deref().unwrap(),
@@ -2580,6 +2604,7 @@ pub fn replay_manifest_with_workers(
 
     let extraction_snapshot_sha256 =
         compute_extraction_snapshot_sha256(&work_dir, &generated_lean_files)?;
+    profile.mark("translation_and_provenance", &mut phase);
     // The embedded helper imports only Lean. Snapshot its output before any
     // handwritten module runs, then give each mutant its own private copy.
     // Explicit manifest modules (including user ProofIndex files) still run.
@@ -2606,6 +2631,7 @@ pub fn replay_manifest_with_workers(
         snapshot.expected_index_bytes.as_deref(),
         &generated_lean_files,
     )?;
+    profile.mark("positive_lean_and_audit", &mut phase);
     let (audit_lean_ver, claims, claim_axioms_union) = match audit_result {
         Some(res) => {
             if let Some(ref want) = expected_lean_ver {
@@ -2684,6 +2710,7 @@ pub fn replay_manifest_with_workers(
     };
 
     let negatives_declared = manifest.negatives.len();
+    profile.mark("comparator_and_checks", &mut phase);
     let negatives_checked = if opts.run_negatives { negatives_declared } else { 0 };
     if negatives_checked != 0 {
         // Resolve Lake's search path once per replay, never across MCP calls.
@@ -2987,11 +3014,16 @@ pub fn replay_manifest_with_workers(
             }
         })?;
         if memo.is_some() {
-            eprintln!("reused {}/{} negative-control diagnostics, including {} Aeneas translations",
-                hits.into_inner(), negatives_checked, traces.into_inner());
+            profile.diagnostic_hits = hits.into_inner();
+            profile.translation_hits = traces.into_inner();
+            eprintln!(
+                "reused {}/{} negative-control diagnostics, including {} Aeneas translations",
+                profile.diagnostic_hits, negatives_checked, profile.translation_hits
+            );
         }
     }
 
+    profile.mark("negatives", &mut phase);
     let lean_version = audit_lean_ver.unwrap_or(effective_lean_version);
     let has_proof_evidence = (manifest.audit.is_some() && !claims.is_empty())
         || comparator_report
@@ -3100,6 +3132,7 @@ pub fn replay_manifest_with_workers(
         receipt_sha256: String::new(),
     };
     receipt.receipt_sha256 = compute_receipt_sha256(&receipt);
+    profile.mark("receipt", &mut phase);
     Ok(receipt)
 }
 

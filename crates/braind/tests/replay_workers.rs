@@ -109,6 +109,30 @@ fn replay_parallel_and_memoized_are_identical_and_invalidate_on_drift() {
         (2, 0, 0)
     );
 
+    // Both CLI formats must preserve the incomplete-control verdict.
+    let file = home.path().join("prior.json");
+    let gate = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_braind"))
+            .env("BRAIND_HOME", home.path())
+            .env("BRAIND_COORD_DIR", coord.path())
+            .current_dir(repo.path())
+            .args(["verify", "freshness", "--receipt"])
+            .arg(&file)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    fs::write(&file, &skipped).unwrap();
+    assert!(gate(&[]).status.success());
+    let wrapped = serde_json::json!({"receipt": receipt, "profile": {"reused_receipt":true}});
+    fs::write(&file, wrapped.to_string()).unwrap();
+    let stale = gate(&["--require-fresh"]);
+    assert_eq!(stale.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&stale.stdout).unwrap()["fresh"],
+        false
+    );
+
     fs::write(&path, MANIFEST.replace("is false", "wrong diagnostic")).unwrap();
     let (_, log) = run(&[], false);
     assert!(
@@ -226,6 +250,7 @@ replace = "false"
         out.stdout
     };
     let cold = run(&["--refresh"], "reused 0/1");
+    assert!(!path.join("audited-receipts-v1").exists());
     assert_eq!(run(&[], "including 1 Aeneas"), cold);
     let cache = path.join("negative-cache-v1");
     let corrupt = |trace: bool| {

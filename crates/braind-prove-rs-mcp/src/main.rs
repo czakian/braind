@@ -1,6 +1,6 @@
 //! `braind-prove-rs` — standalone daemon-free stdio MCP server for Rust
 //! spec-driven verification (`status`, `inspect_ir`, `triage`, `check_spec`,
-//! `replay`, `freshness`).
+//! `replay`, `freshness`, `check`).
 //!
 //! Zero `lancedb`, `rusqlite`, `candle`, `axum`, or `tonic` dependencies.
 //! Raw `.llbc`, `.mir`, and `.ll` stay strictly out-of-band in `$TMPDIR`.
@@ -11,15 +11,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use brain_decide::{
-    acquire_replay_slot, resolve_coord_dir, validate_profile_list, CoordConfig, DecideConfig,
-    DecisionRegistry,
+    resolve_coord_dir, validate_profile_list, CoordConfig, DecideConfig, DecisionRegistry,
 };
 use brain_verify::{
     check_receipt_freshness_on_disk, discover_kani_harnesses_checked, execute_trusted_repo_tool,
-    replay_manifest_with_workers, resolve_contained_cargo_package, resolve_user_tool, toolchain_status,
-    triage_v2, validate_package_name, validate_rust_symbol, validate_trusted_repo_root,
-    AgentBooleanSpec, ProofGoalSpec, ProveRsConfig, ReplayOptions, RustIrOptions, RustIrReport,
-    ReplayWorkers, TriageInputV2, VerificationReceipt, MAX_TOOL_OUTPUT_BYTES,
+    resolve_contained_cargo_package, resolve_user_tool, toolchain_status, triage_v2,
+    validate_package_name, validate_rust_symbol, validate_trusted_repo_root, AgentBooleanSpec,
+    LocalReplay, ProofGoalSpec, ProveRsConfig, ReplayOptions, RustIrOptions, RustIrReport,
+    TriageInputV2, VerificationReceipt, MAX_TOOL_OUTPUT_BYTES,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -48,7 +47,9 @@ returns under harness assumptions only); \
 (6) `replay` acquires a host-user replay slot (`<coord_dir>/replay-<slot>.lock`), runs \
 `verify.toml` + mutants in a disposable scratch dir, and returns `proof_evidence_refs` to cite \
 in `brains.learn`/`brains.relearn` (`evidence: [{type: \"proof\", ref: \"<manifest>#<Theorem>@<sha>\"}]`); \
-(7) `freshness` validates a proof receipt against live files.\n\n\
+(7) `freshness` validates a proof receipt against live files.\n\
+(8) Prefer `check` for repeated local checks. It returns profile and receipt, reuses complete \
+audited local evidence on a match and replays on a miss. Use replay with memoize=false for independent evidence.\n\n\
 Security & caveats: executing tools fail closed unless `repo_root` is under \
 `prove-rs.toml` `trusted_repo_roots` (empty by default). Child env strips API keys and \
 `BRAIND_TOKEN` (`env_clear()`), but does not sandbox build scripts or proc-macros. Live triage \
@@ -193,6 +194,9 @@ struct ReplayArgs {
     /// Invalidate matching entries and recheck every negative control.
     #[serde(default)]
     refresh: bool,
+    /// Return a profile and nested receipt. Always enabled by check.
+    #[serde(default)]
+    timings: bool,
     /// Optional per-step timeout override (bounded by `prove-rs.toml` `replay_timeout_secs`).
     #[serde(default)]
     timeout_secs: Option<u64>,
@@ -201,6 +205,9 @@ struct ReplayArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct FreshnessArgs {
+    /// Exact Rust target in this receipt for a review of downstream claims.
+    #[serde(default)]
+    symbol: Option<String>,
     /// Repository root (must lie under `prove-rs.toml` `trusted_repo_roots`).
     repo_root: String,
     /// Previously returned `VerificationReceipt` (`brain-verify/proof-receipt@2`).
@@ -321,6 +328,11 @@ fn tools_list() -> Value {
             "name": "freshness",
             "description": "Validate a `brain-verify/proof-receipt@2` against live repository files under a trusted repo root.",
             "inputSchema": schema_for::<FreshnessArgs>(),
+        },
+        {
+            "name": "check",
+            "description": "Check trusted, previously audited local evidence against declared inputs and installed tools. Replay all required proofs and controls on a miss. Returns {profile, receipt}. Requires run_negatives=true. Set refresh=true to replace prior results.",
+            "inputSchema": schema_for::<ReplayArgs>(),
         }
     ])
 }
@@ -580,6 +592,7 @@ async fn handle_replay(
     prove_cfg_path: &Path,
     coord_dir: &Path,
     args: Value,
+    check: bool,
 ) -> Result<Value, String> {
     let a: ReplayArgs =
         serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
@@ -602,20 +615,16 @@ async fn handle_replay(
         memory_mib: cfg.memory_mib,
         data_dir: cfg.data_dir.clone(),
     };
-    let receipt = tokio::task::spawn_blocking(move || {
-        let slot = acquire_replay_slot(
-            &coord_dir_buf,
-            cfg.max_concurrent_replays
-                .map(|n| (n, prove_cfg_path_buf.as_path())),
-            std::time::Duration::from_secs(timeout_secs),
-        )?;
-        replay_manifest_with_workers(
-            &manifest_path,
-            &canon_root,
-            &opts,
-            &cfg,
-            Some(ReplayWorkers { slot: &slot, jobs: a.jobs, memoize: a.memoize, refresh: a.refresh }),
-        )
+    let (receipt, profile) = tokio::task::spawn_blocking(move || {
+        LocalReplay {
+            config: &cfg,
+            config_path: &prove_cfg_path_buf,
+            coord: &coord_dir_buf,
+            jobs: a.jobs,
+            memoize: a.memoize,
+            refresh: a.refresh,
+        }
+        .run(&manifest_path, &canon_root, &opts, check)
         .map_err(|e| e.to_string())
     })
     .await
@@ -623,6 +632,9 @@ async fn handle_replay(
     let refs = proof_evidence_refs(&receipt)?;
     let mut out = serde_json::to_value(&receipt).map_err(|e| e.to_string())?;
     out["proof_evidence_refs"] = json!(refs);
+    if check || a.timings {
+        out = json!({"profile": profile, "receipt": out});
+    }
     Ok(out)
 }
 
@@ -633,13 +645,16 @@ async fn handle_freshness(prove_cfg: &ProveRsConfig, args: Value) -> Result<Valu
     let repo_root = PathBuf::from(a.repo_root);
     let canon_root = validate_trusted_repo_root(&repo_root, &cfg).map_err(|e| e.to_string())?;
     let receipt = a.receipt;
-    let report = tokio::task::spawn_blocking(move || {
-        check_receipt_freshness_on_disk(&receipt, &canon_root)
+    tokio::task::spawn_blocking(move || {
+        check_receipt_freshness_on_disk(&receipt, &canon_root)?.with_impact(
+            &receipt,
+            &canon_root,
+            a.symbol.as_deref(),
+        )
     })
     .await
     .map_err(|e| format!("freshness task failed: {e}"))?
-    .map_err(|e| e.to_string())?;
-    serde_json::to_value(&report).map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())
 }
 
 #[tokio::main]
@@ -734,8 +749,15 @@ async fn main() {
                     "inspect_ir" => handle_inspect_ir(&prove_cfg, args).await,
                     "triage" => handle_triage(&registry, &prove_cfg, args).await,
                     "check_spec" => handle_check_spec(&prove_cfg, args).await,
-                    "replay" => {
-                        handle_replay(&prove_cfg, &prove_cfg_path, &coord_dir, args).await
+                    "replay" | "check" => {
+                        handle_replay(
+                            &prove_cfg,
+                            &prove_cfg_path,
+                            &coord_dir,
+                            args,
+                            name == "check",
+                        )
+                        .await
                     }
                     "freshness" => handle_freshness(&prove_cfg, args).await,
                     other => Err(format!("unknown tool {other:?}")),

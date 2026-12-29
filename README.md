@@ -29,7 +29,7 @@ For standalone Lean 4 setup/verification without republishing the daemon, run
 Run `./install.sh --lean4 --verify-braind` to re-extract and check the
 [bus cursor, cross-partition search, ColBERT, budget, consensus, triage, and freshness proofs](verification/README.md)
 against the Rust in this checkout. `verification/verify.toml` declares the closed input set
-with **16 audited claims** and **4 negative-control mutants** (committed alongside the code
+with **36 audited claims** and **17 negative-control mutants** (committed alongside the code
 with `lean-toolchain`, handwritten `.lean`, and `index.json`; generated `.llbc`, Aeneas `.lean`,
 and `.olean` stay ephemeral).
 
@@ -56,7 +56,7 @@ The v1 design ([docs/DESIGN-v1.md](docs/DESIGN-v1.md)), revised 2026-09-07:
   `detach`, `discover`, `delete`, `think`, `learn`, `relearn`, `forget`,
   `plan`, `state`, `query`, `bus`), plus standalone daemon-free MCP servers
   `braind-decide` (`decide`) and `braind-prove-rs` (`status`, `inspect_ir`,
-  `triage`, `check_spec`, `replay`, `freshness`), `lean4` (`lean-beam-mcp`),
+  `triage`, `check_spec`, `check`, `replay`, `freshness`), `lean4` (`lean-beam-mcp`),
   and local CLI subcommands `braind decide` / `braind verify`; skill procedures
   live as records in `skills/braind` and improve the way every other skill does. Brain names are
   hierarchical paths (`plan/foo`, `skills/rust`) with an origin prefix reserved
@@ -174,6 +174,12 @@ root), cite the resulting `proof_evidence_refs` as `EvidenceType::Proof`
 (`<rel-manifest.toml>#<Theorem>@<hex>`, ≥ 6 hex digits) in `learn`/`relearn`,
 and re-check drift with `braind-prove-rs.freshness` (`repo_root`, `receipt`)
 (or standalone `braind verify freshness --receipt <file.json|->`).
+
+During iteration, run `braind verify check verification/verify.toml` or use
+`braind-prove-rs.check`. Inspect `profile.reused_receipt` and `receipt`.
+An unchanged check can reuse the complete audited result. Use
+`verify freshness --require-fresh --receipt <file>` as an exit gate.
+Add `--symbol <target>` for direct claims and selected downstream proofs.
 
 Replay uses idle host slots for independent mutants and reuses matching
 negative diagnostics by default. Limit parallelism with `--jobs 2`, rebuild

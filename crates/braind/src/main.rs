@@ -61,12 +61,14 @@ USAGE:
   braind verify status                inspect pinned Lean 4 / Lake / Charon / Aeneas toolchain
   braind verify triage --bundle <file.json|-> [--profile <name> | --profiles <p1,p2>]
                                       evaluate a TriageBundleV2 via VERIFY_RUBRIC_V2
-  braind verify replay <manifest.toml> [--repo-root <dir>] [--no-negatives] [--timeout-secs <n>]
+  braind verify check <manifest.toml> [--repo-root <dir>] [--jobs <n>] [--refresh | --no-memoize]
+                                      check prior audited evidence or replay on a miss
+  braind verify replay <manifest.toml> [--repo-root <dir>] [--no-negatives] [--timeout-secs <n>] [--timings]
                        [--jobs <n>] [--refresh | --no-memoize]
                                       use up to n host slots for mutants (default all idle)
-                                      --refresh invalidates and rebuilds matching local diagnostics
+                                      --refresh invalidates and rebuilds matching local results
                                       --no-memoize bypasses the cache entirely
-  braind verify freshness --receipt <file.json|-> [--repo-root <dir>]
+  braind verify freshness --receipt <file.json|-> [--repo-root <dir>] [--require-fresh] [--symbol <rust-symbol>]
                                       check a VerificationReceipt against live files on disk
   braind verify baseline freeze <manifest.toml> [--repo-root <dir>] [--out <file>]
                                       freeze declaration bodies into a spec baseline
@@ -991,11 +993,11 @@ fn validate_manifest_arg(manifest: &str, repo_root: &Path) -> Result<(), String>
 async fn verify_cli(home: PathBuf, mut args: Args) {
     let sub = args.rest.first().cloned();
     match sub.as_deref() {
-        Some("status" | "triage" | "replay" | "freshness" | "baseline") => {
+        Some("status" | "triage" | "replay" | "check" | "freshness" | "baseline") => {
             args.rest.remove(0);
         }
         _ => die(format!(
-            "verify takes status | triage | replay | freshness | baseline\n\n{USAGE}"
+            "verify takes status | triage | replay | check | freshness | baseline\n\n{USAGE}"
         )),
     }
     let config = load_config(&home);
@@ -1061,7 +1063,9 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
                 .unwrap_or_else(|e| die(e.to_string()));
             print_json(&receipt);
         }
-        "replay" => {
+        command @ ("replay" | "check") => {
+            let check = command == "check";
+            let timings = args.flag("--timings");
             let repo_root = args
                 .value("--repo-root")
                 .map(PathBuf::from)
@@ -1088,18 +1092,12 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
                 .unwrap_or_else(|e| die(e.to_string()));
             let pos = args.positional();
             if pos.len() != 1 {
-                die("verify replay needs exactly one <manifest.toml>");
+                die(format!(
+                    "verify {command} needs exactly one <manifest.toml>"
+                ));
             }
             let manifest_path = PathBuf::from(&pos[0]);
             validate_manifest_arg(&pos[0], &canon_root).unwrap_or_else(|e| die(e));
-            let slot = brain_decide::acquire_replay_slot(
-                &coord_dir,
-                prove_cfg
-                    .max_concurrent_replays
-                    .map(|n| (n, prove_cfg_path.as_path())),
-                std::time::Duration::from_secs(timeout_secs),
-            )
-            .unwrap_or_else(|e| die(e));
             let opts = brain_verify::ReplayOptions {
                 run_negatives: !no_negatives,
                 timeout_secs,
@@ -1109,20 +1107,30 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
                     .clone()
                     .or_else(|| config.verify.data_dir.clone()),
             };
-            let receipt = brain_verify::replay_manifest_with_workers(
-                &manifest_path,
-                &canon_root,
-                &opts,
-                &prove_cfg,
-                Some(brain_verify::ReplayWorkers { slot: &slot, jobs, memoize, refresh }),
-            )
+            let (receipt, profile) = brain_verify::LocalReplay {
+                config: &prove_cfg,
+                config_path: &prove_cfg_path,
+                coord: &coord_dir,
+                jobs,
+                memoize,
+                refresh,
+            }
+            .run(&manifest_path, &canon_root, &opts, check)
             .unwrap_or_else(|e| die(e.to_string()));
+            if timings {
+                eprintln!("{}", serde_json::json!(profile));
+            }
             let refs = proof_evidence_refs(&receipt).unwrap_or_else(|e| die(e));
             let mut out = serde_json::to_value(&receipt).unwrap_or_else(|e| die(e));
             out["proof_evidence_refs"] = serde_json::json!(refs);
+            if check {
+                out = serde_json::json!({"profile": profile, "receipt": out});
+            }
             print_json(&out);
         }
         "freshness" => {
+            let require_fresh = args.flag("--require-fresh");
+            let symbol = args.value("--symbol");
             let receipt_path = args
                 .value("--receipt")
                 .unwrap_or_else(|| die("verify freshness needs --receipt <file.json|->"));
@@ -1137,11 +1145,23 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
                 die(format!("unexpected arguments {extra:?}"));
             }
             let raw = read_json_input(&receipt_path, "verify freshness --receipt");
-            let receipt: brain_verify::VerificationReceipt = serde_json::from_str(&raw)
+            // Both replay and check output can flow directly into freshness.
+            let mut input: serde_json::Value = serde_json::from_str(&raw)
+                .unwrap_or_else(|e| die(format!("invalid receipt JSON: {e}")));
+            if input.get("schema").is_none() && input.get("profile").is_some() {
+                input = input["receipt"].take();
+            }
+            let receipt: brain_verify::VerificationReceipt = serde_json::from_value(input)
                 .unwrap_or_else(|e| die(format!("invalid VerificationReceipt: {e}")));
             let report = brain_verify::check_receipt_freshness_on_disk(&receipt, &canon_root)
                 .unwrap_or_else(|e| die(e.to_string()));
-            print_json(&report);
+            let output = report
+                .with_impact(&receipt, &canon_root, symbol.as_deref())
+                .unwrap_or_else(|e| die(e.to_string()));
+            print_json(&output);
+            if require_fresh && !report.fresh {
+                std::process::exit(1);
+            }
         }
         "baseline" => {
             let verb = args.rest.first().cloned().unwrap_or_default();

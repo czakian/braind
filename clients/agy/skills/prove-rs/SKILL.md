@@ -10,7 +10,7 @@ description: "Run spec-driven Rust IR inspection, VERIFY_RUBRIC_V2 triage, Kani 
 - **For:** spec-driven verification of **Rust** functions using the standalone
   daemon-free `braind-prove-rs` MCP server (`call_mcp_tool` with
   `ServerName: braind-prove-rs` and tools `status`, `inspect_ir`, `triage`,
-  `check_spec`, `replay`, `freshness`). Keep raw `.llbc`, `.mir`, and `.ll` out
+  `check_spec`, `check`, `replay`, `freshness`). Keep raw `.llbc`, `.mir`, and `.ll` out
   of context; use the `lean4` (`lean-beam-mcp`) MCP server directly for
   interactive tactic stepping.
 - **Loop:** `status` -> `inspect_ir` -> `triage` (`ProofGoalSpec` +
@@ -31,3 +31,8 @@ description: "Run spec-driven Rust IR inspection, VERIFY_RUBRIC_V2 triage, Kani 
 Fetch the evolving procedure from `skills/braind`: `call_mcp_tool` with
 `ServerName: brains`, `ToolName: think`, arguments
 `{query: "procedure prove-rs VERIFY_RUBRIC_V2 ProofGoalSpec replay", brains: ["skills/braind"], filter: {kind: "skill"}}`.
+
+For iteration use `check` with the same root and manifest as `replay`. Read
+`profile.reused_receipt` and pass the inner `receipt` to `freshness`. Supply
+`symbol` for direct and downstream theorem hints. Use `refresh: true` to
+invalidate, or `replay` with `memoize: false` for independent validation.

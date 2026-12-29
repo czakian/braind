@@ -128,7 +128,7 @@ fn stdio_lifecycle_untrusted_refusal_and_fixture_triage() {
         json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
     );
 
-    // 2. tools/list advertises the exact 6 tools
+    // 2. tools/list advertises the exact tool surface
     let list = send(
         &mut stdin,
         &mut reader,
@@ -142,12 +142,22 @@ fn stdio_lifecycle_untrusted_refusal_and_fixture_triage() {
         .collect();
     assert_eq!(
         names,
-        ["status", "inspect_ir", "triage", "check_spec", "replay", "freshness"]
+        [
+            "status",
+            "inspect_ir",
+            "triage",
+            "check_spec",
+            "replay",
+            "freshness",
+            "check"
+        ]
     );
     let replay = &list["result"]["tools"][4]["inputSchema"]["properties"];
     assert!(replay["jobs"].is_object());
     assert_eq!(replay["memoize"]["type"], "boolean");
     assert_eq!(replay["refresh"]["type"], "boolean");
+    assert_eq!(replay["timings"]["type"], "boolean");
+    assert!(list["result"]["tools"][5]["inputSchema"]["properties"]["symbol"].is_object());
 
     // 3. status reports empty trusted_repo_roots and coord_dir
     let st = send(
@@ -161,6 +171,11 @@ fn stdio_lifecycle_untrusted_refusal_and_fixture_triage() {
 
     // 4. All repo-executing tools refuse untrusted repo_root pre-exec
     for (id, name, args) in [
+        (
+            11,
+            "check",
+            json!({ "repo_root": untrusted.path(), "manifest_path": "verify.toml" }),
+        ),
         (
             4,
             "inspect_ir",

@@ -1,6 +1,7 @@
 //! Local memoization of handwritten Lean rejections. The private
 //! coordination directory and installed toolchain are trusted, just like
-//! the tools running under this user. Cache entries are never proof receipts.
+//! the tools running under this user. Rejection records are separate from
+//! the audited receipt history used by LocalReplay.
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -35,7 +36,7 @@ pub(super) struct Entry {
 // same-size rewrites and replacements). Never follow directory links recursively.
 // An unsupported host or an unreadable tree disables reuse for this replay.
 #[cfg(unix)]
-fn stamp(path: &Path, digest: &mut Sha256) -> std::io::Result<()> {
+pub(super) fn stamp(path: &Path, digest: &mut Sha256) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let meta = fs::metadata(path)?;
     if meta.is_dir() {
@@ -151,6 +152,13 @@ pub(super) fn publish_trace(trace: Option<(Entry, String)>) {
 }
 
 impl Entry {
+    pub(super) fn receipt(dir: &Path, key: String) -> Self {
+        Self {
+            path: dir.join(&key),
+            key,
+        }
+    }
+
     // Bind the diagnostics to the exact key, so truncated, corrupted or
     // misplaced files miss. This checksum does not authenticate the user.
     fn checksum(&self, bytes: &[u8]) -> [u8; 32] {
@@ -169,7 +177,10 @@ impl Entry {
         }
     }
 
-    fn read<T: serde::de::DeserializeOwned>(&self) -> Option<T> {
+    pub(super) fn read<T: serde::de::DeserializeOwned>(&self) -> Option<T> {
+        if !self.path.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
         let bytes = read_bounded_file(&self.path, MAX_OUTPUT_BYTES * 2).ok()?;
         let (digest, body) = bytes.split_at_checked(32)?;
         if !crate::bytes_equal(digest, &self.checksum(body)) {

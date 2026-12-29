@@ -279,11 +279,60 @@ submitted_theorem = "a_thm"
 "#
     );
     write_file(&repo.path().join("m6.toml"), &m6);
-    let receipt =
-        replay_manifest(&repo.path().join("m6.toml"), repo.path(), &ReplayOptions::default(), &cfg)
-            .unwrap();
+    let coord = tempfile::tempdir().unwrap();
+    let config_path = coord.path().join("prove-rs.toml");
+    let local = brain_verify::LocalReplay {
+        config: &cfg,
+        config_path: &config_path,
+        coord: coord.path(),
+        jobs: None,
+        memoize: true,
+        refresh: false,
+    };
+    let run = |check| {
+        local.run(
+            Path::new("m6.toml"),
+            repo.path(),
+            &ReplayOptions::default(),
+            check,
+        )
+    };
+    let (receipt, profile) = run(false).unwrap();
+    assert!(!profile.reused_receipt);
     assert_eq!(receipt.verdict, "proved");
-    assert!(check_receipt_freshness_on_disk(&receipt, repo.path()).unwrap().fresh);
+    let fresh = check_receipt_freshness_on_disk(&receipt, repo.path()).unwrap();
+    assert!(fresh.fresh);
+    let output = fresh
+        .with_impact(&receipt, repo.path(), Some("pair::fn_a"))
+        .unwrap();
+    assert_eq!(output["impact"]["direct"], json!(["a_thm"]));
+    assert_eq!(output["impact"]["safe_to_skip_other_checks"], false);
+    assert!(fresh
+        .with_impact(&receipt, repo.path(), Some("fn_b"))
+        .is_err());
+    #[cfg(unix)]
+    {
+        assert_eq!(profile.cache, "replay");
+        let (again, hit) = run(true).unwrap();
+        assert!(hit.reused_receipt, "cache status: {}", hit.cache);
+        assert!(!hit.phase_ms.contains_key("slot_wait"));
+        assert_eq!(receipt, again);
+        let proof = repo.path().join("PairProof.lean");
+        let original = fs::read(&proof).unwrap();
+        write_file(&proof, "import Pair\ntheorem a_thm : False := by trivial\n");
+        assert!(
+            run(true).is_err(),
+            "changed Lean source must force a real proof"
+        );
+        fs::write(&proof, original).unwrap();
+        let partial = ReplayOptions {
+            run_negatives: false,
+            ..ReplayOptions::default()
+        };
+        assert!(local
+            .run(Path::new("m6.toml"), repo.path(), &partial, true)
+            .is_err());
+    }
 
     // Partial biconditional theorem MUST NOT yield AllSitesVerified for synthetic overflow.
     let ir_a = RustIrReport {

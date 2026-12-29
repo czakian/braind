@@ -35,3 +35,9 @@ Spec-driven Rust verification via standalone daemon-free `braind-prove-rs`
 8. `replay` (slot-locked) emits `proof_evidence_refs`
    (`<manifest>#<Theorem>@<sha12>`) for `brains.learn`/`relearn`
    (`type: "proof"`). Re-check with `freshness` after edits.
+9. During iteration, `check` uses the same arguments as `replay` and returns
+   `{profile, receipt}`. A hit validates the previous complete receipt
+   against the current inputs and tool installation without taking a replay
+   slot. Pass the inner receipt to `freshness`. Set `symbol` to an exact
+   target to list directly bound proofs and selected downstream dependents.
+   These lists guide review only. Use `--require-fresh` for a CLI exit gate.

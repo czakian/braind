@@ -41,7 +41,7 @@ This is the short session-start layer; depth lives behind pointers.
 Standalone daemon-free MCP servers sit alongside `brains`: **`braind-decide`**
 (`decide`: stateless closed-set `boolean` / `choice` / `rubric` calls over
 typed `InputBlock`s), **`braind-prove-rs`** (`status`, `inspect_ir`, `triage`,
-`check_spec`, `replay`, `freshness`: Rust IR extraction, `VERIFY_RUBRIC_V2`,
+`check_spec`, `check`, `replay`, `freshness`: Rust IR extraction, `VERIFY_RUBRIC_V2`,
 Kani vacuity, `brain-verify/manifest@2` clean-room replay), and **`lean4`**
 (`lean-beam-mcp`: interactive Lean tactic stepping). Live `decide` needs
 `~/.braind/gemini_api_key`/`GEMINI_API_KEY`,
@@ -55,6 +55,27 @@ in records. Outputs are uncalibrated probabilistic estimates — not proofs.
 (`type: "proof"`). Exact syntax lives in the eleven skills (`attach`, `detach`,
 `discover`, `learn`, `relearn`, `forget`, `create-brain`, `create-skill`,
 `scheme`, `decide`, `prove-rs`) inside `skills/braind`.
+
+## Fast checks and repeated searches
+
+When you know the reference, ask `think` for `view: "record"` or
+`view: "evidence"` directly. For a paged semantic search, keep the query
+unchanged as you adjust the offset. Each loaded Candle encoder shares up to
+32 recent query embeddings. Results, permissions and current record versions
+are still read live. A new revision or tombstone needs no cache flush.
+`learn` tracks title holders and maximum revision by the records table's
+commit version. A gap forces a reload. Large histories fall back to filtered
+reads after the index reaches its 16 MiB estimate per open partition.
+
+To compare local store and search overhead, run
+`cargo test -p braind --test knowledge_latency -- --ignored --nocapture`.
+This uses a temporary home, a deterministic encoder and no network.
+Measure the running MCP separately to include real model inference.
+
+For a trusted manifest, use `braind-prove-rs.check` in an edit loop and pass
+the returned `receipt` to `freshness`. Include `symbol` for review hints.
+For independent evidence run `replay` with `memoize: false`.
+See [verification and reuse](../verification/README.md#parallel-replay-and-local-caching).
 
 ## Breadcrumbs: what is worth keeping
 

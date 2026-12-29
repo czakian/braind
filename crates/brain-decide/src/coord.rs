@@ -166,6 +166,15 @@ impl ReplaySlotGuard {
     /// already holding a slot. Each extra worker must hold its own guard.
     pub fn try_acquire_sibling(&self) -> std::result::Result<Option<Self>, String> {
         let dir = self.lock_path.parent().expect("slot file has a parent");
+        #[cfg(unix)]
+        {
+            // Queued primary requests have priority over starting another
+            // mutant. This probe never blocks a running replay. Release the
+            // probe immediately so other idle slots can be borrowed too.
+            if !try_flock_ex(&open_lock_file(&dir.join("waiting-primaries.lock"))?)? {
+                return Ok(None);
+            }
+        }
         try_slot(dir, self.max_slots)
     }
 }
@@ -219,10 +228,25 @@ pub fn acquire_replay_slot(
     let deadline = Instant::now()
         .checked_add(timeout)
         .unwrap_or_else(Instant::now);
+    // A shared lock advertises every waiter, including waiters in another
+    // CLI or MCP process. The OS releases it on return, timeout or death.
+    // Never wait on this file while holding a replay slot.
+    #[cfg(unix)]
+    let waiting = open_lock_file(&coord_dir.join("waiting-primaries.lock"))?;
+    #[cfg(unix)]
+    let mut announced = false;
 
     loop {
         if let Some(guard) = try_slot(coord_dir, max_slots)? {
             return Ok(guard);
+        }
+        #[cfg(unix)]
+        if !announced {
+            match waiting.try_lock_shared() {
+                Ok(()) => announced = true,
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(e) => return Err(format!("cannot announce replay wait: {e}")),
+            }
         }
         if Instant::now() >= deadline {
             return Err(format!(
@@ -233,4 +257,24 @@ pub fn acquire_replay_slot(
         }
         std::thread::sleep(Duration::from_millis(LOCK_POLL_MS));
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn queued_primaries_precede_siblings_without_stranding_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("coord.toml"),
+        "max_concurrent_replays = 2\n",
+    )
+    .unwrap();
+    let primary = acquire_replay_slot(dir.path(), None, Duration::ZERO).unwrap();
+    let waiter = open_lock_file(&dir.path().join("waiting-primaries.lock")).unwrap();
+    waiter.try_lock_shared().unwrap();
+    assert!(primary.try_acquire_sibling().unwrap().is_none());
+    let next = acquire_replay_slot(dir.path(), None, Duration::ZERO).unwrap();
+    drop(waiter);
+    assert!(primary.try_acquire_sibling().unwrap().is_none());
+    drop(next);
+    assert!(primary.try_acquire_sibling().unwrap().is_some());
 }

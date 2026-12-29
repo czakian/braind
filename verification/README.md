@@ -21,6 +21,7 @@ The first command reads this checkout and uses a private build directory. It lea
 | Can quota admission overflow or mis-order rejections? | [budgetAdmit](DecideVerify.lean) proves [admit_budget](../crates/brain-decide/src/budget_kernel.rs) terminates without 64-bit unsigned overflow or underflow for all nine `u64` inputs, increments the four counters iff every request and window ceiling holds, and otherwise returns the exact precedence rejection code (`1`–`5`). | [BudgetGuard](../crates/brain-decide/src/budget.rs) defaults to `BudgetLimits::unbounded()` (upstream OpenAI/Gemini account spend limits govern live usage directly) and applies `admit_budget` only when explicit finite caps are configured. Local Lean/Aeneas `replay` concurrency is bounded via `coord.toml` and `replay-<slot>.lock` under `BRAIND_COORD_DIR`. |
 | Do `VERIFY_RUBRIC_V2` triage scores preserve epistemic unknowns, bounds, and check precedence? | [hasAnyCheckIff](DecideVerify.lean) proves [has_any_check_counts](../crates/brain-verify/src/triage_kernel.rs) is true iff at least one of the 6 check-class counts is nonzero. [triageEvalV2](DecideVerify.lean) proves [eval_triage_v2](../crates/brain-verify/src/triage_kernel.rs) matches the pure basis-point specification across all coverage, loop, fan-in, and check-completeness states. [aeneasFitBounds, checkElisionBounds, haltingBounds and kaniFitPrecedence](DecideVerify.lean) prove `Unassessed` vs `Assessed(0)` vs bounded `[0, 10_000]` scores and fail-closed `kani_fit` precedence (`mut_rec`/`has_dyn` → `Unassessed`, `Blocked` or incomplete MIR → `Unassessed`). | Upstream rubric evaluation and IR extraction supply the `u16` signals and `Obs*` facts. Decision-model probabilities remain advisory and uncalibrated unless empirically calibrated against a ground-truth suite. |
 | When do two decision models agree on a boolean, pooled signal, or obligation precedence? | [booleanPairConsensus](DecideVerify.lean) proves [adjudicate_boolean_pair](../crates/brain-decide/src/consensus_kernel.rs) validates `[0, 10_000]` basis points and declares `AgreedTrue`/`AgreedFalse` iff both models fall on the same side of `0.50` within `max_spread_bps`. [poolSignalPairSpec and obligationPrecedesSpec](DecideVerify.lean) prove [pool_signal_pair and obligation_precedes](../crates/brain-verify/src/triage_kernel.rs) pool missing/disagreeing signals conservatively and order mandatory obligations strictly deterministically. | Provider adapters supply validated probabilities, and `preflight` checks every selected provider before spending tokens. |
+| Can a writer reuse its revision and title index? | [contiguousCommit and nextRevision](ClassifyVerify.lean) prove that the [Rust checks](../crates/brain-store/src/revision_kernel.rs) admit only the immediate successor of a known nonzero commit, and issue the mathematical next revision for every nonnegative signed input below the maximum. Negative values and the maximum return `None`. | The proof covers the two arithmetic decisions. The Lance commit stamp, append order, title lookup, and live shadow checks are integration assumptions exercised in Rust. |
 | When is a proof receipt fresh? | [freshnessAdmit](DecideVerify.lean) proves [check_receipt_freshness](../crates/brain-verify/src/freshness_kernel.rs) rejects empty input sets (`Err(1)`) and admits a receipt (`Ok(true)`) iff at least one input is bound and proved verdict, standard axioms, negative controls, obligation digest and input hashes all hold. | [brain-verify](../crates/brain-verify/src/engine.rs) enforces `brain-verify/manifest@2` obligation binding, path containment, single-read snapshotting, SHA-256 hashing and manifest input coverage on disk before calling the pure kernel. |
 
 The exact row comparison is update time descending, attachment index ascending, then row reference descending. Within a partition, [SQLite](../crates/brain-store/src/collections.rs) orders equal timestamps by descending item ID or document key. This works because the collection prefix is fixed. The tests compare the limited merge to a full ordering on tied fixtures in two partitions.
@@ -71,13 +72,39 @@ alongside the exact propositions before accepting a new proof index.
 ## Parallel replay and local caching
 
 ```sh
-braind verify replay verification/verify.toml --jobs 8
+braind verify check verification/verify.toml > /tmp/braind-check.json
+braind verify freshness --receipt /tmp/braind-check.json --require-fresh
+braind verify replay verification/verify.toml --jobs 8 --timings
 braind verify replay verification/verify.toml --refresh
 braind verify replay verification/verify.toml --jobs 1 --no-memoize
 ```
 
-The CLI and standalone MCP tool (`jobs`, `memoize`) first run the baseline
-and audit once. Independent negative controls can then overlap. Each has
+For a local edit loop, choose `check`. The result contains `profile` and
+`receipt`. A hit sets `profile.reused_receipt` and returns the original
+complete receipt without acquiring a slot or running extraction and proofs.
+A miss runs replay and requires a fresh result, including all controls.
+Use `replay` when a new proof run is required. CLI `--timings` writes phase
+times in milliseconds to stderr. MCP `timings: true` wraps a replay result
+like `check`. Pass the inner receipt to MCP `freshness`. CLI `freshness`
+accepts either format. Use `--require-fresh` to exit 1 on drift. Supply
+`--symbol` (MCP `symbol`) with an exact Rust target to find the directly
+bound claims, selected downstream claims and control hints. This graph is
+incomplete and cannot authorize skipping checks.
+
+By default both commands save the last successful audited receipt for each
+repository and manifest in the private Unix directory
+`<coord_dir>/audited-receipts-v1/`. Matching checks share a lock before
+acquiring slots. A hit requires matching declared inputs, effective settings,
+sanitized environment, replay policy and installed tools, plus a passing
+freshness check. Rust projects include Charon, its driver, Aeneas and the
+pinned compiler and library tree. File identity and change timestamps assume
+a stable local installation. Keep the coordination directory private and
+outside the checkout. Checks skip history for comparator runs or unavailable
+fingerprints. Use `--no-memoize` for independent verification or any code
+that can read undeclared inputs. A local cache trusts the user and cannot
+establish the origin of a third party's proof.
+
+A replay on CLI or MCP first runs the baseline and audit once. Independent negative controls can then overlap. Each has
 its own scratch directory, extraction, and ordered Lean modules. The embedded
 ProofIndex helper is compiled once and copied privately within this replay.
 On a shared pool Aeneas uses `-sequential` inside each worker. Each Lean process uses `-j1` and the configured per-process memory
@@ -86,7 +113,8 @@ fail, the first failure in manifest order is reported.
 
 `--jobs` sets a positive upper bound including the primary slot. By default
 the runner uses spare slots from the same pool as other CLI and MCP replays.
-Extra workers release their slots between mutants. Set `max_concurrent_replays`
+Extra workers release their slots between mutants and yield to queued
+primary requests. Set `max_concurrent_replays`
 in `${XDG_STATE_HOME:-$HOME/.local/state}/braind-coord/coord.toml` (or the
 configured coordination directory). The default is one, the maximum is 64,
 and `--jobs` cannot exceed the available pool. Size it for simultaneous
@@ -103,8 +131,8 @@ It binds each entry to the repository, shared manifest settings, source hashes, 
 replay policy, limits, mutant and generated bytes. On a hit it rechecks
 the saved Lean output and diagnostic expectation. A damaged entry triggers
 a fresh run. Surviving mutants, infrastructure failures and audit-only
-rejections are never cached. No generated Lean or receipt is loaded from
-the cache. Unix file identities and change timestamps cover Lean and its
+rejections are never cached. Replay never loads a prior receipt or
+generated Lean from the cache. Unix file identities and change timestamps cover Lean and its
 library trees, including the Lake search path. If the runner cannot inspect
 those trees, it bypasses reuse. The runner treats every declared
 source as a dependency. Each mutation is keyed separately, so adding or
@@ -128,7 +156,7 @@ this mutant. A missing trace, changed module set or changed translator
 forces fresh translation. An identical generated digest can still reuse
 the Lean rejection. No LLBC, generated code or compiled library is saved
 in the cache. This assumes a deterministic pinned translator and stable
-tool installation. The positive proof always runs the full pipeline.
+tool installation. Replay always runs the full positive pipeline.
 
 Use `--refresh` (MCP `refresh: true`) to invalidate and repopulate matching
 entries, including translation traces. Use `--no-memoize` (`memoize: false`) to bypass reads and writes
@@ -141,4 +169,4 @@ external state. `--no-negatives` skips all controls, including hits.
 
 [Audit.lean](Audit.lean) reuses the client's [proof indexer](../clients/lean4/example/ProofIndex.lean). It requires theorem declarations and permits only `propext`, `Classical.choice` and `Quot.sound` in the transitive axiom set. Warnings fail the build. The driver compares the Lean version, statements, selected dependency edges and axioms to the reviewed [index](index.json). A changed index needs human review alongside the definitions and assumptions behind each name. The printed statements omit definition bodies and the selected edges omit some dependencies. Git versions all inputs together.
 
-Rerun the replay and test commands after changes to the kernels, adapters, ordering, normalization, skip policy, quota ceilings, triage scoring, signal pooling, obligation precedence, freshness checks or proof inputs. Review the surrounding Rust as well as the proofs. [verify.toml](verify.toml) declares the same closed input set for `brain-verify` (`brain-verify/manifest@2`, **34** claims) along with **15** automated negative-control mutants, each required to fail with an affirmative Lean proof rejection during replay. For manual negative controls on the earlier kernels in a disposable checkout, return the old position after a successful advance, omit the lookahead increment, or read column `i` instead of `j` in the inner score loop. Each change breaks its respective proof.
+Rerun the replay and test commands after changes to the kernels, adapters, ordering, normalization, skip policy, quota ceilings, triage scoring, signal pooling, obligation precedence, freshness checks or proof inputs. Review the surrounding Rust as well as the proofs. [verify.toml](verify.toml) declares the same closed input set for `brain-verify` (`brain-verify/manifest@2`, **36** claims) along with **17** automated negative-control mutants, each required to fail with an affirmative Lean proof rejection during replay. For manual negative controls on the earlier kernels in a disposable checkout, return the old position after a successful advance, omit the lookahead increment, or read column `i` instead of `j` in the inner score loop. Each change breaks its respective proof.

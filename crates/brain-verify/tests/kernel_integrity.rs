@@ -93,3 +93,53 @@ fn integrity_ignores_non_code_inputs() {
     let src = sources(&["notes.md", "data.json"]);
     assert!(check_kernel_integrity(&map, &src).is_ok());
 }
+
+/// Catch additions that a replay of an unchanged manifest would silently miss.
+/// This checks the repository's *_kernel.rs convention. The Lean audit separately
+/// checks the origin and use of each target in the actual generated module.
+#[test]
+fn verification_kernels_are_registered_for_extraction_and_audit() {
+    use brain_verify::{ObligationKind, VerifyManifest};
+    use std::path::Path;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let (manifest, _, _) =
+        VerifyManifest::load(&root.join("verification/verify.toml"), &root).unwrap();
+    let entry = std::fs::read_to_string(root.join("verification/kernels.rs")).unwrap();
+    for dir in ["crates/brain-verify/src", "crates/brain-decide/src"] {
+        for file in std::fs::read_dir(root.join(dir)).unwrap() {
+            let name = file.unwrap().file_name().into_string().unwrap();
+            let Some(module) = name.strip_suffix("_kernel.rs") else {
+                continue;
+            };
+            let source = format!("{dir}/{name}");
+            assert!(
+                manifest
+                    .copy_sources
+                    .iter()
+                    .any(|p| p == Path::new(&source)),
+                "missing copy_sources entry for {source}"
+            );
+            let path = format!("#[path = \"../{source}\"]");
+            let declaration = format!("mod {module};");
+            let mut lines = entry.lines().map(str::trim);
+            assert!(
+                lines.any(|line| line == path) && lines.next() == Some(&declaration),
+                "register {source} as {module} in verification/kernels.rs"
+            );
+            let prefix = format!("kernels.{module}.");
+            assert!(
+                manifest.obligations.iter().any(|ob| ob.obligation_kind
+                    == ObligationKind::RustImpl
+                    && ob
+                        .target_symbol
+                        .as_ref()
+                        .is_some_and(|sym| sym.starts_with(&prefix))),
+                "no extracted proof target for {source}"
+            );
+        }
+    }
+}

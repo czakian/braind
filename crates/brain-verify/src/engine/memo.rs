@@ -111,6 +111,43 @@ impl Memo {
             key,
         })
     }
+
+    /// A translation trace only points to a separately revalidated rejection.
+    /// Include the expected module set so the generated-module exclusion can
+    /// be reapplied without ever restoring Lean source or compiled artifacts.
+    pub fn translation(
+        &self,
+        mutation: &NegativeMutationSpec,
+        translator: &str,
+        args: &[String],
+        llbc: &[u8],
+        generated: &[String],
+    ) -> Result<Entry> {
+        let key = sha256_hex(&serde_json::to_vec(&(
+            "aeneas-trace-v1",
+            &self.context,
+            mutation,
+            translator,
+            args,
+            sha256_hex(llbc),
+            generated,
+        ))?);
+        Ok(Entry {
+            path: self.dir.join(format!("aeneas-{key}")),
+            key,
+        })
+    }
+}
+
+/// Only publish after checking the rejection and the expectation. A trace
+/// alone is never sufficient for a hit, even if the corresponding record
+/// gets evicted or corrupted between a lookup and the next replay.
+pub(super) fn publish_trace(trace: Option<(Entry, String)>) {
+    if let Some((key, digest)) = trace {
+        if let Err(e) = key.store(&digest) {
+            eprintln!("cannot save Aeneas translation trace: {e}");
+        }
+    }
 }
 
 impl Entry {
@@ -132,7 +169,7 @@ impl Entry {
         }
     }
 
-    fn read(&self) -> Option<Rejection> {
+    fn read<T: serde::de::DeserializeOwned>(&self) -> Option<T> {
         let bytes = read_bounded_file(&self.path, MAX_OUTPUT_BYTES * 2).ok()?;
         let (digest, body) = bytes.split_at_checked(32)?;
         if !crate::bytes_equal(digest, &self.checksum(body)) {
@@ -149,7 +186,7 @@ impl Entry {
         neg: &NegativeMutationSpec,
         generated: &[String],
     ) -> bool {
-        let Some(record) = self.read() else {
+        let Some(record) = self.read::<Rejection>() else {
             return false;
         };
         if !manifest
@@ -173,8 +210,13 @@ impl Entry {
         expected.is_none_or(|s| check_negative_expectation(&records, &raw, s, &neg.name).is_ok())
     }
 
-    pub fn store(&self, rejection: &Rejection) -> Result<()> {
-        let body = serde_json::to_vec(rejection)?;
+    pub fn translated_digest(&self) -> Option<String> {
+        self.read::<String>()
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+
+    pub fn store(&self, value: &impl Serialize) -> Result<()> {
+        let body = serde_json::to_vec(value)?;
         if body.len() + 32 > MAX_OUTPUT_BYTES * 2 {
             return Ok(());
         }
@@ -255,6 +297,32 @@ mod tests {
             fs::copy(&entry.path, &different.path).unwrap();
             assert!(!different.matches(&manifest, neg, &[]));
         }
+
+        // An unchanged mutation must still miss after any translation input
+        // changes. A damaged trace can only force a new translation.
+        let args = vec!["-sequential".into()];
+        let modules = vec!["Kernels.lean".into()];
+        let trace = memo
+            .translation(neg, "bin", &args, b"llbc", &modules)
+            .unwrap();
+        let digest = sha256_hex(b"generated lean");
+        trace.store(&digest).unwrap();
+        assert_eq!(trace.translated_digest().as_deref(), Some(digest.as_str()));
+        for different in [
+            memo.translation(neg, "bin2", &args, b"llbc", &modules),
+            memo.translation(neg, "bin", &[], b"llbc", &modules),
+            memo.translation(neg, "bin", &args, b"LLBC", &modules),
+            memo.translation(neg, "bin", &args, b"llbc", &[]),
+            memo.translation(&changed, "bin", &args, b"llbc", &modules),
+            other.translation(neg, "bin", &args, b"llbc", &modules),
+        ] {
+            let different = different.unwrap();
+            assert_ne!(trace.path, different.path);
+            fs::copy(&trace.path, &different.path).unwrap();
+            assert!(different.translated_digest().is_none());
+        }
+        trace.invalidate().unwrap();
+        assert!(trace.translated_digest().is_none());
 
         let original = record.outcome.stdout.clone();
         for invalid in [

@@ -170,3 +170,93 @@ fn quoted_failure_and_linter_do_not_credit_a_successful_proof() {
         assert!(!cache.exists() || fs::read_dir(cache).unwrap().next().is_none());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn rust_mutants_require_both_translation_trace_and_valid_rejection() {
+    let repo = tempfile::tempdir().unwrap();
+    let path = repo.path();
+    fs::write(
+        path.join("prove-rs.toml"),
+        format!("trusted_repo_roots = [{path:?}]\n"),
+    )
+    .unwrap();
+    fs::write(path.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+    fs::write(
+        path.join("flags.rs"),
+        "pub fn approved() -> bool { true }\n",
+    )
+    .unwrap();
+    fs::write(
+        path.join("Check.lean"),
+        "import Flags\nexample : flags.approved = Aeneas.Std.Result.ok true := by rfl\n",
+    )
+    .unwrap();
+    fs::write(
+        path.join("verify.toml"),
+        r#"schema = "brain-verify/manifest@2"
+name = "trace-test"
+copy_sources = ["flags.rs", "Check.lean"]
+[rust_extract]
+entry = "flags.rs"
+edition = "2021"
+[[lean_modules]]
+name = "Flags"
+[[lean_modules]]
+name = "Check"
+[[negatives]]
+file = "flags.rs"
+name = "not-approved"
+find = "true"
+replace = "false"
+"#,
+    )
+    .unwrap();
+    let run = |args: &[&str], expected: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_braind"))
+            .env("BRAIND_HOME", path)
+            .env("BRAIND_COORD_DIR", path)
+            .current_dir(path)
+            .args(["verify", "replay", "verify.toml"])
+            .args(args)
+            .output()
+            .unwrap();
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success() && log.contains(expected), "{log}");
+        out.stdout
+    };
+    let cold = run(&["--refresh"], "reused 0/1");
+    assert_eq!(run(&[], "including 1 Aeneas"), cold);
+    let cache = path.join("negative-cache-v1");
+    let corrupt = |trace: bool| {
+        let file = fs::read_dir(&cache)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|file| {
+                file.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("aeneas-")
+                    == trace
+            })
+            .unwrap();
+        fs::write(file, "corrupt").unwrap();
+    };
+    corrupt(true);
+    assert_eq!(
+        run(
+            &[],
+            "reused 1/1 negative-control diagnostics, including 0 Aeneas"
+        ),
+        cold
+    );
+    corrupt(false);
+    assert_eq!(run(&[], "reused 0/1"), cold);
+    fs::write(
+        path.join("flags.rs"),
+        "// new input\npub fn approved() -> bool { true }\n",
+    )
+    .unwrap();
+    assert_ne!(run(&[], "reused 0/1"), cold);
+}

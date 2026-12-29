@@ -27,8 +27,9 @@ Spec-driven Rust verification via standalone daemon-free `braind-prove-rs`
    --repo-root <dir> --out <spec_baseline.json>` and review baseline changes.
    Check it with `braind verify baseline check --baseline <file>`.
 7. Independent mutants use idle host slots. Set `jobs` (`--jobs N`) to cap
-   them. CLI and MCP reuse matching negative diagnostics by default, with
-   fresh positive proofs and Rust extraction. Use `refresh: true` (`--refresh`)
+   them. CLI and MCP reuse matching negative diagnostics and Aeneas
+   translation traces by default. Baseline proofs and Charon run fresh.
+   Use `refresh: true` (`--refresh`)
    to invalidate matching checks or `memoize: false` (`--no-memoize`) to run
    independently. Use an independent run for final clean-room validation.
 8. `replay` (slot-locked) emits `proof_evidence_refs`

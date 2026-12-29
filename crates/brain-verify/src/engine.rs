@@ -1209,6 +1209,10 @@ fn materialize_snapshot(
 
 /// Validate Charon's `.llbc` JSON output before invoking Aeneas.
 pub fn check_llbc(path: &Path) -> Result<()> {
+    validated_llbc(path).map(drop)
+}
+
+fn validated_llbc(path: &Path) -> Result<Vec<u8>> {
     let bytes = read_bounded_file(path, MAX_ARTIFACT_BYTES).map_err(|e| {
         VerifyError::Llbc(format!("reading Charon output {}: {e}", path.display()))
     })?;
@@ -1229,7 +1233,7 @@ pub fn check_llbc(path: &Path) -> Result<()> {
             path.display()
         )));
     }
-    Ok(())
+    Ok(bytes)
 }
 
 /// Resolve `LEAN_PATH` for the pinned Aeneas Lean backend, prepending `work_dir`.
@@ -1266,16 +1270,13 @@ pub fn lean_path(data_dir: &Path, work_dir: &Path) -> Result<String> {
     Ok(format!("{}:{}", work_dir.display(), base_lp))
 }
 
-fn run_rust_extract(
+fn run_charon(
     extract: &RustExtractSpec,
     crate_name: &str,
     work_dir: &Path,
     charon_bin: &Path,
-    aeneas_bin: &Path,
     timeout_secs: u64,
-    shared_host: bool,
-) -> Result<Vec<String>> {
-    let before = list_lean_files_in_dir(work_dir)?;
+) -> Result<Vec<u8>> {
     let tmp_str = work_dir.display().to_string();
 
     let mut charon_args = vec![
@@ -1310,8 +1311,10 @@ fn run_rust_extract(
     )?;
 
     let llbc_path = work_dir.join(format!("{crate_name}.llbc"));
-    check_llbc(&llbc_path)?;
+    validated_llbc(&llbc_path)
+}
 
+fn translation_args(crate_name: &str, shared_host: bool) -> Vec<String> {
     // Aeneas otherwise starts a domain pool sized to the entire machine
     // in *every* slot. Let the shared replay pool own that parallelism.
     let mut aeneas_args = vec!["-no-progress-bar".to_string()];
@@ -1319,11 +1322,22 @@ fn run_rust_extract(
         aeneas_args.push("-sequential".to_string());
     }
     aeneas_args.extend(["-backend".into(), "lean".into(), format!("{crate_name}.llbc")]);
+    aeneas_args
+}
+
+fn run_aeneas(
+    work_dir: &Path,
+    aeneas_bin: &Path,
+    args: &[String],
+    timeout_secs: u64,
+) -> Result<Vec<String>> {
+    let before = list_lean_files_in_dir(work_dir)?;
+    let tmp_str = work_dir.display().to_string();
     require_success(
         run_bounded_command(
             timeout_secs,
             aeneas_bin,
-            &aeneas_args,
+            args,
             work_dir,
             &[("TMPDIR", &tmp_str)],
             MAX_OUTPUT_BYTES,
@@ -1415,6 +1429,8 @@ fn normalize_claims(raw_claims: Vec<RawProofClaim>) -> Vec<ClaimRecord> {
 /// proof rejection and binds sorryAx reports to declared theorems.
 /// @7 permits paired Unit exhaustiveness consequences of a rejected Bool branch.
 /// @8 accepts the pinned Aeneas scalar_tac failure with its solver note and goal.
+/// @9 requires a recognized diagnostic origin and anchored message, and
+/// allows equation rewrite fallout only alongside independent evidence.
 const REPLAY_POLICY_VERSION: &str = "engine-driver@9";
 
 fn parse_expected_index_ordered(expected_bytes: &[u8]) -> Result<Vec<RawProofClaim>> {
@@ -2472,14 +2488,12 @@ pub fn replay_manifest_with_workers(
         let crate_name = manifest
             .effective_crate_name()
             .ok_or_else(|| VerifyError::InvalidManifest("missing crate_name".into()))?;
-        run_rust_extract(
-            extract,
-            &crate_name,
+        run_charon(extract, &crate_name, &work_dir, charon_bin.as_deref().unwrap(), opts.timeout_secs)?;
+        run_aeneas(
             &work_dir,
-            charon_bin.as_deref().unwrap(),
             aeneas_bin.as_deref().unwrap(),
+            &translation_args(&crate_name, shared_host),
             opts.timeout_secs,
-            shared_host,
         )?
     } else {
         Vec::new()
@@ -2704,7 +2718,14 @@ pub fn replay_manifest_with_workers(
                 ),
             ).map_err(|e| eprintln!("cannot open replay cache, running uncached: {e}")).ok()
         });
+        // The pinned Aeneas runs on the validated LLBC. Hash the executable
+        // once per replay. Without this fingerprint always translate afresh.
+        let translator = memo.as_ref().and_then(|_| {
+            let bytes = read_bounded_file(aeneas_bin.as_deref()?, MAX_ARTIFACT_BYTES).ok()?;
+            Some(sha256_hex(&bytes))
+        });
         let hits = std::sync::atomic::AtomicUsize::new(0);
+        let traces = std::sync::atomic::AtomicUsize::new(0);
         workers::run(workers.as_ref(), negatives_checked, |index| {
             let neg = &manifest.negatives[index];
             let mut_build = tempfile::Builder::new()
@@ -2771,6 +2792,7 @@ pub fn replay_manifest_with_workers(
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("rs"));
+            let mut trace = None;
             let mut_gen_files = if is_rs {
                 let extract = manifest
                     .rust_extract
@@ -2785,25 +2807,34 @@ pub fn replay_manifest_with_workers(
                         detail: "missing crate_name".into(),
                     }
                 })?;
-                match run_rust_extract(
-                    extract,
-                    &crate_name,
-                    &mut_work,
-                    charon_bin.as_deref().unwrap(),
-                    aeneas_bin.as_deref().unwrap(),
-                    opts.timeout_secs,
-                    shared_host,
-                ) {
-                    Ok(files) => files,
-                    Err(err) => {
-                        return Err(VerifyError::NegativeMismatch {
-                            name: neg.name.clone(),
-                            detail: format!(
-                                "extraction failed before Lean could reject the mutant: {err}"
-                            ),
-                        });
+                let failed = |err| VerifyError::NegativeMismatch {
+                    name: neg.name.clone(),
+                    detail: format!("extraction failed before Lean could reject the mutant: {err}"),
+                };
+                let llbc = run_charon(
+                    extract, &crate_name, &mut_work, charon_bin.as_deref().unwrap(), opts.timeout_secs,
+                ).map_err(failed)?;
+                let args = translation_args(&crate_name, shared_host);
+                if let (Some(memo), Some(binary)) = (&memo, &translator) {
+                    let key = memo.translation(neg, binary, &args, &llbc, &generated_lean_files)?;
+                    if refresh {
+                        if let Some(digest) = key.translated_digest() {
+                            memo.entry(neg, Some(digest))?.invalidate()?;
+                        }
+                        key.invalidate()?;
+                    } else if let Some(digest) = key.translated_digest() {
+                        let entry = memo.entry(neg, Some(digest))?;
+                        if entry.matches(&manifest, neg, &generated_lean_module_names(&generated_lean_files)) {
+                            traces.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            return Ok(());
+                        }
                     }
+                    trace = Some(key);
                 }
+                drop(llbc);
+                run_aeneas(&mut_work, aeneas_bin.as_deref().unwrap(), &args, opts.timeout_secs)
+                    .map_err(failed)?
             } else {
                 for gen_file in &generated_lean_files {
                     fs::copy(work_dir.join(gen_file), mut_work.join(gen_file))?;
@@ -2818,14 +2849,20 @@ pub fn replay_manifest_with_workers(
             })?;
             let mut_gen_mods = generated_lean_module_names(&mut_gen_files);
 
-            // Re-extract and scan even on a hit. Only the expensive Lean
-            // phase can be reused, and only for identical generated bytes.
+            // Record a digest only after scanning the actual output. If a mutant
+            // changes the module set, we cannot reapply the generated-module
+            // exclusion from the baseline and must run Aeneas on every replay.
+            let mut pending_trace = None;
             let entry = if let Some(memo) = memo.as_ref().filter(|_| target != mut_work.join("lean-toolchain")) {
                 let digest = compute_extraction_snapshot_sha256(&mut_work, &mut_gen_files)?;
-                let entry = memo.entry(neg, digest)?;
+                let entry = memo.entry(neg, digest.clone())?;
+                if generated_lean_files == mut_gen_files {
+                    pending_trace = trace.zip(digest);
+                }
                 if refresh {
                     entry.invalidate()?;
                 } else if entry.matches(&manifest, neg, &mut_gen_mods) {
+                    memo::publish_trace(pending_trace);
                     hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return Ok(());
                 }
@@ -2937,6 +2974,8 @@ pub fn replay_manifest_with_workers(
                     if let (Some(entry), Some(rejection)) = (entry, rejection) {
                         if let Err(e) = entry.store(&rejection) {
                             eprintln!("cannot save negative-control diagnostics: {e}");
+                        } else {
+                            memo::publish_trace(pending_trace);
                         }
                     }
                     Ok(())
@@ -2948,7 +2987,8 @@ pub fn replay_manifest_with_workers(
             }
         })?;
         if memo.is_some() {
-            eprintln!("reused {}/{} negative-control diagnostics", hits.into_inner(), negatives_checked);
+            eprintln!("reused {}/{} negative-control diagnostics, including {} Aeneas translations",
+                hits.into_inner(), negatives_checked, traces.into_inner());
         }
     }
 

@@ -58,7 +58,7 @@ exit 1
 EOF
   printf '#!/bin/sh\nexit 0\n' >"$s/ss"
   printf '#!/bin/sh\nexit 0\n' >"$s/uvx"
-  for h in claude codex agy; do
+  for h in claude codex agy pi; do
     cat >"$s/$h" <<EOF
 #!/bin/sh
 echo "$h \$*" >>"$log"
@@ -83,7 +83,7 @@ EOF
 
 make_home_with_harnesses() {
   local h="$1" with_beam="${2:-1}"
-  mkdir -p "$h/.claude/skills" "$h/.codex/skills" "$h/.gemini/config/skills" "$h/prefix/bin"
+  mkdir -p "$h/.claude/skills" "$h/.codex/skills" "$h/.gemini/config/skills" "$h/.pi/agent" "$h/prefix/bin"
   if [ "$with_beam" = 1 ]; then
     mkdir -p "$h/.elan/toolchains/leanprover--lean4---v4.36.0/bin"
     printf '#!/bin/sh\nexit 0\n' >"$h/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean-beam-mcp"
@@ -91,33 +91,37 @@ make_home_with_harnesses() {
   fi
 }
 
-# 1. Fresh 4-harness install registers brains + lean4 across all 4 CLIs.
+# 1. Fresh 4-harness install registers brains + lean4 across all 5 CLIs.
 H1="$SCRATCH/h1"; S1="$SCRATCH/s1"; L1="$SCRATCH/l1.log"
 make_home_with_harnesses "$H1" 1; make_stubs "$S1" "$L1"
 BH1="$H1/.braind"; P1="$H1/prefix"
 BEAM1="$H1/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean-beam-mcp"
 rc="$(PATH="$S1:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOME="$H1" \
   "$INSTALL" --home "$BH1" --prefix "$P1" --port 28999 >"$H1.out" 2>&1; echo $?)"
-check "fresh 4-harness: exit 0" "$rc" 0
-has "fresh 4-harness: claude brains" "claude mcp add -s user brains -e BRAIND_HOME=$BH1 -- $P1/bin/braind shim --harness claude" "$L1"
-has "fresh 4-harness: claude braind-decide" "claude mcp add -s user braind-decide -e BRAIND_HOME=$BH1 -- $P1/bin/braind-decide" "$L1"
-has "fresh 4-harness: claude braind-prove-rs" "claude mcp add -s user braind-prove-rs -e BRAIND_HOME=$BH1 -- $P1/bin/braind-prove-rs" "$L1"
-has "fresh 4-harness: claude lean4" "claude mcp add -s user lean4 -- $BEAM1" "$L1"
-has "fresh 4-harness: codex brains" "codex mcp add brains --env BRAIND_HOME=$BH1 -- $P1/bin/braind shim --harness codex" "$L1"
-has "fresh 4-harness: codex braind-decide" "codex mcp add braind-decide --env BRAIND_HOME=$BH1 -- $P1/bin/braind-decide" "$L1"
-has "fresh 4-harness: codex braind-prove-rs" "codex mcp add braind-prove-rs --env BRAIND_HOME=$BH1 -- $P1/bin/braind-prove-rs" "$L1"
-has "fresh 4-harness: codex lean4" "codex mcp add lean4 -- $BEAM1" "$L1"
-has "fresh 4-harness: agy brains" "agy mcp add --env BRAIND_HOME=$BH1 brains -- $P1/bin/braind shim --harness agy" "$L1"
-has "fresh 4-harness: agy braind-decide" "agy mcp add --env BRAIND_HOME=$BH1 braind-decide -- $P1/bin/braind-decide" "$L1"
-has "fresh 4-harness: agy braind-prove-rs" "agy mcp add --env BRAIND_HOME=$BH1 braind-prove-rs -- $P1/bin/braind-prove-rs" "$L1"
-has "fresh 4-harness: agy lean4" "agy mcp add lean4 -- $BEAM1" "$L1"
-has "fresh 4-harness: muse brains" "muse mcp add brains --user -e BRAIND_HOME=$BH1 -- $P1/bin/braind connect" "$L1"
-has "fresh 4-harness: muse braind-decide" "muse mcp add braind-decide --user -e BRAIND_HOME=$BH1 -- $P1/bin/braind-decide" "$L1"
-has "fresh 4-harness: muse braind-prove-rs" "muse mcp add braind-prove-rs --user -e BRAIND_HOME=$BH1 -- $P1/bin/braind-prove-rs" "$L1"
-has "fresh 4-harness: muse lean4" "muse mcp add lean4 --user -- $BEAM1" "$L1"
-has "fresh 4-harness: prove-rs.toml created" "trusted_repo_roots = []" "$BH1/prove-rs.toml"
-check "fresh 4-harness: prove-rs.toml mode 600" "$(stat -c '%a' "$BH1/prove-rs.toml")" 600
-has "fresh 4-harness: muse serena" "muse mcp add serena --user -- uvx --from git+https://github.com/oraios/serena serena start-mcp-server" "$L1"
+check "fresh 5-harness: exit 0" "$rc" 0
+has "fresh 5-harness: claude brains" "claude mcp add -s user brains -e BRAIND_HOME=$BH1 -- $P1/bin/braind shim --harness claude" "$L1"
+has "fresh 5-harness: claude braind-decide" "claude mcp add -s user braind-decide -e BRAIND_HOME=$BH1 -- $P1/bin/braind-decide" "$L1"
+has "fresh 5-harness: claude braind-prove-rs" "claude mcp add -s user braind-prove-rs -e BRAIND_HOME=$BH1 -- $P1/bin/braind-prove-rs" "$L1"
+has "fresh 5-harness: claude lean4" "claude mcp add -s user lean4 -- $BEAM1" "$L1"
+has "fresh 5-harness: codex brains" "codex mcp add brains --env BRAIND_HOME=$BH1 -- $P1/bin/braind shim --harness codex" "$L1"
+has "fresh 5-harness: codex braind-decide" "codex mcp add braind-decide --env BRAIND_HOME=$BH1 -- $P1/bin/braind-decide" "$L1"
+has "fresh 5-harness: codex braind-prove-rs" "codex mcp add braind-prove-rs --env BRAIND_HOME=$BH1 -- $P1/bin/braind-prove-rs" "$L1"
+has "fresh 5-harness: codex lean4" "codex mcp add lean4 -- $BEAM1" "$L1"
+has "fresh 5-harness: agy brains" "agy mcp add --env BRAIND_HOME=$BH1 brains -- $P1/bin/braind shim --harness agy" "$L1"
+has "fresh 5-harness: agy braind-decide" "agy mcp add --env BRAIND_HOME=$BH1 braind-decide -- $P1/bin/braind-decide" "$L1"
+has "fresh 5-harness: agy braind-prove-rs" "agy mcp add --env BRAIND_HOME=$BH1 braind-prove-rs -- $P1/bin/braind-prove-rs" "$L1"
+has "fresh 5-harness: agy lean4" "agy mcp add lean4 -- $BEAM1" "$L1"
+has "fresh 5-harness: muse brains" "muse mcp add brains --user -e BRAIND_HOME=$BH1 -- $P1/bin/braind connect" "$L1"
+has "fresh 5-harness: muse braind-decide" "muse mcp add braind-decide --user -e BRAIND_HOME=$BH1 -- $P1/bin/braind-decide" "$L1"
+has "fresh 5-harness: muse braind-prove-rs" "muse mcp add braind-prove-rs --user -e BRAIND_HOME=$BH1 -- $P1/bin/braind-prove-rs" "$L1"
+has "fresh 5-harness: muse lean4" "muse mcp add lean4 --user -- $BEAM1" "$L1"
+has "fresh 5-harness: pi brains" "pi mcp add brains --env BRAIND_HOME=$BH1 -- $P1/bin/braind shim --harness pi" "$L1"
+has "fresh 5-harness: pi braind-decide" "pi mcp add braind-decide --env BRAIND_HOME=$BH1 -- $P1/bin/braind-decide" "$L1"
+has "fresh 5-harness: pi braind-prove-rs" "pi mcp add braind-prove-rs --env BRAIND_HOME=$BH1 -- $P1/bin/braind-prove-rs" "$L1"
+has "fresh 5-harness: pi lean4" "pi mcp add lean4 -- $BEAM1" "$L1"
+has "fresh 5-harness: prove-rs.toml created" "trusted_repo_roots = []" "$BH1/prove-rs.toml"
+check "fresh 5-harness: prove-rs.toml mode 600" "$(stat -c '%a' "$BH1/prove-rs.toml")" 600
+has "fresh 5-harness: muse serena" "muse mcp add serena --user -- uvx --from git+https://github.com/oraios/serena serena start-mcp-server" "$L1"
 
 # 2. Idempotent rerun including Muse [REDACTED] verified against settings.json.
 H2="$SCRATCH/h2"; S2="$SCRATCH/s2"; L2="$SCRATCH/l2.log"
@@ -153,15 +157,20 @@ EOF
 cat >"$H2/.config/muse/settings.json" <<EOF
 {"mcpServers":{"brains":{"command":"$P2/bin/braind","args":["shim","--harness","muse"],"env":{"BRAIND_HOME":"$BH2"}},"braind-decide":{"command":"$P2/bin/braind-decide","args":[],"env":{"BRAIND_HOME":"$BH2"}},"braind-prove-rs":{"command":"$P2/bin/braind-prove-rs","args":[],"env":{"BRAIND_HOME":"$BH2"}}}}
 EOF
+mkdir -p "$H2/.pi/agent"
+cat >"$H2/.pi/agent/mcp.json" <<EOF
+{"mcpServers":{"brains":{"command":"$P2/bin/braind","args":["shim","--harness","pi"],"env":{"BRAIND_HOME":"$BH2"}},"braind-decide":{"command":"$P2/bin/braind-decide","args":[],"env":{"BRAIND_HOME":"$BH2"}},"braind-prove-rs":{"command":"$P2/bin/braind-prove-rs","args":[],"env":{"BRAIND_HOME":"$BH2"}},"lean4":{"command":"$BEAM2","args":[],"env":{}}}}
+EOF
 MUSE_OK="{\"servers\":[{\"name\":\"brains\",\"command\":\"$P2/bin/braind\",\"args\":[\"shim\",\"--harness\",\"muse\"],\"env\":{\"BRAIND_HOME\":\"[REDACTED]\"}},{\"name\":\"braind-decide\",\"command\":\"$P2/bin/braind-decide\",\"args\":[],\"env\":{\"BRAIND_HOME\":\"[REDACTED]\"}},{\"name\":\"braind-prove-rs\",\"command\":\"$P2/bin/braind-prove-rs\",\"args\":[],\"env\":{\"BRAIND_HOME\":\"[REDACTED]\"}},{\"name\":\"lean4\",\"command\":\"$BEAM2\",\"args\":[],\"env\":{}},{\"name\":\"serena\",\"command\":\"uvx\",\"args\":[\"--from\",\"git+https://github.com/oraios/serena\",\"serena\",\"start-mcp-server\"],\"env\":{}}]}"
 rc="$(MUSE_LIST_JSON="$MUSE_OK" PATH="$S2:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOME="$H2" \
   "$INSTALL" --home "$BH2" --prefix "$P2" --port 28999 >"$H2.out" 2>&1; echo $?)"
-check "idempotent 4-harness (redacted muse): exit 0" "$rc" 0
-lacks "idempotent 4-harness: no mcp add calls" "mcp add" "$L2"
-has "idempotent 4-harness: muse brains already registered" "muse: brains already registered" "$H2.out"
+check "idempotent 5-harness (redacted muse): exit 0" "$rc" 0
+lacks "idempotent 5-harness: no mcp add calls" "mcp add" "$L2"
+has "idempotent 5-harness: muse brains already registered" "muse: brains already registered" "$H2.out"
+has "idempotent 5-harness: pi brains already registered" "pi: brains already registered" "$H2.out"
 
 # 3. Conflict preflights (including Muse wrong BRAIND_HOME, redacted wrong home, null JSON entries).
-for kind in claude_bad codex_disabled agy_env muse_lean4_bad muse_wrong_home muse_redacted_wrong claude_null_servers agy_null_row; do
+for kind in claude_bad codex_disabled agy_env muse_lean4_bad muse_wrong_home muse_redacted_wrong claude_null_servers agy_null_row pi_env; do
   HC="$SCRATCH/hc_$kind"; SC="$SCRATCH/sc_$kind"; LC="$SCRATCH/lc_$kind.log"
   make_home_with_harnesses "$HC" 1; make_stubs "$SC" "$LC"
   BHC="$HC/.braind"; PC="$HC/prefix"; BEAMC="$HC/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean-beam-mcp"
@@ -185,6 +194,9 @@ for kind in claude_bad codex_disabled agy_env muse_lean4_bad muse_wrong_home mus
       echo '{"mcpServers":null}' >"$HC/.claude.json" ;;
     agy_null_row)
       echo '{"mcpServers":{"brains":null}}' >"$HC/.gemini/config/mcp_config.json" ;;
+    pi_env)
+      mkdir -p "$HC/.pi/agent"
+      echo "{\"mcpServers\":{\"brains\":{\"command\":\"$PC/bin/braind\",\"args\":[\"shim\",\"--harness\",\"pi\"],\"env\":{\"BRAIND_HOME\":\"/wrong\"}}}}" >"$HC/.pi/agent/mcp.json" ;;
   esac
   rc="$(MUSE_LIST_JSON="$MJSON" PATH="$SC:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOME="$HC" \
     "$INSTALL" --home "$BHC" --prefix "$PC" --port 28999 >"$HC.out" 2>&1; echo $?)"
@@ -253,6 +265,7 @@ check "edited client files --replace: exit 0" "$rc" 0
 check "edited braind-agent.md --replace: backup saved" "$(cat "$HA/.claude/agents/braind-agent.md.bak-braind")" "custom local agent"
 check "edited agy skill --replace: backup saved" "$(cat "$HA/.gemini/config/skills/decide/SKILL.md.bak-braind")" "custom agy skill"
 check "edited muse skill --replace: backup saved" "$(cat "$HA/.config/muse/skills/decide/SKILL.md.bak-braind")" "custom muse skill"
+has "edited client files --replace: pi package installed" "pi install $REPO/clients/pi" "$LA"
 cmp -s "$HA/.claude/agents/braind-agent.md" "$REPO/clients/claude-code/agents/braind-agent.md" \
   && ok "edited braind-agent.md --replace: source installed" || bad "edited braind-agent.md --replace: source installed"
 
@@ -281,17 +294,18 @@ codex_line="$(grep -n 'braind install codex' "$BCX" | head -n1 | cut -d: -f1)"
 [ -n "$ops_line" ] && [ -n "$codex_line" ] && [ "$ops_line" -lt "$codex_line" ] \
   && ok "codex daemon up: ops-init precedes install codex" || bad "codex daemon up: ops-init precedes install codex"
 
-# 8. --dry-run writes nothing and previews all 4 harnesses.
+# 8. --dry-run writes nothing and previews all 5 harnesses.
 HD="$SCRATCH/hd"; SD="$SCRATCH/sd"; LD="$SCRATCH/ld.log"
 make_home_with_harnesses "$HD" 1; make_stubs "$SD" "$LD"
 BHD="$HD/.braind"; PD="$HD/prefix"
 rc="$(PATH="$SD:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOME="$HD" \
   "$INSTALL" --home "$BHD" --prefix "$PD" --port 28999 --dry-run >"$HD.out" 2>&1; echo $?)"
-check "--dry-run 4-harness: exit 0" "$rc" 0
+check "--dry-run 5-harness: exit 0" "$rc" 0
 has "--dry-run: claude brains" "would run: claude mcp add -s user brains" "$HD.out"
 has "--dry-run: codex lean4" "would run: codex mcp add lean4" "$HD.out"
 has "--dry-run: agy brains" "would run: agy mcp add --env BRAIND_HOME=$BHD brains" "$HD.out"
 has "--dry-run: muse lean4" "would run: muse mcp add lean4 --user" "$HD.out"
+has "--dry-run: pi brains" "would run: pi mcp add brains" "$HD.out"
 [ ! -e "$HD/.agents/AGENTS.md" ] && ok "--dry-run: AGENTS not written" || bad "--dry-run: AGENTS not written"
 [ ! -e "$LD" ] && ok "--dry-run: no stub invoked" || bad "--dry-run: no stub invoked"
 
@@ -311,7 +325,7 @@ check "redirected AGY_SKILLS_DIR --replace: backup saved" "$(cat "$ALT_AGY/decid
 
 # 10. Redirected CODEX_HOME and XDG_CONFIG_HOME are used in MCP preflight.
 HOV="$SCRATCH/hov"; SOV="$SCRATCH/sov"; LOV="$SCRATCH/lov.log"
-ALT_CODEX="$SCRATCH/alt-codex"; ALT_XDG="$SCRATCH/alt-xdg"
+ALT_CODEX="$SCRATCH/alt-codex"; ALT_XDG="$SCRATCH/alt-xdg"; ALT_PI="$SCRATCH/alt-pi"
 make_home_with_harnesses "$HOV" 1; make_stubs "$SOV" "$LOV"
 mkdir -p "$ALT_CODEX" "$ALT_XDG/muse"
 echo '[mcp_servers.brains]' >"$ALT_CODEX/config.toml"
@@ -326,6 +340,12 @@ rc="$(XDG_CONFIG_HOME="$ALT_XDG" MUSE_LIST_JSON="$MUSE_RED" PATH="$SOV:$PATH" CA
   "$INSTALL" --home "$HOV/.braind" --prefix "$HOV/prefix" --port 28999 >"$HOV.xdg.out" 2>&1; echo $?)"
 check_ne "redirected XDG_CONFIG_HOME muse mismatch: refused" "$rc" 0
 [ ! -e "$HOV/.agents/AGENTS.md" ] && ok "redirected XDG_CONFIG_HOME muse mismatch: AGENTS untouched" || bad "redirected XDG_CONFIG_HOME muse mismatch: AGENTS untouched"
+mkdir -p "$ALT_PI"
+echo '{"mcpServers":{"brains":{"command":"/wrong/braind"}}}' >"$ALT_PI/mcp.json"
+rc="$(PI_CODING_AGENT_DIR="$ALT_PI" PATH="$SOV:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOME="$HOV" \
+  "$INSTALL" --home "$HOV/.braind" --prefix "$HOV/prefix" --port 28999 >"$HOV.pi.out" 2>&1; echo $?)"
+check_ne "redirected PI_CODING_AGENT_DIR conflict: refused" "$rc" 0
+[ ! -e "$HOV/.agents/AGENTS.md" ] && ok "redirected PI_CODING_AGENT_DIR conflict: AGENTS untouched" || bad "redirected PI_CODING_AGENT_DIR conflict: AGENTS untouched"
 
 # 11. Shared Lean 4 skill payload edit refused before AGENTS/cargo without --replace.
 HLP="$SCRATCH/hlp"; SLP="$SCRATCH/slp"; LLP="$SCRATCH/llp.log"
@@ -338,7 +358,7 @@ check_ne "edited lean4 skill payload: refused without --replace" "$rc" 0
 check "edited lean4 skill payload: preserved" "$(cat "$HLP/.local/share/braind/lean4/skill/SKILL.md")" "local lean4 edit"
 [ ! -e "$HLP/.agents/AGENTS.md" ] && ok "edited lean4 skill payload: AGENTS untouched" || bad "edited lean4 skill payload: AGENTS untouched"
 
-# 12. Real user session with NO pre-created harness dirs still registers all 4 CLIs.
+# 12. Real user session with NO pre-created harness dirs still registers all 5 CLIs.
 HF="$SCRATCH/hf"; SF="$SCRATCH/sf"; LF="$SCRATCH/lf.log"
 mkdir -p "$HF"; make_stubs "$SF" "$LF"
 rc="$(FAKE_SYSTEMD_HOME="$HF" FAKE_DAEMON_UP=0 PATH="$SF:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOME="$HF" \
@@ -348,6 +368,7 @@ has "fresh no-dirs: plans claude brains" "would run: claude mcp add -s user brai
 has "fresh no-dirs: plans codex lean4" "would run: codex mcp add lean4" "$HF.out"
 has "fresh no-dirs: plans agy brains" "would run: agy mcp add --env BRAIND_HOME=$HF/.braind brains" "$HF.out"
 has "fresh no-dirs: plans muse brains" "would run: muse mcp add brains --user" "$HF.out"
+has "fresh no-dirs: plans pi brains" "would run: pi mcp add brains" "$HF.out"
 
 # 13. --client-only --remote validates existing config.toml [grpc] remote.
 HCM="$SCRATCH/hcm"; SCM="$SCRATCH/scm"; LCM="$SCRATCH/lcm.log"

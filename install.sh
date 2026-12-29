@@ -262,6 +262,7 @@ CODEX_HOME_EFF="${CODEX_HOME:-$HOME/.codex}"
 MUSE_CONFIG_DIR_EFF="${XDG_CONFIG_HOME:-$HOME/.config}/muse"
 MUSE_SETTINGS_EFF="$MUSE_CONFIG_DIR_EFF/settings.json"
 MUSE_SKILLS_DIR_EFF="$MUSE_CONFIG_DIR_EFF/skills"
+PI_AGENT_DIR_EFF="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 
 # The AGENTS/reviewer serialized section: flock the ~/.agents directory
 # descriptor itself (read-only, so acquiring it never truncates a file
@@ -412,6 +413,7 @@ harness_config_path() {
     claude) printf '%s\n' "$HOME/.claude.json" ;;
     codex) printf '%s\n' "$CODEX_HOME_EFF/config.toml" ;;
     agy) printf '%s\n' "$AGY_CONFIG_DIR_EFF/mcp_config.json" ;;
+    pi) printf '%s\n' "$PI_AGENT_DIR_EFF/mcp.json" ;;
     *) return 1 ;;
   esac
 }
@@ -524,6 +526,12 @@ register_harness() { # <harness> <name> <brains|lean4> <cmd> <home-or-empty> [ar
       [ -n "$env_home" ] && add+=(--env "BRAIND_HOME=$env_home")
       add+=("$name" -- "$cmd" "$@")
       rm_cmd=(agy mcp remove "$name")
+      ;;
+    pi)
+      add=(pi mcp add "$name")
+      [ -n "$env_home" ] && add+=(--env "BRAIND_HOME=$env_home")
+      add+=(-- "$cmd" "$@")
+      rm_cmd=(pi mcp remove "$name")
       ;;
   esac
   if [ "$DRY" = 1 ]; then echo "  would run: ${add[*]}"; return; fi
@@ -767,7 +775,7 @@ except BaseException:
 ' "$CLIENT_DIGESTS"
 }
 
-detect_mcp_harnesses() { # prints comma-separated subset of claude,codex,agy
+detect_mcp_harnesses() { # prints comma-separated subset of claude,codex,agy,pi
   local list="" h
   if [ -x "$REPO_ROOT/clients/review/install.sh" ]; then
     list="$("$REPO_ROOT/clients/review/install.sh" --print-harnesses 2>/dev/null || true)"
@@ -775,8 +783,9 @@ detect_mcp_harnesses() { # prints comma-separated subset of claude,codex,agy
     [ -d "$HOME/.claude" ] && list="${list:+$list,}claude"
     [ -d "$HOME/.codex" ] && list="${list:+$list,}codex"
     [ -d "$HOME/.gemini" ] && list="${list:+$list,}agy"
+    [ -d "$HOME/.pi" ] && list="${list:+$list,}pi"
   fi
-  for h in claude codex agy; do
+  for h in claude codex agy pi; do
     case ",$list," in (*",$h,"*) continue ;; esac
     case "$h" in
       claude)
@@ -790,6 +799,12 @@ detect_mcp_harnesses() { # prints comma-separated subset of claude,codex,agy
       agy)
         if [ -f "$AGY_CONFIG_DIR_EFF/mcp_config.json" ] || { [ "$REAL_USER_SESSION" = 1 ] && command -v agy >/dev/null 2>&1; }; then
           list="${list:+$list,}agy"
+        fi ;;
+      pi)
+        # At detect time (before the AGENTS step) the agent dir exists
+        # only if pi itself ran; registration still requires the CLI.
+        if [ -f "$PI_AGENT_DIR_EFF/mcp.json" ] || [ -d "$PI_AGENT_DIR_EFF" ] || { [ "$REAL_USER_SESSION" = 1 ] && command -v pi >/dev/null 2>&1; }; then
+          list="${list:+$list,}pi"
         fi ;;
     esac
   done
@@ -1210,9 +1225,9 @@ fi
 # (The --agents reviewer links were published above, inside the
 # serialized AGENTS section, not here.)
 
-# --- MCP registration across Muse, Claude Code, Codex, and agy -----------
+# --- MCP registration across Muse, Claude Code, Codex, agy, and pi ---------
 # Default-on (opt out with --no-mcp). Muse keeps `connect` for standard local
-# installs (`shim --harness muse` for --client-only); Claude/Codex/agy register
+# installs (`shim --harness muse` for --client-only); Claude/Codex/agy/pi register
 # `shim --harness <h>`. Default daemon registers as `brains` (side-by-side
 # `--name` registers under its own name). `lean4` is registered whenever
 # `lean-beam-mcp` exists (or in dry-run when Lean 4 setup is planned).
@@ -1284,6 +1299,9 @@ if [ "$SKILLS_RUN" = 1 ]; then
   if [ -x "$REPO_ROOT/clients/muse/install.sh" ] && command -v muse >/dev/null; then
     if [ "$DRY" = 1 ]; then "$REPO_ROOT/clients/muse/install.sh" --dry-run; else "$REPO_ROOT/clients/muse/install.sh"; fi
   fi
+  if [ -x "$REPO_ROOT/clients/pi/install.sh" ] && command -v pi >/dev/null; then
+    if [ "$DRY" = 1 ]; then "$REPO_ROOT/clients/pi/install.sh" --dry-run; else "$REPO_ROOT/clients/pi/install.sh"; fi
+  fi
   if [ -f "$REPO_ROOT/clients/claude-code/agents/braind-agent.md" ]; then
     run mkdir -p "$HOME/.claude/agents"
     run install -m644 "$REPO_ROOT/clients/claude-code/agents/braind-agent.md" "$HOME/.claude/agents/braind-agent.md"
@@ -1307,13 +1325,14 @@ if [ "$CLIENT_ONLY" = 1 ]; then
     echo "  codex mcp add brains --env $H -- $B shim --harness codex"
     echo "  agy mcp add --env $H brains -- $B shim --harness agy"
     echo "  muse mcp add brains --user -e $H -- $B shim --harness muse"
+    echo "  pi mcp add brains --env $H -- $B shim --harness pi"
   fi
 else
   if [ -n "$REGISTERED_HARNESSES" ]; then
     say "MCP registration checked for: $REGISTERED_HARNESSES"
   fi
   _missing_hints=0
-  for _h in claude codex agy; do
+  for _h in claude codex agy pi; do
     case ",$REGISTERED_HARNESSES," in (*",$_h,"*) continue ;; esac
     _missing_hints=1
   done
@@ -1323,5 +1342,6 @@ else
     case ",$REGISTERED_HARNESSES," in (*",claude,"*) ;; (*) echo "  claude mcp add -s user $MUSE_BRAINS_NAME -e $H -- $B shim --harness claude" ;; esac
     case ",$REGISTERED_HARNESSES," in (*",codex,"*) ;; (*) echo "  codex mcp add $MUSE_BRAINS_NAME --env $H -- $B shim --harness codex" ;; esac
     case ",$REGISTERED_HARNESSES," in (*",agy,"*) ;; (*) echo "  agy mcp add --env $H $MUSE_BRAINS_NAME -- $B shim --harness agy" ;; esac
+    case ",$REGISTERED_HARNESSES," in (*",pi,"*) ;; (*) echo "  pi mcp add $MUSE_BRAINS_NAME --env $H -- $B shim --harness pi" ;; esac
   fi
 fi

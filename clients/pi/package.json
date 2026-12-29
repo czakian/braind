@@ -1,0 +1,14 @@
+{
+  "name": "@braind/pi",
+  "version": "0.1.0",
+  "description": "braind client for the pi coding harness: session-start pointer extension, braind skills, and the braind-agent subagent.",
+  "license": "MIT OR Apache-2.0",
+  "keywords": ["pi", "pi-package"],
+  "pi": {
+    "extensions": ["./extensions/braind.ts", "./extensions/model-blocklist.ts"],
+    "skills": ["./skills"],
+    "subagents": {
+      "agents": ["./agents"]
+    }
+  }
+}

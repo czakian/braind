@@ -4,6 +4,7 @@
 #   ~/.claude/CLAUDE.md          (Muse + Claude Code)
 #   ~/.codex/AGENTS.md           (Codex)
 #   ~/.gemini/config/AGENTS.md   (agy)
+#   ~/.pi/agent/AGENTS.md        (pi)
 # Run by the root install.sh on every install run, or on its own. Idempotent.
 #
 #   clients/agents/install.sh [--replace] [--dry-run] [--source <file>]
@@ -150,7 +151,7 @@ STABLE_DIR="$HOME/.agents"
 STABLE="$STABLE_DIR/AGENTS.md"
 MARKER="$STABLE_DIR/.AGENTS.md.braind-agents"
 BACKUP="$STABLE.bak-braind"
-LINKS=("$HOME/.claude/CLAUDE.md" "$HOME/.codex/AGENTS.md" "$HOME/.gemini/config/AGENTS.md")
+LINKS=("$HOME/.claude/CLAUDE.md" "$HOME/.codex/AGENTS.md" "$HOME/.gemini/config/AGENTS.md" "$HOME/.pi/agent/AGENTS.md")
 
 MARKER_STATE=absent MARKER_DIGEST=
 read_marker() {  # sets MARKER_STATE=absent|valid|invalid (+ MARKER_DIGEST)

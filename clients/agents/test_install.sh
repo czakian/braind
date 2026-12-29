@@ -78,9 +78,9 @@ restricted_path() { # restricted_path <name> <cmd...> -> $RPDIR symlinking ONLY 
   local c; for c in "$@"; do ln -s "$(command -v "$c")" "$RPDIR/$c" || exit 1; done
 }
 mode_of() { stat -c %a -- "$1" 2>/dev/null || stat -f %Lp "$1"; }
-links_ok() { # links_ok <home> -> 0 iff all three links point at the stable file
+links_ok() { # links_ok <home> -> 0 iff all four links point at the stable file
   local home="$1" stable="$1/.agents/AGENTS.md" p
-  for p in ".claude/CLAUDE.md" ".codex/AGENTS.md" ".gemini/config/AGENTS.md"; do
+  for p in ".claude/CLAUDE.md" ".codex/AGENTS.md" ".gemini/config/AGENTS.md" ".pi/agent/AGENTS.md"; do
     [ -L "$home/$p" ] && [ "$(readlink "$home/$p")" = "$stable" ] || return 1
   done
 }
@@ -101,7 +101,7 @@ fi
 mkhome fresh; H="$NEWHOME"
 check "fresh: exit 0" "$(run_in "$H")" 0
 cmp -s "$H/.agents/AGENTS.md" "$SRC" && ok "fresh: stable byte-identical" || bad "fresh: stable byte-identical"
-links_ok "$H" && ok "fresh: three symlinks" || bad "fresh: three symlinks"
+links_ok "$H" && ok "fresh: four symlinks" || bad "fresh: four symlinks"
 [ -f "$H/.agents/.AGENTS.md.braind-agents" ] && ok "fresh: marker written" || bad "fresh: marker written"
 check "fresh: marker holds the source digest" "$(cat "$H/.agents/.AGENTS.md.braind-agents")" "$SRC_DIGEST"
 check "rerun: exit 0" "$(run_in "$H")" 0
@@ -109,9 +109,9 @@ cmp -s "$H/.agents/AGENTS.md" "$SRC" && ok "rerun: stable unchanged" || bad "rer
 [ ! -e "$H/.agents/AGENTS.md.bak-braind" ] && ok "rerun: no backup on no-op" || bad "rerun: no backup on no-op"
 
 # --- existing correct layout is adopted --------------------------------------
-mkhome adopt; H2="$NEWHOME"; mkdir -p "$H2/.agents" "$H2/.claude" "$H2/.codex" "$H2/.gemini/config"
+mkhome adopt; H2="$NEWHOME"; mkdir -p "$H2/.agents" "$H2/.claude" "$H2/.codex" "$H2/.gemini/config" "$H2/.pi/agent"
 cp "$SRC" "$H2/.agents/AGENTS.md"
-for p in ".claude/CLAUDE.md" ".codex/AGENTS.md" ".gemini/config/AGENTS.md"; do ln -s "$H2/.agents/AGENTS.md" "$H2/$p"; done
+for p in ".claude/CLAUDE.md" ".codex/AGENTS.md" ".gemini/config/AGENTS.md" ".pi/agent/AGENTS.md"; do ln -s "$H2/.agents/AGENTS.md" "$H2/$p"; done
 check "adopt: exit 0 without marker" "$(run_in "$H2")" 0
 links_ok "$H2" && ok "adopt: links kept" || bad "adopt: links kept"
 [ -f "$H2/.agents/.AGENTS.md.braind-agents" ] && ok "adopt: adoption recorded in marker" || bad "adopt: adoption recorded in marker"
@@ -198,13 +198,14 @@ rc="$(run_in "$LH")"; check "link ln failure: retry succeeds" "$rc" 0
 links_ok "$LH" && ok "link ln failure: retry links in place" || bad "link ln failure: retry links in place"
 
 # --- uninstall before adoption: pre-existing correct links are NOT owned ------
-mkhome preexisting; PH="$NEWHOME"; mkdir -p "$PH/.agents" "$PH/.claude" "$PH/.codex" "$PH/.gemini/config"
+mkhome preexisting; PH="$NEWHOME"; mkdir -p "$PH/.agents" "$PH/.claude" "$PH/.codex" "$PH/.gemini/config" "$PH/.pi/agent"
 cp "$SRC" "$PH/.agents/AGENTS.md"
 ln -s "$PH//.agents/./AGENTS.md" "$PH/.claude/CLAUDE.md"
 ln -s "../.agents/AGENTS.md" "$PH/.codex/AGENTS.md"
 ln -s "../../.agents/AGENTS.md" "$PH/.gemini/config/AGENTS.md"
+ln -s "../../.agents/AGENTS.md" "$PH/.pi/agent/AGENTS.md"
 rc="$(run_in "$PH" --uninstall)"; check "pre-adoption uninstall: exit 0" "$rc" 0
-[ -L "$PH/.claude/CLAUDE.md" ] && [ -L "$PH/.codex/AGENTS.md" ] && [ -L "$PH/.gemini/config/AGENTS.md" ] \
+[ -L "$PH/.claude/CLAUDE.md" ] && [ -L "$PH/.codex/AGENTS.md" ] && [ -L "$PH/.gemini/config/AGENTS.md" ] && [ -L "$PH/.pi/agent/AGENTS.md" ] \
   && ok "pre-adoption uninstall: all links kept" || bad "pre-adoption uninstall: all links kept"
 [ -f "$PH/.agents/AGENTS.md" ] && ok "pre-adoption uninstall: stable kept" || bad "pre-adoption uninstall: stable kept"
 # Equivalent spellings (relative, //, ./) resolve to the stable file: adopted
@@ -213,7 +214,7 @@ rc="$(run_in "$PH")"; check "equivalent-spelling links: adopted without --replac
 check "equivalent-spelling links: relative text kept" "$(readlink "$PH/.codex/AGENTS.md")" "../.agents/AGENTS.md"
 [ -f "$PH/.agents/.AGENTS.md.braind-agents" ] && ok "equivalent-spelling links: adoption recorded" || bad "equivalent-spelling links: adoption recorded"
 rc="$(run_in "$PH" --uninstall)"; check "post-adoption uninstall: exit 0" "$rc" 0
-[ ! -L "$PH/.claude/CLAUDE.md" ] && [ ! -L "$PH/.codex/AGENTS.md" ] && [ ! -L "$PH/.gemini/config/AGENTS.md" ] \
+[ ! -L "$PH/.claude/CLAUDE.md" ] && [ ! -L "$PH/.codex/AGENTS.md" ] && [ ! -L "$PH/.gemini/config/AGENTS.md" ] && [ ! -L "$PH/.pi/agent/AGENTS.md" ] \
   && ok "post-adoption uninstall: resolved links removed" || bad "post-adoption uninstall: resolved links removed"
 [ ! -e "$PH/.agents/AGENTS.md" ] && ok "post-adoption uninstall: stable removed" || bad "post-adoption uninstall: stable removed"
 
@@ -330,7 +331,7 @@ rc="$(run_in "$MDH" --uninstall)"; check "directory at marker uninstall: exit 0"
   && ok "directory at marker uninstall: everything kept" || bad "directory at marker uninstall: everything kept"
 
 # --- reviewer harness detection is independent of agents-created dirs ---------
-mkhome review-detect; RH="$NEWHOME"; run_in "$RH" >/dev/null   # creates all 3 harness dirs
+mkhome review-detect; RH="$NEWHOME"; run_in "$RH" >/dev/null   # creates all 4 harness dirs
 found="$(HOME="$RH" "$REVIEW" --print-harnesses 2>"$RH.review.err")"; rc=$?
 check "review --print-harnesses: exit 0" "$rc" 0
 check "review detection: agents-created dirs alone prove nothing" "$found" ""

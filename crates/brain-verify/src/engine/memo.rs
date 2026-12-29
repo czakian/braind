@@ -196,17 +196,18 @@ impl Entry {
         manifest: &VerifyManifest,
         neg: &NegativeMutationSpec,
         generated: &[String],
+        plan: Option<&super::imports::Plan>,
     ) -> bool {
         let Some(record) = self.read::<Rejection>() else {
             return false;
         };
-        if !manifest
+        let Some(idx) = manifest
             .lean_modules
             .iter()
-            .any(|m| m.name == record.module)
-        {
+            .position(|m| m.name == record.module)
+        else {
             return false;
-        }
+        };
         let expected = neg.expect_substring.as_deref();
         let Ok(Some((records, raw))) = evaluate_negative_module_step(
             &neg.name,
@@ -218,7 +219,9 @@ impl Entry {
         ) else {
             return false;
         };
-        expected.is_none_or(|s| check_negative_expectation(&records, &raw, s, &neg.name).is_ok())
+        plan.is_none_or(|p| p.validate(neg, idx, &records).is_ok())
+            && expected
+                .is_none_or(|s| check_negative_expectation(&records, &raw, s, &neg.name).is_ok())
     }
 
     pub fn translated_digest(&self) -> Option<String> {
@@ -292,11 +295,11 @@ mod tests {
             },
         };
         entry.store(&record).unwrap();
-        assert!(entry.matches(&manifest, neg, &[]));
-        assert!(!entry.matches(&manifest, neg, &["Proof".into()]));
+        assert!(entry.matches(&manifest, neg, &[], None));
+        assert!(!entry.matches(&manifest, neg, &["Proof".into()], None));
         let mut changed = neg.clone();
         changed.expect_substring = Some("another diagnostic".into());
-        assert!(!entry.matches(&manifest, &changed, &[]));
+        assert!(!entry.matches(&manifest, &changed, &[], None));
 
         let other = Memo::new(dir.path(), "policy-v2").unwrap();
         for different in [
@@ -306,7 +309,7 @@ mod tests {
         ] {
             assert_ne!(entry.path, different.path);
             fs::copy(&entry.path, &different.path).unwrap();
-            assert!(!different.matches(&manifest, neg, &[]));
+            assert!(!different.matches(&manifest, neg, &[], None));
         }
 
         // An unchanged mutation must still miss after any translation input
@@ -342,15 +345,15 @@ mod tests {
         ] {
             record.outcome.stdout = invalid;
             entry.store(&record).unwrap();
-            assert!(!entry.matches(&manifest, neg, &[]));
+            assert!(!entry.matches(&manifest, neg, &[], None));
         }
         record.outcome.stdout = original;
         record.outcome.timed_out = true;
         entry.store(&record).unwrap();
-        assert!(!entry.matches(&manifest, neg, &[]));
+        assert!(!entry.matches(&manifest, neg, &[], None));
         record.outcome.timed_out = false;
         record.outcome.stdout.push_str("\ninvalid diagnostic");
         entry.store(&record).unwrap();
-        assert!(!entry.matches(&manifest, neg, &[]));
+        assert!(!entry.matches(&manifest, neg, &[], None));
     }
 }

@@ -66,6 +66,110 @@ fn two_fn_repo() -> tempfile::TempDir {
     dir
 }
 
+// The selected theorem has no selected dependencies, lives outside the
+// proposition's module and imports a helper. Only the actual import graph
+// identifies both prerequisites and the independent sibling to defer.
+#[test]
+fn exact_control_uses_theorem_imports_and_still_rejects_survivors() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let repo = two_fn_repo();
+    let root = repo.path();
+    write_file(
+        &root.join("PairProof.lean"),
+        r#"import Pair
+open Aeneas Aeneas.Std
+abbrev a_prop : Prop := ∀ (x : U32), pair.fn_a x = Result.ok true ↔ x.val ≤ 10
+"#,
+    );
+    write_file(
+        &root.join("Sibling.lean"),
+        "import Pair\ntheorem unrelated : True := trivial\n",
+    );
+    write_file(&root.join("Helper.lean"), "import PairProof\n");
+    write_file(
+        &root.join("Owner.lean"),
+        r#"import Helper
+theorem a_thm : a_prop := by intro x; simp [pair.fn_a]
+open Lean in
+run_cmd Elab.Command.liftTermElabM do
+  for ax in ← collectAxioms `a_thm do
+    unless #[`propext, `Classical.choice, `Quot.sound].contains ax do
+      logError m!"unapproved axiom {ax} in a_thm"
+"#,
+    );
+    write_file(&root.join("Audit.lean"), "import Owner\nimport Sibling\n");
+    let manifest = r#"
+schema = "brain-verify/manifest@2"
+name = "scheduling"
+copy_sources = ["pair.rs", "PairProof.lean", "Sibling.lean", "Helper.lean", "Owner.lean", "Audit.lean"]
+proof_index_helper = true
+[rust_extract]
+entry = "pair.rs"
+edition = "2021"
+[[lean_modules]]
+name = "Pair"
+[[lean_modules]]
+name = "PairProof"
+[[lean_modules]]
+name = "Sibling"
+[[lean_modules]]
+name = "Helper"
+[[lean_modules]]
+name = "Owner"
+[audit]
+module = "Audit"
+expected_index = "index.json"
+[[obligations]]
+id = "named"
+obligation_kind = "rust_impl"
+target_symbol = "pair.fn_a"
+expected_prop_module = "PairProof"
+expected_prop_name = "a_prop"
+submitted_theorem = "a_thm"
+[[negatives]]
+name = "wrong-bound"
+file = "pair.rs"
+find = "x <= 10"
+replace = "x <= 9"
+expect_substring = "unapproved axiom sorryAx in a_thm"
+"#;
+    let path = root.join("verify.toml");
+    let coord = tempfile::tempdir().unwrap();
+    let config = trusted_cfg(root);
+    let local = brain_verify::LocalReplay {
+        config: &config,
+        config_path: &path,
+        coord: coord.path(),
+        jobs: None,
+        memoize: true,
+        refresh: false,
+    };
+    let run = || local.run(&path, root, &ReplayOptions::default(), false);
+    write_file(&path, manifest);
+    let (receipt, profile) = run().unwrap();
+    assert_eq!(receipt.negatives_passed, 1);
+    assert_eq!(profile.deferred_module_builds, 1);
+    assert!(profile.modules["Sibling"].positive_ms > 0);
+    assert_eq!(profile.modules["Sibling"].negative_runs.load(Relaxed), 0);
+    for module in ["Pair", "PairProof", "Helper", "Owner"] {
+        assert_eq!(profile.modules[module].negative_runs.load(Relaxed), 1);
+    }
+    let (again, warm) = run().unwrap();
+    assert_eq!(again.receipt_sha256, receipt.receipt_sha256);
+    assert_eq!(warm.diagnostic_hits, 1);
+    assert_eq!(warm.deferred_module_builds, 0);
+
+    // A mutation in the other function survives both the scheduled prefix
+    // and the full engine audit. Neither the plan nor prior evidence suffices.
+    write_file(
+        &path,
+        &manifest
+            .replace("x <= 10", "x < 20")
+            .replace("x <= 9", "x < 19"),
+    );
+    assert!(matches!(run(), Err(VerifyError::NegativeSurvived { .. })));
+}
+
 #[test]
 fn manifest_v2_rejects_all_six_binding_and_freshness_attacks() {
     let repo = two_fn_repo();

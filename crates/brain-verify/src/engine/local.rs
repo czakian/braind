@@ -27,6 +27,8 @@ pub struct ReplayProfile {
     pub refactor_hint: Option<String>,
     pub diagnostic_hits: usize,
     pub translation_hits: usize,
+    /// Earlier siblings bypassed by actual, validated exact rejections.
+    pub deferred_module_builds: usize,
     pub elapsed_ms: u64,
 }
 

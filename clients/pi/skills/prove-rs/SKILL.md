@@ -60,9 +60,14 @@ return `{profile, receipt}`. Read `profile.refactor_hint` when present,
 including on a cache hit. Only save or pass the inner `receipt` to
 `freshness`. Inspect `profile.modules` on a fresh replay
 for `review_split`, `negative_ms`, `negative_runs` and `negative_rejections`.
-Split independent families when an early rejection can save later compiles.
-Keep shared definitions small, failing helpers with their claims and
-composition proofs downstream. Extra imports cost time too.
+Profile slow declarations before splitting. Minimize imports, keep shared
+definitions small, failing helpers with their claims and composition proofs
+downstream. For Rust controls that already report an exact
+`unapproved axiom sorryAx in Namespace.theorem`, Braind builds the theorem's
+import closure first. An independent proof rejection is still required.
+Check `profile.deferred_module_builds` for earlier siblings avoided. A
+survivor still faces the remaining modules and audit. Selected theorem
+edges alone cannot justify skipping a proof.
 
 Declare handwritten files in `copy_sources`, order `[[lean_modules]]` by
 imports and bind each `expected_prop_module` to its defining file. Keep the

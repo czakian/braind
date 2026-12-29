@@ -45,7 +45,12 @@ Spec-driven Rust verification via standalone daemon-free `braind-prove-rs`
 10. Read `profile.refactor_hint` on both calls, including a cache hit.
     Review a handwritten module at 1,000 lines or 10 seconds of positive
     compile time. Use `--timings` to find high cumulative `negative_ms` and
-    frequent rejections. Split independent families where an early rejection
-    saves later compiles. Keep failing helpers beside their theorems, register
-    files and proposition origins, preserve all controls and the full audit,
-    and compare complete `--no-memoize` runs at the same worker limit.
+    frequent rejections. Profile slow declarations and minimize shared
+    imports. For Rust controls that expect the exact diagnostic
+    `unapproved axiom sorryAx in Namespace.theorem`, replay builds the
+    theorem's import closure first. Early credit still requires an
+    independent rejection in that theorem's module. Inspect
+    `profile.deferred_module_builds` for avoided builds. Keep failing
+    helpers beside their theorems, register files and proposition origins,
+    preserve all controls and the full audit, and compare complete
+    `--no-memoize` runs at the same worker limit.

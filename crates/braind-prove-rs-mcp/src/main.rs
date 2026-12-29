@@ -48,7 +48,8 @@ returns under harness assumptions only); \
 `verify.toml` + mutants in a disposable scratch dir, and returns `receipt.proof_evidence_refs` to cite \
 in `brains.learn`/`brains.relearn` (`evidence: [{type: \"proof\", ref: \"<manifest>#<Theorem>@<sha>\"}]`); \
 (7) Both `replay` and `check` return {profile, receipt}. Read profile.refactor_hint when present \
-and consider splitting costly proof families. Pass only receipt to `freshness`.\n\
+and consider splitting costly proof families. Keep imports narrow and check profile.deferred_module_builds \
+for earlier siblings avoided by exact theorem rejections. Pass only receipt to `freshness`.\n\
 (8) Prefer `check` for repeated local checks. It reuses complete \
 audited local evidence on a match and replays on a miss. Use replay with memoize=false for independent evidence.\n\n\
 Security & caveats: executing tools fail closed unless `repo_root` is under \

@@ -35,11 +35,11 @@ fn replay_repo_verification_manifest_end_to_end() {
     assert_eq!(receipt.schema, PROOF_RECEIPT_SCHEMA);
     assert_eq!(receipt.manifest_path, "verification/verify.toml");
     assert_eq!(receipt.verdict, "proved");
-    assert_eq!(receipt.claims.len(), 36);
-    assert_eq!(receipt.verified_obligations.len(), 36);
-    assert_eq!(receipt.negatives_declared, 17);
-    assert_eq!(receipt.negatives_checked, 17);
-    assert_eq!(receipt.negatives_passed, 17);
+    assert_eq!(receipt.claims.len(), 37);
+    assert_eq!(receipt.verified_obligations.len(), 37);
+    assert_eq!(receipt.negatives_declared, 18);
+    assert_eq!(receipt.negatives_checked, 18);
+    assert_eq!(receipt.negatives_passed, 18);
 
     for ax in &receipt.axioms_union {
         assert!(
@@ -70,6 +70,7 @@ fn replay_repo_verification_manifest_end_to_end() {
         "Verify.affirmativeShape",
         "Verify.classifyError",
         "Verify.acceptRecords",
+        "Verify.scheduledRejection",
         "Verify.processGate",
         "Verify.blindSpot",
         "Verify.baselineClean",

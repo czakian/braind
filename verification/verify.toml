@@ -34,7 +34,7 @@ copy_sources = [
 entry = "kernels.rs"
 edition = "2021"
 
-# Fold and classification reject eight controls before the decision proofs.
+# Fold and classification reject nine controls before the decision proofs.
 # Only two controls require the full scoring proof. The audit builds everything.
 [[lean_modules]]
 name = "Kernels"
@@ -317,6 +317,14 @@ expected_prop_name = "Verify.acceptRecordsProp"
 submitted_theorem = "Verify.acceptRecords"
 
 [[obligations]]
+id = "verify-scheduled-rejection"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.classify.scheduled_rejection"
+expected_prop_module = "ClassifyVerify"
+expected_prop_name = "Verify.scheduledRejectionProp"
+submitted_theorem = "Verify.scheduledRejection"
+
+[[obligations]]
 id = "verify-process-gate"
 obligation_kind = "rust_impl"
 target_symbol = "kernels.classify.process"
@@ -449,6 +457,12 @@ find = """if tier_a != tier_b {
 replace = """if tier_a != tier_b {
         return tier_a < tier_b;
     }"""
+
+[[negatives]]
+name = "scheduled-rejection-ignores-owner"
+file = "crates/brain-verify/src/classify_kernel.rs"
+find = "step >= module || (module == owner && exact)"
+replace = "step >= module || exact"
 
 [[negatives]]
 name = "integrity-match-returns-false"

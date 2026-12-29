@@ -159,6 +159,19 @@ theorem acceptRecords : acceptRecordsProp := by
   intro b hb
   cases b <;> cases missing <;> cases branch <;> simp_all [WP.spec_ok]
 
+abbrev scheduledRejectionProp : Prop :=
+  ∀ (pos idx owner : Usize) (matched : Bool),
+    classify.scheduled_rejection pos idx owner matched
+      ⦃ r => (r = true ↔ (pos.val < idx.val → idx = owner ∧ matched = true)) ⦄
+
+theorem scheduledRejection : scheduledRejectionProp := by
+  intro pos idx owner matched
+  unfold classify.scheduled_rejection
+  split
+  · simp [WP.spec_ok]
+    scalar_tac
+  · split <;> simp_all [WP.spec_ok]
+
 abbrev processGateProp : Prop :=
   ∀ clean success one : Bool,
     classify.process clean success one =

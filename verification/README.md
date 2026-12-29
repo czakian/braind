@@ -58,6 +58,11 @@ to prove the following properties.
   [acceptRecords](ClassifyVerify.lean) requires an independent rejection and
   pairs a missing Unit case with a rejected Boolean branch. The audit path
   has its own markers.
+- [scheduledRejection](ClassifyVerify.lean) checks an additional condition
+  for any module run ahead of its manifest position. The failing module
+  must own the requested theorem and the diagnostic must match exactly.
+  The theorem covers every machine index and match flag. Rust tests check
+  the import traversal, ownership lookup, diagnostic decoding and memo hits.
 - Missing modules, changed declarations, additions, removals, reordered
   declarations, and unexplained module changes each prevent a clean report.
 - The worker limit is exactly the minimum of requested jobs, host slots
@@ -201,17 +206,71 @@ for actual wall time, accounting for `phase_ms.slot_wait`. Cache hits have
 no invented timings. Only handwritten sources have a line count and can
 trigger `review_split`. These measurements never enter proof evidence.
 
-**Choose a boundary by failure behavior.** The positive run builds every
-manifest module and audits the complete result. Each Rust control starts
-with its own extraction. Lean builds modules in manifest order until the
-first rejection, which must pass the diagnostic checks for that control.
-For example, if the first of two independent families rejects 30 of 40
-controls, the second compiles only ten times instead of 40. If both families
-are needed for every control, extra imports and process starts can cost
-more than the split saves.
+### Choose a boundary by failure behavior
+
+Draw the imports for two controls that should fail in different files.
+If both paths still pass through the same expensive proof, move that proof
+downstream or separate the shared definitions it uses. A useful starting
+layout is a small base, sibling proof families, then composition and audit.
+For example, a binding check should import the base directly. It should
+need the witness proof only if it actually uses that proof.
+
+The positive replay compiles every module and audits every obligation.
+For a Rust control with an exact `expect_substring` of the form
+`unapproved axiom sorryAx in Namespace.theorem`, Braind looks up the
+submitted theorem's defining module and its transitive local imports in
+the positive Lean environment. This handles helpers absent from the
+selected theorem index and propositions defined in a different module.
+It compiles the fresh generated modules, required helpers and this family
+first. A moved module can stop the run only on an independently confirmed
+proof failure in the requested owner with the **entire** expected error
+record. An axiom report alone, an import failure or a timeout earns no
+credit. Keep the axiom check beside the proof that fails.
+
+If the family compiles, replay continues through deferred siblings and
+the engine audit unless it encounters a rejection first. Unmapped or
+generic expectations, Lean source mutations, changed generated module
+sets and unusable graphs retain manifest order. As with any early stop,
+there is no claim that unvisited siblings would have compiled against the
+mutant. Even a file outside the target's imports can depend on the changed
+generated definitions. Never load positive proof objects into a mutant.
+`profile.deferred_module_builds` counts earlier siblings bypassed by actual
+checked rejections in this run. A cache hit contributes zero.
+
+### Diagnose before splitting
+
+| Observation | Next check |
+|---|---|
+| A small file has high cumulative `negative_ms` | Look for a broad import shared by many families. Keep only common definitions in the base. |
+| One declaration dominates positive time | Temporarily enable `set_option profiler true` in a scratch copy, inspect the slow elaboration or tactic, then remove the option. Splitting the file preserves the cost of that declaration. |
+| Every family needs the same expensive lemmas | Compare with a single module. Each extra Lean process pays startup and import costs. |
+| The positive audit or generated module dominates | Measure it separately. Splitting handwritten proofs cannot remove extraction or the full positive audit. |
+
+[Lean compiles a source file as a unit](https://lean-lang.org/doc/reference/4.36.0/Source-Files-and-Modules/).
+For projects already using Mathlib, follow its [import guidance](https://mathlib.org/contribute/style.html)
+and try `#min_imports` and `#norm_imports` in a scratch copy.
+With [ImportGraph](https://github.com/leanprover-community/import-graph)
+installed, run `lake build` and `lake exe graph --to MyModule graph.html`
+to see which paths reach a family. Use the [Mathlib profiling guide](https://leanprover-community.github.io/extras/speedup.html)
+for slow declarations. These tools are optional for authoring. Keep the
+pinned Aeneas replay environment and reviewed inputs unchanged.
+[Lake traces](https://lean-lang.org/doc/reference/4.36.0/Build-Tools-and-Distribution/Lake/)
+track module inputs, including source, imports and plugins. A valid mutant
+also requires its own extraction, diagnostic checks and expected rejection.
+
+### Validate the new layout
+
+For example, the [CAD coverage kit](https://github.com/czakian/cad-mcp/tree/f3c34ada85a8042ca369bf26391686d1541f151b/verification/functional-coverage)
+has 46 controls. Walking the manifest from the start required 237 handwritten
+module builds across the controls. Building each named theorem's prerequisites
+first required 134. The coupled family ran 10 times instead of 28, and the
+witness family ran 18 times instead of 40. All 46 controls still compiled
+the generated kernel and the common base. Both schedules produced the same
+32-claim receipt, `ad6972d8934c`. This is why minimizing a shared import
+can be more valuable than splitting the longest file.
 
 In this repository, [FoldVerify](FoldVerify.lean) and
-[ClassifyVerify](ClassifyVerify.lean) cover eight controls between them.
+[ClassifyVerify](ClassifyVerify.lean) cover nine controls between them.
 [DecideVerify](DecideVerify.lean) keeps the quota, consensus, signal pooling,
 ordering and freshness proofs together. [TriageVerify](TriageVerify.lean)
 imports two shared cast lemmas from it and proves scoring and its bounds.
@@ -225,7 +284,8 @@ imports the entire graph.
    preserve the public namespace and the complete axiom check.
 2. List all handwritten files and the audit in `copy_sources`. Order
    `[[lean_modules]]` by dependencies with generated definitions first.
-   Between independent siblings, try the most rejections per second first.
+   For controls without an exact target, try siblings with the most
+   rejections per second first.
    Keep the audit in `[audit]`. Point each `expected_prop_module` at the
    actual defining module. Keep names, specs and the reviewed index stable.
    Follow [Lean's module and import rules](https://lean-lang.org/doc/reference/4.36.0/Source-Files-and-Modules/).
@@ -245,4 +305,4 @@ imports the entire graph.
 
 [Audit.lean](Audit.lean) reuses the client's [proof indexer](../clients/lean4/example/ProofIndex.lean). It requires theorem declarations and permits only `propext`, `Classical.choice` and `Quot.sound` in the transitive axiom set. Warnings fail the build. The driver compares the Lean version, statements, selected dependency edges and axioms to the reviewed [index](index.json). A changed index needs human review alongside the definitions and assumptions behind each name. The printed statements omit definition bodies and the selected edges omit some dependencies. Git versions all inputs together.
 
-Rerun the replay and test commands after changes to the kernels, adapters, ordering, normalization, skip policy, quota ceilings, triage scoring, signal pooling, obligation precedence, freshness checks or proof inputs. Review the surrounding Rust as well as the proofs. [verify.toml](verify.toml) declares the same closed input set for `brain-verify` (`brain-verify/manifest@2`, **36** claims) along with **17** automated negative-control mutants, each required to fail with an affirmative Lean proof rejection during replay. For manual negative controls on the earlier kernels in a disposable checkout, return the old position after a successful advance, omit the lookahead increment, or read column `i` instead of `j` in the inner score loop. Each change breaks its respective proof.
+Rerun the replay and test commands after changes to the kernels, adapters, ordering, normalization, skip policy, quota ceilings, triage scoring, signal pooling, obligation precedence, freshness checks or proof inputs. Review the surrounding Rust as well as the proofs. [verify.toml](verify.toml) declares the same closed input set for `brain-verify` (`brain-verify/manifest@2`, **37** claims) along with **18** automated negative-control mutants, each required to fail with an affirmative Lean proof rejection during replay. For manual negative controls on the earlier kernels in a disposable checkout, return the old position after a successful advance, omit the lookahead increment, or read column `i` instead of `j` in the inner score loop. Each change breaks its respective proof.

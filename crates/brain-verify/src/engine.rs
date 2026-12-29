@@ -36,6 +36,7 @@ use crate::prove_rs_config::ProveRsConfig;
 
 mod diagnostics;
 mod impact;
+mod imports;
 mod local;
 mod memo;
 mod workers;
@@ -1600,6 +1601,7 @@ fn run_engine_audit_driver(
     opts: &ReplayOptions,
     expected_bytes: &[u8],
     generated_lean_files: &[String],
+    collect_imports: bool,
 ) -> Result<CmdOutcome> {
     let expected_claims = parse_expected_index_ordered(expected_bytes)?;
     let mut thm_literals = Vec::with_capacity(expected_claims.len());
@@ -1788,6 +1790,9 @@ fn run_engine_audit_driver(
             ));
         }
     }
+    if collect_imports {
+        imports::emit(&mut driver, manifest, &thm_literals);
+    }
     driver.push_str(&format!(
         "  __BrainVerifyProofIndex.printProofIndex #[{}]\n",
         thm_literals.join(", ")
@@ -1818,7 +1823,7 @@ fn run_lean_and_audit(
     expected_index_bytes: Option<&[u8]>,
     generated_lean_files: &[String],
     profile: &mut ReplayProfile,
-) -> Result<Option<AuditResult>> {
+) -> Result<(Option<AuditResult>, Option<imports::Imports>)> {
     for module in &manifest.lean_modules {
         let start = Instant::now();
         require_success(
@@ -1855,6 +1860,7 @@ fn run_lean_and_audit(
         let expected = expected_index_bytes.ok_or_else(|| {
             VerifyError::AuditFailed("missing expected_index bytes during replay".into())
         })?;
+        let collect_imports = opts.run_negatives && imports::enabled(manifest);
         let out = require_success(
             run_engine_audit_driver(
                 manifest,
@@ -1863,13 +1869,19 @@ fn run_lean_and_audit(
                 opts,
                 expected,
                 generated_lean_files,
+                collect_imports,
             )?,
             "lean __brain_verify_audit",
         )?;
-        let parsed = audit_claims_and_compare(&out.stdout, audit, expected)?;
-        return Ok(Some(parsed));
+        let (index, imports) = if collect_imports {
+            imports::split(&out.stdout, &manifest.lean_modules)
+        } else {
+            (out.stdout.as_str(), None)
+        };
+        let parsed = audit_claims_and_compare(index, audit, expected)?;
+        return Ok((Some(parsed), imports));
     }
-    Ok(None)
+    Ok((None, None))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2629,7 +2641,7 @@ fn replay_profiled(
         None
     };
     profile.init_modules(&manifest, &snapshot, &generated_lean_files);
-    let audit_result = run_lean_and_audit(
+    let (audit_result, imports) = run_lean_and_audit(
         &manifest,
         &work_dir,
         &lp,
@@ -2760,6 +2772,8 @@ fn replay_profiled(
         });
         let hits = std::sync::atomic::AtomicUsize::new(0);
         let traces = std::sync::atomic::AtomicUsize::new(0);
+        let deferred = std::sync::atomic::AtomicUsize::new(0);
+        let generated = generated_lean_module_names(&generated_lean_files);
         workers::run(workers.as_ref(), negatives_checked, |index| {
             let neg = &manifest.negatives[index];
             let mut_build = tempfile::Builder::new()
@@ -2827,6 +2841,10 @@ fn replay_profiled(
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("rs"));
             let mut trace = None;
+            let mut plan = imports
+                .as_ref()
+                .filter(|_| is_rs)
+                .and_then(|g| g.plan(&manifest, &generated, neg));
             let mut_gen_files = if is_rs {
                 let extract = manifest
                     .rust_extract
@@ -2858,7 +2876,7 @@ fn replay_profiled(
                         key.invalidate()?;
                     } else if let Some(digest) = key.translated_digest() {
                         let entry = memo.entry(neg, Some(digest))?;
-                        if entry.matches(&manifest, neg, &generated_lean_module_names(&generated_lean_files)) {
+                        if entry.matches(&manifest, neg, &generated, plan.as_ref()) {
                             traces.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             return Ok(());
@@ -2882,6 +2900,9 @@ fn replay_profiled(
                 }
             })?;
             let mut_gen_mods = generated_lean_module_names(&mut_gen_files);
+            if generated != mut_gen_mods {
+                plan = None;
+            }
 
             // Record a digest only after scanning the actual output. If a mutant
             // changes the module set, we cannot reapply the generated-module
@@ -2895,7 +2916,7 @@ fn replay_profiled(
                 }
                 if refresh {
                     entry.invalidate()?;
-                } else if entry.matches(&manifest, neg, &mut_gen_mods) {
+                } else if entry.matches(&manifest, neg, &mut_gen_mods, plan.as_ref()) {
                     memo::publish_trace(pending_trace);
                     hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return Ok(());
@@ -2919,7 +2940,9 @@ fn replay_profiled(
                 }
             }
 
-            for module in &manifest.lean_modules {
+            for step in 0..manifest.lean_modules.len() {
+                let idx = plan.as_ref().map_or(step, |p| p.order[step]);
+                let module = &manifest.lean_modules[idx];
                 let start = Instant::now();
                 let out = run_lean_module(
                     &module.name,
@@ -2947,6 +2970,13 @@ fn replay_profiled(
                     neg.expect_substring.as_deref(),
                     Some(&manifest.obligations),
                 )? {
+                    if let Some(plan) = &plan {
+                        plan.validate(neg, idx, &output.0)?;
+                        deferred.fetch_add(
+                            idx.saturating_sub(step),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
                     caught_output = Some(output);
                     break;
                 }
@@ -2966,6 +2996,7 @@ fn replay_profiled(
                         opts,
                         expected,
                         &mut_gen_files,
+                        false,
                     )?;
                     if let Some(output) = classify_negative_lean_outcome(
                         &neg.name,
@@ -3024,6 +3055,7 @@ fn replay_profiled(
                 }),
             }
         })?;
+        profile.deferred_module_builds = deferred.into_inner();
         if memo.is_some() {
             profile.diagnostic_hits = hits.into_inner();
             profile.translation_hits = traces.into_inner();

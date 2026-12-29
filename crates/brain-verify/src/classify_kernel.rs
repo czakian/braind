@@ -122,6 +122,12 @@ pub fn accept_records(independent: &[bool], missing_unit: bool, rejected_branch:
     any(independent) && (!missing_unit || rejected_branch)
 }
 
+/// Additional gate on already-classified rejections. If the stable partition
+/// moved a module ahead of earlier siblings, require the exact named witness.
+pub fn scheduled_rejection(step: usize, module: usize, owner: usize, exact: bool) -> bool {
+    step >= module || (module == owner && exact)
+}
+
 /// The two outputs distinguish successful compilation from a candidate rejection.
 /// All other outcomes (including signal, timeout and incomplete output) fail closed.
 pub fn process(clean: bool, success: bool, exit_one: bool) -> (bool, bool) {

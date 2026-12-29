@@ -2,6 +2,8 @@
 //! Neither a linter nor a user-authored axiom report is a proof rejection.
 use crate::manifest::ObligationSpec;
 
+pub(super) const SORRY_REPORT: &str = "unapproved axiom sorryAx in ";
+
 #[derive(serde::Deserialize)]
 pub(super) struct Diagnostic {
     pub severity: String,
@@ -72,7 +74,7 @@ impl Diagnostic {
         self.kind == "[anonymous]"
             && self
                 .data
-                .strip_prefix("unapproved axiom sorryAx in ")
+                .strip_prefix(SORRY_REPORT)
                 .is_some_and(|name| obligations.iter().any(|ob| ob.submitted_theorem == name))
     }
 }

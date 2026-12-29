@@ -29,7 +29,7 @@ For standalone Lean 4 setup/verification without republishing the daemon, run
 Run `./install.sh --lean4 --verify-braind` to re-extract and check the
 [bus cursor, cross-partition search, ColBERT, budget, consensus, triage, and freshness proofs](verification/README.md)
 against the Rust in this checkout. `verification/verify.toml` declares the closed input set
-with **36 audited claims** and **17 negative-control mutants** (committed alongside the code
+with **37 audited claims** and **18 negative-control mutants** (committed alongside the code
 with `lean-toolchain`, handwritten `.lean`, and `index.json`; generated `.llbc`, Aeneas `.lean`,
 and `.olean` stay ephemeral).
 

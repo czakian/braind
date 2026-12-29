@@ -179,6 +179,18 @@ remember_pi_link() {
   PI_LINKS+=("$1")
 }
 
+# Validate the original marker bytes before collapsing legacy aliases.
+# Resolve only the parent. All managed links have the same final referent.
+normalize_pi_links() {
+  local prior=("${PI_LINKS[@]}") link id
+  PI_LINKS=()
+  for link in "${prior[@]}"; do
+    id="$(entry_identity "$link")" || die "cannot resolve the Pi destination $link"
+    case "$id" in *$'\n'*) die "Pi profile paths cannot contain newlines" ;; esac
+    remember_pi_link "$id"
+  done
+}
+
 MARKER_STATE=absent MARKER_DIGEST=
 read_marker() {  # sets MARKER_STATE=absent|valid|invalid (+ MARKER_DIGEST)
   MARKER_STATE=absent; MARKER_DIGEST=
@@ -231,7 +243,7 @@ link_points_to_stable() {  # the symlink CHAIN must reach the stable PATH
 }
 check_destination_collisions() {  # no two destinations may be one entry
   local dests=("$STABLE" "$MARKER" "$BACKUP") ids=() p i j id
-  for p in "${LINKS[@]}"; do dests+=("$p" "$p.bak-braind"); done
+  for p in "${LINKS[@]}" "$@"; do dests+=("$p" "$p.bak-braind"); done
   for p in "${dests[@]}"; do
     id="$(entry_identity "$p" 2>/dev/null)" \
       || die "cannot resolve the physical parent of $p; refusing before writing anything"
@@ -368,6 +380,7 @@ if [ "$UNINSTALL" = 1 ]; then
     say "keeping $STABLE and every harness link (no valid install record at $MARKER — not ours to remove)"
     exit 0
   fi
+  normalize_pi_links
   LINKS+=("${PI_LINKS[@]}")
   check_destination_collisions
   # The owned set and the stable file's fate are BOTH settled before
@@ -426,10 +439,12 @@ pi_parent="$(canon_path "$PI_AGENT_DIR_EFF")" || die "cannot resolve Pi profile 
 case "$pi_parent" in *$'\n'*) die "Pi profile paths cannot contain newlines" ;; esac
 pi_link="${pi_parent%/}/AGENTS.md"
 remember_pi_link "$pi_link"
+normalize_pi_links
+# Preflight every owned destination, but write only to the active one.
+check_destination_collisions "${PI_LINKS[@]}"
 LINKS+=("$pi_link")
 check_parent_chain "$STABLE_DIR"
 for path in "${LINKS[@]}"; do check_parent_chain "$(dirname "$path")"; done
-check_destination_collisions
 
 STABLE_STATE=absent   # absent | same | managed | unmanaged
 if [ -L "$STABLE" ]; then

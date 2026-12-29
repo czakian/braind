@@ -139,6 +139,37 @@ for upgrade in yes no; do
     && ok "pi legacy links removed" || bad "pi legacy links removed"
 done
 
+# The legacy marker names the lexical default. A symlinked directory and
+# its physical spelling still own one entry. Distinct links to the same
+# stable file remain separate entries.
+for format in legacy aliases; do
+  mkhome "pi-alias-$format"; RH="$NEWHOME"
+  mkdir -p "$RH/.pi" "$RH/physical"
+  ln -s "$RH/physical" "$RH/.pi/agent"
+  check "pi symlinked default install" "$(run_in "$RH")" 0
+  marker="$RH/.agents/.AGENTS.md.braind-agents"
+  printf '%s\n' "$SRC_DIGEST" >"$marker"
+  if [ "$format" = legacy ]; then
+    check "pi legacy symlink upgrade" "$(run_in "$RH")" 0
+    check "pi legacy records physical entry once" "$(grep -c '^pi-v1=' "$marker")" 1
+    check "pi legacy new distinct profile" "$(PI_CODING_AGENT_DIR="$RH/second" run_in "$RH")" 0
+    check "pi legacy two distinct entries" "$(grep -c '^pi-v1=' "$marker")" 2
+  else
+    printf 'pi-v1=%s/AGENTS.md\n' "$RH/.pi/agent" "$RH/physical" >>"$marker"
+  fi
+  check "pi $format symlink uninstall" "$(PI_CODING_AGENT_DIR="$RH/third" run_in "$RH" --uninstall)" 0
+  [ ! -L "$RH/physical/AGENTS.md" ] && [ ! -L "$RH/second/AGENTS.md" ] && [ ! -e "$marker" ] \
+    && ok "pi $format inventory retired" || bad "pi $format inventory retired"
+done
+
+# Refuse to commit an inventory conflicting with a fixed harness, even
+# when a different Pi profile is active.
+mkhome pi-stale-collision; RH="$NEWHOME"
+check "pi inventory original" "$(PI_CODING_AGENT_DIR="$RH/first" run_in "$RH")" 0
+rm "$RH/first/AGENTS.md"; rmdir "$RH/first"; ln -s "$RH/.codex" "$RH/first"
+check_ne "pi old profile aliases fixed harness" "$(PI_CODING_AGENT_DIR="$RH/next" run_in "$RH")" 0
+[ ! -e "$RH/next" ] && ok "pi refused before publishing" || bad "pi refused before publishing"
+
 mkhome pi-rollback; RH="$NEWHOME"
 check "pi first profile install" "$(PI_CODING_AGENT_DIR="$RH/first" run_in "$RH")" 0
 cp "$RH/.agents/.AGENTS.md.braind-agents" "$RH/inventory"

@@ -4,7 +4,7 @@
 #   ~/.claude/CLAUDE.md          (Muse + Claude Code)
 #   ~/.codex/AGENTS.md           (Codex)
 #   ~/.gemini/config/AGENTS.md   (agy)
-#   ~/.pi/agent/AGENTS.md        (pi)
+#   $PI_CODING_AGENT_DIR/AGENTS.md (pi, defaults to ~/.pi/agent)
 # Run by the root install.sh on every install run, or on its own. Idempotent.
 #
 #   clients/agents/install.sh [--replace] [--dry-run] [--source <file>]
@@ -151,7 +151,15 @@ STABLE_DIR="$HOME/.agents"
 STABLE="$STABLE_DIR/AGENTS.md"
 MARKER="$STABLE_DIR/.AGENTS.md.braind-agents"
 BACKUP="$STABLE.bak-braind"
-LINKS=("$HOME/.claude/CLAUDE.md" "$HOME/.codex/AGENTS.md" "$HOME/.gemini/config/AGENTS.md" "$HOME/.pi/agent/AGENTS.md")
+# Match Pi's getAgentDir for default, redirected and tilde paths.
+PI_AGENT_DIR_EFF="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+case "$PI_AGENT_DIR_EFF" in
+  '~') PI_AGENT_DIR_EFF="$HOME" ;;
+  '~/'*) PI_AGENT_DIR_EFF="$HOME/${PI_AGENT_DIR_EFF:2}" ;;
+  /*) ;;
+  *) PI_AGENT_DIR_EFF="$PWD/$PI_AGENT_DIR_EFF" ;;
+esac
+LINKS=("$HOME/.claude/CLAUDE.md" "$HOME/.codex/AGENTS.md" "$HOME/.gemini/config/AGENTS.md" "$PI_AGENT_DIR_EFF/AGENTS.md")
 
 MARKER_STATE=absent MARKER_DIGEST=
 read_marker() {  # sets MARKER_STATE=absent|valid|invalid (+ MARKER_DIGEST)

@@ -3,7 +3,7 @@
 # Lean 4 opt-out propagation, client-file conflict preservation, and
 # --client-only transport checks in install.sh. Never touches real HOME.
 set -uo pipefail
-unset BRAIND_HOME AGY_CONFIG_DIR AGY_SKILLS_DIR CODEX_HOME XDG_CONFIG_HOME BRAIND_GRPC_URL
+unset BRAIND_HOME AGY_CONFIG_DIR AGY_SKILLS_DIR CODEX_HOME XDG_CONFIG_HOME BRAIND_GRPC_URL PI_CODING_AGENT_DIR CARGO_TARGET_DIR
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$ROOT/.." && pwd)"

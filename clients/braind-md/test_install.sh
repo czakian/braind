@@ -10,7 +10,7 @@
 # this suite publishes anything live (owner gate item 14).
 #   clients/braind-md/test_install.sh
 set -uo pipefail
-unset BRAIND_HOME CODEX_HOME AGY_CONFIG_DIR AGY_SKILLS_DIR XDG_CONFIG_HOME BRAIND_GRPC_URL
+unset BRAIND_HOME CODEX_HOME AGY_CONFIG_DIR AGY_SKILLS_DIR XDG_CONFIG_HOME BRAIND_GRPC_URL PI_CODING_AGENT_DIR CARGO_TARGET_DIR
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$ROOT/../.." && pwd)"
@@ -223,10 +223,10 @@ exit 0
 EOF
 printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s"\nexit 1\n' "$CTL_LOG" >"$RSTUB/systemctl"
 printf '#!/bin/sh\nexit 0\n' >"$RSTUB/ss"
-for cli in claude codex agy; do
+for cli in claude codex agy pi; do
   printf '#!/bin/sh\nexit 0\n' >"$RSTUB/$cli"
 done
-chmod +x "$RSTUB/muse" "$RSTUB/cargo" "$RSTUB/systemctl" "$RSTUB/ss" "$RSTUB/claude" "$RSTUB/codex" "$RSTUB/agy"
+chmod +x "$RSTUB/muse" "$RSTUB/cargo" "$RSTUB/systemctl" "$RSTUB/ss" "$RSTUB/claude" "$RSTUB/codex" "$RSTUB/agy" "$RSTUB/pi"
 SENTINEL_CODEX="$SCRATCH/sentinel-codex"; mkdir -p "$SENTINEL_CODEX"
 printf '[mcp_servers.sentinel]\ncommand = "/keep/me"\n' >"$SENTINEL_CODEX/config.toml"
 sentinel_before="$(digest_of "$SENTINEL_CODEX/config.toml")"

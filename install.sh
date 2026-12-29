@@ -262,7 +262,14 @@ CODEX_HOME_EFF="${CODEX_HOME:-$HOME/.codex}"
 MUSE_CONFIG_DIR_EFF="${XDG_CONFIG_HOME:-$HOME/.config}/muse"
 MUSE_SETTINGS_EFF="$MUSE_CONFIG_DIR_EFF/settings.json"
 MUSE_SKILLS_DIR_EFF="$MUSE_CONFIG_DIR_EFF/skills"
+# Match Pi's getAgentDir for default, redirected and tilde paths.
 PI_AGENT_DIR_EFF="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+case "$PI_AGENT_DIR_EFF" in
+  '~') PI_AGENT_DIR_EFF="$HOME" ;;
+  '~/'*) PI_AGENT_DIR_EFF="$HOME/${PI_AGENT_DIR_EFF:2}" ;;
+  /*) ;;
+  *) PI_AGENT_DIR_EFF="$PWD/$PI_AGENT_DIR_EFF" ;;
+esac
 
 # The AGENTS/reviewer serialized section: flock the ~/.agents directory
 # descriptor itself (read-only, so acquiring it never truncates a file

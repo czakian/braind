@@ -197,7 +197,7 @@ if [ -z "$agent_check" ]; then ok "agent canonical rendering"; else fail "agent:
 
 # --- repo installer wiring ---
 wiring_missing=()
-grep -qF '.pi/agent/AGENTS.md' "$REPO/clients/agents/install.sh" || wiring_missing+=("agents LINKS lacks the pi symlink")
+grep -qF '$PI_AGENT_DIR_EFF/AGENTS.md' "$REPO/clients/agents/install.sh" || wiring_missing+=("agents LINKS lacks the pi symlink")
 grep -qF 'pi)' "$REPO/install.sh" || wiring_missing+=("root install.sh lacks a pi branch")
 grep -qF 'PI_AGENT_DIR_EFF' "$REPO/install.sh" || wiring_missing+=("root install.sh lacks PI_AGENT_DIR_EFF")
 grep -qF 'clients/pi/install.sh' "$REPO/install.sh" || wiring_missing+=("root install.sh never invokes clients/pi/install.sh")

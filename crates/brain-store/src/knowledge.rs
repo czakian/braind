@@ -29,6 +29,8 @@ use crate::error::{Result, StoreError};
 use crate::partition::{Edge, Partition, VersionMeta};
 use brain_core::BrainName;
 
+mod write_lookup;
+
 /// Knowledge format (stamped in the manifest): bump whenever the pushdown
 /// denorm changes shape (v2 = ancestor-expanded topics) or the meaning of
 /// what records store changes (v4 = `record` evidence and link targets
@@ -585,6 +587,7 @@ pub struct Knowledge {
     chunks: Table,
     state_index: Table,
     dim: usize,
+    write_lookup: tokio::sync::Mutex<write_lookup::Lookup>,
 }
 
 impl std::fmt::Debug for Knowledge {
@@ -629,6 +632,7 @@ impl Knowledge {
             chunks,
             state_index,
             dim,
+            write_lookup: Default::default(),
         })
     }
 
@@ -655,6 +659,11 @@ impl Knowledge {
     /// is never derived from the shadow cache). 0 if the entity is new.
     pub async fn max_rev(&self, entity_id: &str) -> Result<i64> {
         let pred = format!("entity_id = '{}'", safe_id(entity_id)?);
+        let lookup = self.write_lookup.lock().await;
+        if let Some(rev) = lookup.revision(self.records_version().await?, entity_id) {
+            return Ok(rev);
+        }
+        drop(lookup);
         let mut stream = self
             .records
             .query()
@@ -709,7 +718,9 @@ impl Knowledge {
             return Ok(());
         }
         let batch = records_batch(rows)?;
-        self.records.add(batch).execute().await?;
+        let mut lookup = self.write_lookup.lock().await;
+        let result = self.records.add(batch).execute().await?;
+        lookup.append(result.version, rows);
         Ok(())
     }
 
@@ -1396,10 +1407,39 @@ impl Knowledge {
             .await
     }
 
+    /// One narrow scan for the navigation links of a search page. Missing
+    /// versions have no chunks, including a version superseded during search.
+    pub async fn version_chunk_counts(
+        &self,
+        versions: &[String],
+    ) -> Result<std::collections::HashMap<String, usize>> {
+        let mut counts = std::collections::HashMap::new();
+        if versions.is_empty() {
+            return Ok(counts);
+        }
+        let mut rows = self
+            .chunks
+            .query()
+            .only_if(version_predicate(versions)?)
+            .select(Select::columns(&["version_id"]))
+            .execute()
+            .await?;
+        while let Some(batch) = rows.try_next().await.map_err(arrow_err)? {
+            let ids = column::<StringArray>(&batch, "version_id")?;
+            for i in 0..batch.num_rows() {
+                *counts.entry(ids.value(i).to_owned()).or_default() += 1;
+            }
+        }
+        Ok(counts)
+    }
+
     /// (entity_id, version_id) of every version carrying this exact title —
     /// the learn dup-gate resolves which of those are CURRENT via shadow.
     pub async fn find_by_title(&self, title: &str) -> Result<Vec<(String, String)>> {
         let pred = format!("title = '{}'", escape_literal(title)?);
+        if let Some(matches) = self.write_lookup.lock().await.find(self, title).await? {
+            return Ok(matches);
+        }
         let mut stream = self
             .records
             .query()
@@ -1423,11 +1463,7 @@ impl Knowledge {
         if version_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let ids: Vec<String> = version_ids
-            .iter()
-            .map(|v| Ok(format!("'{}'", safe_id(v)?)))
-            .collect::<Result<_>>()?;
-        let pred = format!("version_id IN ({})", ids.join(", "));
+        let pred = version_predicate(version_ids)?;
         let mut stream = self.records.query().only_if(pred).execute().await?;
         let mut out = Vec::new();
         while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
@@ -1435,6 +1471,14 @@ impl Knowledge {
         }
         Ok(out)
     }
+}
+
+fn version_predicate(ids: &[String]) -> Result<String> {
+    let ids = ids
+        .iter()
+        .map(|v| Ok(format!("'{}'", safe_id(v)?)))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(format!("version_id IN ({})", ids.join(", ")))
 }
 
 /// Decode `records` rows. The `query` column is optional here: it is the
@@ -1577,7 +1621,8 @@ async fn publish_inner(
         ));
     }
     // rev from the authoritative table — never the shadow cache.
-    record.rev = knowledge.max_rev(&record.entity_id).await? + 1;
+    record.rev = crate::revision_kernel::next_revision(knowledge.max_rev(&record.entity_id).await?)
+        .ok_or_else(|| StoreError::InvalidPublication("record revision exhausted".into()))?;
     // publish OWNS denormalization: every predicate-pushdown field on the
     // chunk rows is overwritten from the record, so a caller can never
     // desynchronize the search index from the published version. Topics
@@ -2019,6 +2064,72 @@ mod tests {
             p.lance_version().unwrap(),
             Some(k.records_version().await.unwrap())
         );
+    }
+
+    #[tokio::test]
+    async fn batch_navigation_counts_match_individual_counts_and_reject_invalid_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_p, k) = setup(&dir.path().join("b")).await;
+        k.append_chunks(&[
+            chunk("a", "v1", 0),
+            chunk("a", "v1", 1),
+            chunk("b", "v2", 0),
+        ])
+        .await
+        .unwrap();
+        let ids = ["v1", "v2", "missing", "v2"].map(str::to_owned);
+        let counts = k.version_chunk_counts(&ids).await.unwrap();
+        for id in ids {
+            assert_eq!(
+                counts.get(&id).copied().unwrap_or_default(),
+                k.version_chunk_count(&id).await.unwrap()
+            );
+        }
+        assert!(k.version_chunk_counts(&[]).await.unwrap().is_empty());
+        assert!(k.version_chunk_counts(&["bad'".into()]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn write_lookup_tracks_authoritative_commits_and_misses_on_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        assert!(k.find_by_title("can't").await.unwrap().is_empty());
+        let mut a = record("e", "v1", "can't");
+        a.rev = 3;
+        let mut b = record("e", "v2", "lower");
+        b.rev = 2;
+        k.append_records(&[a, b]).await.unwrap();
+        assert_eq!(k.max_rev("e").await.unwrap(), 3);
+        assert_eq!(
+            k.find_by_title("can't").await.unwrap(),
+            [("e".into(), "v1".into())]
+        );
+        assert!(k.find_by_title("bad\0title").await.is_err());
+        assert!(k.max_rev("e'").await.is_err());
+
+        // Simulate cancellation after a durable append but before updating
+        // the in-memory projection. A following commit must not mask the gap.
+        let mut high = record("e", "v3", "unseen");
+        high.rev = i64::MAX;
+        k.records
+            .add(records_batch(&[high]).unwrap())
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(k.max_rev("e").await.unwrap(), i64::MAX);
+        k.append_record(&record("x", "v4", "different"))
+            .await
+            .unwrap();
+        assert_eq!(
+            k.find_by_title("unseen").await.unwrap(),
+            [("e".into(), "v3".into())]
+        );
+        let err = publish(&p, &k, record("e", "v5", "no wrap"), vec![])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::InvalidPublication(_)));
+        assert!(p.pending_writes().unwrap().is_empty());
+        assert_eq!(k.record_count().await.unwrap(), 4);
     }
 
     #[tokio::test]

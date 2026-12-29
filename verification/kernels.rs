@@ -22,5 +22,7 @@ mod integrity;
 mod maxsim;
 #[path = "../crates/brain-search/src/think/page.rs"]
 mod page;
+#[path = "../crates/brain-store/src/revision_kernel.rs"]
+mod revision;
 #[path = "../crates/brain-verify/src/triage_kernel.rs"]
 mod triage;

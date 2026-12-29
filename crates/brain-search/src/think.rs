@@ -372,6 +372,16 @@ pub async fn think(
     let mut truncated = false;
     let mut next_offset = None;
 
+    // Bound speculative reads even when the caller requests a very large
+    // page. Later survivors and small pages still have the single-hit path.
+    let page: Vec<_> = ranked
+        .iter()
+        .skip(args.offset)
+        .take(n.min(16).min(budget.div_ceil(128)))
+        .map(|&i| (candidates[i].brain_idx, &candidates[i].found))
+        .collect();
+    crate::bridges::chunk::prepare_page(stores, &page).await?;
+
     for (rank, &i) in ranked.iter().enumerate().skip(args.offset) {
         if results.len() >= n {
             truncated = true;
@@ -851,9 +861,22 @@ async fn semantic_candidates(
         rows: args.rows.clone(),
     };
     let mut candidates: Vec<Candidate> = Vec::new();
-    for (brain_idx, store) in stores.iter().enumerate() {
-        for bridge in bridges() {
-            for found in bridge.find(store, &query_dense, &spec).await? {
+    // Poll independent source queries concurrently. Drain in the original
+    // order so equal distances and simultaneous failures break ties as before.
+    for (base, group) in stores.chunks(2).enumerate() {
+        let query = &query_dense;
+        let spec = &spec;
+        let searches = group.iter().enumerate().flat_map(|(offset, store)| {
+            bridges().into_iter().map(move |bridge| async move {
+                (
+                    base * 2 + offset,
+                    bridge,
+                    bridge.find(store, query, spec).await,
+                )
+            })
+        });
+        for (brain_idx, bridge, matches) in futures::future::join_all(searches).await {
+            for found in matches? {
                 candidates.push(Candidate {
                     brain_idx,
                     bridge,
@@ -886,10 +909,10 @@ async fn semantic_candidates(
             for bridge in bridges() {
                 for found in bridge.find_lexical(store, &args.query, &spec).await? {
                     sparse_count += 1;
-                    if let Some(existing) = candidates.iter_mut().find(|c| {
-                        c.brain_idx == brain_idx
-                            && c.found.pointer.to_string() == found.pointer.to_string()
-                    }) {
+                    if let Some(existing) = candidates
+                        .iter_mut()
+                        .find(|c| c.brain_idx == brain_idx && c.found.pointer == found.pointer)
+                    {
                         if existing.found.sparse.is_none() {
                             existing.found.sparse = found.sparse;
                         }
@@ -1223,6 +1246,42 @@ mod tests {
         }
         assert!(colbert_from_f16_bytes(&bytes, 3).is_err());
         assert!(colbert_from_f16_bytes(&bytes[..3], 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn prepared_hits_do_not_resurrect_a_superseded_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let e = HashEmbedder::new(DIM);
+        learn(&p, &k, &e, "a", "a1", "alpha", "alpha", &[], &[]).await;
+        learn(&p, &k, &e, "b", "b1", "bravo", "bravo", &[], &[]).await;
+        let stores = [store(&p, &k)];
+        let space = Space {
+            stores: &stores,
+            views: &AttachedViews(&stores),
+        };
+        let bridge = &crate::bridge::CHUNK_BRIDGE;
+        let hits = bridge
+            .find(
+                &stores[0],
+                &e.embed_query("alpha").await.unwrap(),
+                &SearchSpec {
+                    k: 2,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        let page: Vec<_> = hits.iter().map(|h| (0, h)).collect();
+        crate::bridges::chunk::prepare_page(&stores, &page)
+            .await
+            .unwrap();
+        learn(&p, &k, &e, "a", "a2", "new", "changed", &[], &[]).await;
+        for hit in &hits {
+            let result = bridge.assemble(&space, 0, hit, 0.0).await.unwrap();
+            assert_eq!(result.is_some(), hit.group == "b");
+        }
     }
 
     #[tokio::test]

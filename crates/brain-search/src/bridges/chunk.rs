@@ -26,6 +26,50 @@ const DEFAULT_FOLLOW_BUDGET: usize = 2048;
 
 pub struct ChunkBridge;
 
+/// A hit lives for one query only. A page can fetch its backfill in two
+/// Lance queries per partition, without retaining results across writes.
+struct Match {
+    hit: ChunkHit,
+    page: std::sync::OnceLock<(RecordRow, usize)>,
+}
+
+impl Match {
+    fn boxed(hit: ChunkHit) -> Box<Self> {
+        Box::new(Self {
+            hit,
+            page: Default::default(),
+        })
+    }
+}
+
+pub(crate) async fn prepare_page(
+    stores: &[AttachedBrain<'_>],
+    candidates: &[(usize, &Found)],
+) -> Result<()> {
+    let mut pages = std::collections::BTreeMap::<usize, Vec<&Match>>::new();
+    for &(i, found) in candidates {
+        if let Some(m) = found.detail.downcast_ref::<Match>() {
+            pages.entry(i).or_default().push(m);
+        }
+    }
+    for (i, page) in pages {
+        if page.len() < 2 {
+            continue;
+        }
+        let ids: Vec<_> = page.iter().map(|m| m.hit.version_id.clone()).collect();
+        let k = stores[i].knowledge;
+        let (records, counts) =
+            tokio::try_join!(k.fetch_records(&ids), k.version_chunk_counts(&ids))?;
+        for record in records {
+            if let Some(m) = page.iter().find(|m| m.hit.version_id == record.version_id) {
+                let total = counts.get(&record.version_id).copied().unwrap_or_default();
+                let _ = m.page.set((record, total));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub const VIEWS: &[&str] = &[
     "context", "section", "outline", "record", "evidence", "chain",
 ];
@@ -212,7 +256,7 @@ impl Bridge for ChunkBridge {
             ..spec.clone()
         };
         let mut out = Vec::new();
-        for hit in brain.knowledge.search_chunks(query_dense, &spec).await? {
+        for mut hit in brain.knowledge.search_chunks(query_dense, &spec).await? {
             // Residual shadow filter: only the crash window between a
             // records append and its chunk delete can put a stale or
             // tombstoned version here (§8).
@@ -229,12 +273,12 @@ impl Bridge for ChunkBridge {
                 distance: hit.distance,
                 matrix: hit
                     .colbert
-                    .clone()
+                    .take()
                     .map(|b| (b, hit.colbert_tokens.max(0) as usize)),
                 at: hit.created_at.clone(),
                 sparse: None,
                 group: hit.entity_id.clone(),
-                detail: Box::new(hit),
+                detail: Match::boxed(hit),
             });
         }
         Ok(out)
@@ -274,7 +318,7 @@ impl Bridge for ChunkBridge {
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         scored.truncate(spec.k.max(1));
         let mut out = Vec::new();
-        for (score, hit) in scored {
+        for (score, mut hit) in scored {
             match brain.partition.resolve(&hit.entity_id)? {
                 Some(s) if !s.tombstoned && s.current_version_id == hit.version_id => {}
                 _ => continue,
@@ -288,22 +332,23 @@ impl Bridge for ChunkBridge {
                 distance: hit.distance,
                 matrix: hit
                     .colbert
-                    .clone()
+                    .take()
                     .map(|b| (b, hit.colbert_tokens.max(0) as usize)),
                 at: hit.created_at.clone(),
                 sparse: Some(score),
                 group: hit.entity_id.clone(),
-                detail: Box::new(hit),
+                detail: Match::boxed(hit),
             });
         }
         Ok(out)
     }
 
     fn priors(&self, brain: &AttachedBrain<'_>, found: &Found) -> Result<(f32, f32)> {
-        let hit = found
+        let hit = &found
             .detail
-            .downcast_ref::<ChunkHit>()
-            .expect("corpus bridge detail is a ChunkHit");
+            .downcast_ref::<Match>()
+            .expect("corpus match")
+            .hit;
         Ok((hit.confidence, brain.partition.utility(&hit.entity_id)?))
     }
 
@@ -316,24 +361,36 @@ impl Bridge for ChunkBridge {
     ) -> Result<Option<Envelope>> {
         let stores = space.stores;
         let store = &stores[brain_idx];
-        let hit = found
-            .detail
-            .downcast_ref::<ChunkHit>()
-            .expect("corpus bridge detail is a ChunkHit");
-        let Some(record) = store
-            .knowledge
-            .fetch_records(std::slice::from_ref(&hit.version_id))
-            .await?
-            .into_iter()
-            .next()
-        else {
-            // Superseded between find and assemble: drop, don't fail.
-            return Ok(None);
+        let m = found.detail.downcast_ref::<Match>().expect("corpus match");
+        let hit = &m.hit;
+        let single;
+        let (record, total) = if let Some(pair) = m.page.get() {
+            pair
+        } else {
+            let (records, total) = tokio::try_join!(
+                store
+                    .knowledge
+                    .fetch_records(std::slice::from_ref(&hit.version_id)),
+                store.knowledge.version_chunk_count(&hit.version_id),
+            )?;
+            let Some(record) = records.into_iter().next() else {
+                return Ok(None);
+            };
+            single = (record, total);
+            &single
         };
+        // A version remains in append-only history after replacement. Check
+        // the live pointer again after the last asynchronous source read.
+        if !store
+            .partition
+            .resolve(&hit.entity_id)?
+            .is_some_and(|s| !s.tombstoned && s.current_version_id == hit.version_id)
+        {
+            return Ok(None);
+        }
         // Prev/next chunk addresses so a step needs no second lookup.
         let index = hit.chunk_index.max(0) as u32;
-        let mut leads = leads_for(stores, brain_idx, &record, Some(index))?;
-        let total = store.knowledge.version_chunk_count(&hit.version_id).await? as u32;
+        let mut leads = leads_for(stores, brain_idx, record, Some(index))?;
         // Exact single-chunk spans, never focus pointers: following a
         // lead must land on that chunk, not re-expand neighbors.
         if index > 0 {
@@ -348,7 +405,7 @@ impl Bridge for ChunkBridge {
                 note: String::new(),
             });
         }
-        if index + 1 < total {
+        if index as usize + 1 < *total {
             leads.push(Lead {
                 kind: "next",
                 target: Pointer::chunk(

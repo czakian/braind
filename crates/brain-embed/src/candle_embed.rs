@@ -329,6 +329,7 @@ impl BgeM3Inner {
 }
 
 pub struct BgeM3Embedder {
+    queries: crate::query_cache::QueryCache<Vec<f32>>,
     inner: Arc<BgeM3Inner>,
     id: ModelId,
 }
@@ -365,6 +366,7 @@ impl BgeM3Embedder {
                 device,
             }),
             id,
+            queries: Default::default(),
         })
     }
 }
@@ -397,10 +399,14 @@ impl Embedder for BgeM3Embedder {
         if text.trim().is_empty() {
             return Err(EmbedError::Backend("empty text".into()));
         }
-        let mut result = self.embed_docs(&[text.to_string()]).await?;
-        result
-            .pop()
-            .ok_or_else(|| EmbedError::Backend("empty result".into()))
+        self.queries
+            .get(text, async {
+                let mut result = self.embed_docs(&[text.to_string()]).await?;
+                result
+                    .pop()
+                    .ok_or_else(|| EmbedError::Backend("empty result".into()))
+            })
+            .await
     }
 }
 
@@ -563,6 +569,7 @@ impl ColbertInner {
 }
 
 pub struct ColbertEncoder {
+    queries: crate::query_cache::QueryCache<TokenMatrix>,
     inner: Arc<ColbertInner>,
     id: ModelId,
 }
@@ -628,6 +635,7 @@ impl ColbertEncoder {
                 doc_marker_id,
             }),
             id,
+            queries: Default::default(),
         })
     }
 }
@@ -657,15 +665,20 @@ impl LateInteractionEncoder for ColbertEncoder {
         if text.trim().is_empty() {
             return Err(EmbedError::Backend("empty text".into()));
         }
-        let inner = Arc::clone(&self.inner);
-        let text_owned = text.to_string();
-        let mut result =
-            tokio::task::spawn_blocking(move || inner.encode_batch_sync(&[text_owned], true))
+        self.queries
+            .get(text, async {
+                let inner = Arc::clone(&self.inner);
+                let text_owned = text.to_string();
+                let mut result = tokio::task::spawn_blocking(move || {
+                    inner.encode_batch_sync(&[text_owned], true)
+                })
                 .await
                 .map_err(|e| EmbedError::Backend(format!("spawn_blocking: {e}")))??;
-        result
-            .pop()
-            .ok_or_else(|| EmbedError::Backend("empty result".into()))
+                result
+                    .pop()
+                    .ok_or_else(|| EmbedError::Backend("empty result".into()))
+            })
+            .await
     }
 
     async fn encode_docs(&self, texts: &[String]) -> Result<Vec<TokenMatrix>> {

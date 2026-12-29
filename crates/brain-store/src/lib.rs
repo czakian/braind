@@ -14,6 +14,7 @@ pub mod knowledge;
 pub mod ledger;
 pub mod partition;
 pub mod registry;
+mod revision_kernel;
 pub mod schema;
 
 use std::path::{Path, PathBuf};

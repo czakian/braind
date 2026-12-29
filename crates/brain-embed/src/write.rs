@@ -24,6 +24,8 @@ pub async fn embed_texts(
     encoder: &dyn LateInteractionEncoder,
     texts: &[String],
 ) -> Vec<Embedded> {
+    // Both encoders share a device. Single-chunk benchmarks also favor
+    // sequential document inference, and it limits peak memory on batches.
     let dense: Vec<Option<Vec<f32>>> = match embedder.embed_docs(texts).await {
         Ok(d) if d.len() == texts.len() => d.into_iter().map(Some).collect(),
         Ok(d) => {
@@ -76,7 +78,7 @@ async fn per_text_dense(embedder: &dyn Embedder, texts: &[String]) -> Vec<Option
     let mut out = Vec::with_capacity(texts.len());
     for t in texts {
         match embedder.embed_docs(std::slice::from_ref(t)).await {
-            Ok(mut d) if !d.is_empty() => out.push(Some(d.remove(0))),
+            Ok(mut d) if d.len() == 1 => out.push(d.pop()),
             Ok(_) => out.push(None),
             Err(e) => {
                 tracing::warn!(error = %e, "text unembeddable; storing without dense");

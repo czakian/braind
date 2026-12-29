@@ -42,5 +42,7 @@ run_cmd Lean.Elab.Command.liftTermElabM do
     `Verify.processGate,
     `Verify.blindSpot,
     `Verify.baselineClean,
-    `Verify.workerLimit
+    `Verify.workerLimit,
+    `Verify.contiguousCommit,
+    `Verify.nextRevision
   ]

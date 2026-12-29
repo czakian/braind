@@ -135,4 +135,12 @@
   {"theorem": "Verify.workerLimit",
    "statement": "Verify.workerLimitProp",
    "directSelectedDependencies": [],
+   "axioms": ["propext", "Classical.choice", "Quot.sound"]},
+  {"theorem": "Verify.contiguousCommit",
+   "statement": "Verify.contiguousCommitProp",
+   "directSelectedDependencies": [],
+   "axioms": ["propext", "Classical.choice", "Quot.sound"]},
+  {"theorem": "Verify.nextRevision",
+   "statement": "Verify.nextRevisionProp",
+   "directSelectedDependencies": [],
    "axioms": ["propext", "Classical.choice", "Quot.sound"]}]}

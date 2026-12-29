@@ -109,7 +109,11 @@ fn verification_kernels_are_registered_for_extraction_and_audit() {
     let (manifest, _, _) =
         VerifyManifest::load(&root.join("verification/verify.toml"), &root).unwrap();
     let entry = std::fs::read_to_string(root.join("verification/kernels.rs")).unwrap();
-    for dir in ["crates/brain-verify/src", "crates/brain-decide/src"] {
+    for dir in [
+        "crates/brain-verify/src",
+        "crates/brain-decide/src",
+        "crates/brain-store/src",
+    ] {
         for file in std::fs::read_dir(root.join(dir)).unwrap() {
             let name = file.unwrap().file_name().into_string().unwrap();
             let Some(module) = name.strip_suffix("_kernel.rs") else {

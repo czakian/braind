@@ -184,6 +184,43 @@ theorem baselineClean : baselineCleanProp := by
   intro c a r m o b
   cases c <;> cases a <;> cases r <;> cases m <;> cases o <;> cases b <;> rfl
 
+abbrev contiguousCommitProp : Prop :=
+  ∀ prev next : U64,
+    revision.contiguous_commit prev next
+      ⦃ r => (r = true ↔ 0 < prev.val ∧ next.val = prev.val + 1) ⦄
+
+theorem contiguousCommit : contiguousCommitProp := by
+  intro prev next
+  unfold revision.contiguous_commit
+  split
+  · simp [WP.spec_ok]
+    scalar_tac
+  · split
+    · simp [WP.spec_ok]
+      scalar_tac
+    · step as ⟨delta, hdelta⟩
+      simp
+      scalar_tac
+
+abbrev nextRevisionProp : Prop :=
+  ∀ n : I64, revision.next_revision n
+    ⦃ r => match r with
+      | some v => 0 ≤ n.val ∧ v.val = n.val + 1
+      | none => n.val < 0 ∨ n.val = 9223372036854775807 ⦄
+
+theorem nextRevision : nextRevisionProp := by
+  intro n
+  unfold revision.next_revision
+  rw [show core.num.I64.MAX = 9223372036854775807#i64 from rfl]
+  split
+  · simp [WP.spec_ok]
+    scalar_tac
+  · split
+    · simp [WP.spec_ok]
+      scalar_tac
+    · step as ⟨v, hv⟩
+      scalar_tac
+
 abbrev workerLimitProp : Prop :=
   ∀ jobs slots controls : Usize,
     classify.worker_limit jobs slots controls

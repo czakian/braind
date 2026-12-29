@@ -10,6 +10,7 @@ copy_sources = [
   "crates/brain-embed/src/maxsim.rs",
   "crates/brain-search/src/think/page.rs",
   "crates/brain-store/src/bus/advance.rs",
+  "crates/brain-store/src/revision_kernel.rs",
   "crates/brain-verify/src/classify_kernel.rs",
   "crates/brain-verify/src/eq_kernel.rs",
   "crates/brain-verify/src/fold_kernel.rs",
@@ -341,6 +342,34 @@ target_symbol = "kernels.classify.worker_limit"
 expected_prop_module = "ClassifyVerify"
 expected_prop_name = "Verify.workerLimitProp"
 submitted_theorem = "Verify.workerLimit"
+
+[[obligations]]
+id = "store-contiguous-commit"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.revision.contiguous_commit"
+expected_prop_module = "ClassifyVerify"
+expected_prop_name = "Verify.contiguousCommitProp"
+submitted_theorem = "Verify.contiguousCommit"
+
+[[obligations]]
+id = "store-next-revision"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.revision.next_revision"
+expected_prop_module = "ClassifyVerify"
+expected_prop_name = "Verify.nextRevisionProp"
+submitted_theorem = "Verify.nextRevision"
+
+[[negatives]]
+name = "allow-unknown-previous-commit"
+file = "crates/brain-store/src/revision_kernel.rs"
+find = "previous == 0 || previous >= current"
+replace = "previous == 1 || previous >= current"
+
+[[negatives]]
+name = "reject-first-revision"
+file = "crates/brain-store/src/revision_kernel.rs"
+find = "highest < 0 || highest == i64::MAX"
+replace = "highest <= 0 || highest == i64::MAX"
 
 [[negatives]]
 name = "worker-limit-ignore-jobs"

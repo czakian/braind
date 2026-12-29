@@ -12,6 +12,7 @@ brain-core.workspace = true
 brain-embed.workspace = true
 brain-store.workspace = true
 chrono.workspace = true
+futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

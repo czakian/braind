@@ -108,7 +108,7 @@ impl Bridge for ViewBridge {
             ..spec.clone()
         };
         let mut out = Vec::new();
-        for hit in brain.knowledge.search_chunks(query_dense, &spec).await? {
+        for mut hit in brain.knowledge.search_chunks(query_dense, &spec).await? {
             // The same residual shadow filter as the corpus bridge.
             match brain.partition.resolve(&hit.entity_id)? {
                 Some(s) if !s.tombstoned && s.current_version_id == hit.version_id => {}
@@ -121,7 +121,7 @@ impl Bridge for ViewBridge {
                 distance: hit.distance,
                 matrix: hit
                     .colbert
-                    .clone()
+                    .take()
                     .map(|b| (b, hit.colbert_tokens.max(0) as usize)),
                 at: hit.created_at.clone(),
                 sparse: None,
@@ -161,6 +161,13 @@ impl Bridge for ViewBridge {
         else {
             return Ok(None);
         };
+        if !store
+            .partition
+            .resolve(&hit.entity_id)?
+            .is_some_and(|s| !s.tombstoned && s.current_version_id == hit.version_id)
+        {
+            return Ok(None);
+        }
         // Backfill: run the query now. A query that cannot run is reported
         // on the envelope, never a failed search — the descriptor still
         // says where the data lives.
@@ -299,7 +306,10 @@ impl Bridge for ViewBridge {
                 let mut out = CHUNK_BRIDGE
                     .follow(brain, views, pointer, Some(other), opts)
                     .await?;
-                if let Some(raw) = out.get("query").cloned().filter(|q| !q.is_null()) {
+                if let Some(raw) = out
+                    .get("query")
+                    .filter(|q| !q.is_null() && out["kind"] == VIEW_KIND)
+                {
                     if let Ok((_, shown)) = stored_query(Some(&raw.to_string()), &brain.canonical)
                         .and_then(|q| presented(&q, views))
                     {

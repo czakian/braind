@@ -11,6 +11,8 @@ use async_trait::async_trait;
 pub mod candle_embed;
 pub mod codec;
 pub mod hash_embed;
+#[cfg(any(test, feature = "candle"))]
+mod query_cache;
 pub mod write;
 
 /// Model identity stamped into partition manifests (§5.1): vectors from

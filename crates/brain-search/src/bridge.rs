@@ -222,6 +222,14 @@ pub async fn follow(
     view: Option<&str>,
     opts: &FollowOpts,
 ) -> Result<Value> {
+    // Both record kinds share these reads. The view bridge delegates them
+    // to the corpus bridge and translates a descriptor's query for display.
+    // No routing lookup (second full records scan) is needed.
+    if !matches!(pointer, Pointer::Row { .. })
+        && matches!(view, Some("record" | "evidence" | "chain"))
+    {
+        return VIEW_BRIDGE.follow(brain, views, pointer, view, opts).await;
+    }
     let kind = match pointer {
         Pointer::Record { entity, .. } | Pointer::Chunk { entity, .. } => {
             crate::bridges::chunk::current_kind(brain, entity).await?

@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,11 @@ use crate::manifest::{
     RustExtractSpec, VerifyManifest, PROOF_RECEIPT_SCHEMA, STANDARD_AXIOMS,
 };
 use crate::prove_rs_config::ProveRsConfig;
+
+mod diagnostics;
+mod memo;
+mod workers;
+pub use workers::ReplayWorkers;
 
 pub const DEFAULT_AENEAS_PIN: &str = "b89ab1e";
 pub const PROOF_INDEX_LEAN: &str =
@@ -234,7 +239,7 @@ struct RawProofClaim {
     direct_selected_dependencies: Vec<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CmdOutcome {
     pub success: bool,
     pub exit_code: i32,
@@ -1231,22 +1236,12 @@ pub fn check_llbc(path: &Path) -> Result<()> {
 /// Caches the backend suffix per canonical `backends/lean` directory so
 /// concurrent `replay_manifest` calls never contend on Lake's `.lake` lock.
 pub fn lean_path(data_dir: &Path, work_dir: &Path) -> Result<String> {
-    static LEAN_PATH_CACHE: OnceLock<Mutex<BTreeMap<PathBuf, String>>> = OnceLock::new();
-
     let backend = data_dir.join(DEFAULT_AENEAS_PIN).join("backends/lean");
     if !backend.is_dir() {
         return Err(VerifyError::Toolchain(format!(
             "Aeneas Lean backend directory missing: {}",
             backend.display()
         )));
-    }
-    let cache_key = fs::canonicalize(&backend).unwrap_or_else(|_| backend.clone());
-    let cache = LEAN_PATH_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let mut guard = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(base_lp) = guard.get(&cache_key) {
-        return Ok(format!("{}:{}", work_dir.display(), base_lp));
     }
     let args = vec![
         "env".to_string(),
@@ -1267,7 +1262,6 @@ pub fn lean_path(data_dir: &Path, work_dir: &Path) -> Result<String> {
         "lake env printenv LEAN_PATH",
     )?;
     let base_lp = out.stdout.trim().to_string();
-    guard.insert(cache_key, base_lp.clone());
     Ok(format!("{}:{}", work_dir.display(), base_lp))
 }
 
@@ -1413,7 +1407,9 @@ fn normalize_claims(raw_claims: Vec<RawProofClaim>) -> Vec<ClaimRecord> {
 /// rules. @5: conjunctive full-shape markers for every multi-part Lean
 /// diagnostic, engine/handwritten marker separation, per-record
 /// expectation matching (full-review H1+M2).
-const REPLAY_POLICY_VERSION: &str = "engine-driver@5";
+/// @6 recognizes secondary Lean diagnostics only alongside an independent
+/// proof rejection and binds sorryAx reports to declared theorems.
+const REPLAY_POLICY_VERSION: &str = "engine-driver@6";
 
 fn parse_expected_index_ordered(expected_bytes: &[u8]) -> Result<Vec<RawProofClaim>> {
     let expected_val: Value = serde_json::from_slice(expected_bytes).map_err(|e| {
@@ -1797,20 +1793,6 @@ fn run_lean_and_audit(
     expected_index_bytes: Option<&[u8]>,
     generated_lean_files: &[String],
 ) -> Result<Option<AuditResult>> {
-    if should_auto_compile_proof_index(manifest) {
-        require_success(
-            run_lean_module(
-                "ProofIndex",
-                true,
-                work_dir,
-                lean_path_val,
-                opts.timeout_secs,
-                opts.memory_mib,
-                false,
-            )?,
-            "lean ProofIndex",
-        )?;
-    }
     for module in &manifest.lean_modules {
         require_success(
             run_lean_module(
@@ -2057,7 +2039,7 @@ fn is_affirmative_proof_rejection(combined: &str, engine_path: bool) -> bool {
     // way.) Resource-exhaustion during `decide` still reports
     // "(deterministic) timeout" etc., which the inconclusive check
     // vetoes before this allowlist is consulted.
-    const STRUCTURED_MARKERS: [&[&str]; 9] = [
+    const STRUCTURED_MARKERS: [&[&str]; 10] = [
         // Genuine application-shape diagnostic: `Function expected at
         // <term> but this term has type <type>` (+ explanatory note).
         &["Function expected at", "but this term has type"],
@@ -2076,9 +2058,9 @@ fn is_affirmative_proof_rejection(combined: &str, engine_path: bool) -> bool {
         &["omega could not prove", "goal"],
         // Genuine bad-case diagnostic (capital I in Lean 4.36).
         &["Invalid alternative", "Expected"],
-        // Genuine elaborator definitional-equality failure (the
-        // `show`/`change` tactic shape is covered by the tactic-failed
-        // pattern below).
+        // Lean 4.36 puts the quoted tactic name *before* "tactic" for
+        // change, unlike the general "Tactic `name` failed" shape.
+        &["'change' tactic failed, pattern", "is not definitionally equal to target"],
         &["Not a definitional equality", "right-hand side"],
     ];
     if STRUCTURED_MARKERS
@@ -2152,7 +2134,7 @@ fn evaluate_negative_module_step(
     mut_gen_mods: &[String],
     out: CmdOutcome,
     expect_substring: Option<&str>,
-    json: bool,
+    json_obligations: Option<&[crate::manifest::ObligationSpec]>,
 ) -> Result<Option<(Vec<String>, String)>> {
     // Generated extraction modules and unchanged ProofIndex helper MUST
     // compile cleanly so negative-control credit requires handwritten
@@ -2168,8 +2150,8 @@ fn evaluate_negative_module_step(
         })?;
         return Ok(None);
     }
-    if json {
-        classify_negative_lean_json(neg_name, &format!("lean {module_name}"), &out)
+    if let Some(obligations) = json_obligations {
+        classify_negative_lean_json(neg_name, &format!("lean {module_name}"), &out, obligations)
     } else {
         classify_negative_lean_outcome(
             neg_name,
@@ -2218,17 +2200,9 @@ fn negative_outcome_gate(
     Ok(Some(format!("{}\n{}", out.stdout, out.stderr)))
 }
 
-/// Minimal `lean --json` diagnostic: only severity and message participate
-/// in classification; positions and kinds are ignored.
-#[derive(Debug, serde::Deserialize)]
-struct LeanJsonDiagnostic {
-    severity: String,
-    data: String,
-}
-
 /// Classify a failed `lean --json` handwritten-module step: parse the
-/// structured diagnostics and require EVERY error-severity message to be a
-/// recognized proof/typecheck rejection. Severity boundaries are
+/// structured diagnostics and require a genuine rejection. Every other
+/// error must be a recognized secondary diagnostic. Severity boundaries are
 /// authoritative, so `#eval`/information output can never join an error
 /// record regardless of ordering. Anything unparseable, any non-blank
 /// stderr (lean prints nothing there), and any zero-error failure are
@@ -2240,6 +2214,7 @@ fn classify_negative_lean_json(
     neg_name: &str,
     step: &str,
     out: &CmdOutcome,
+    obligations: &[crate::manifest::ObligationSpec],
 ) -> Result<Option<(Vec<String>, String)>> {
     let combined = match negative_outcome_gate(neg_name, step, out)? {
         None => return Ok(None),
@@ -2255,27 +2230,21 @@ fn classify_negative_lean_json(
         });
     }
     let mut errors: Vec<String> = Vec::new();
+    let mut independent_rejection = false;
     for line in out.stdout.lines() {
         if line.trim().is_empty() {
             continue;
         }
-        let diag: LeanJsonDiagnostic = serde_json::from_str(line).map_err(|e| {
+        let diag: diagnostics::Diagnostic = serde_json::from_str(line).map_err(|e| {
             VerifyError::NegativeMismatch {
                 name: neg_name.to_string(),
                 detail: format!("{step} emitted unparseable --json diagnostics (inconclusive): {e}"),
             }
         })?;
-        if diag.severity == "error" {
-            errors.push(diag.data);
+        if diag.severity != "error" {
+            continue;
         }
-    }
-    if errors.is_empty() {
-        return Err(VerifyError::NegativeMismatch {
-            name: neg_name.to_string(),
-            detail: format!("{step} exited 1 with no error diagnostic to classify:\n{combined}"),
-        });
-    }
-    for err in &errors {
+        let err = &diag.data;
         if is_inconclusive_lean_diagnostic(err) {
             return Err(VerifyError::NegativeMismatch {
                 name: neg_name.to_string(),
@@ -2284,7 +2253,12 @@ fn classify_negative_lean_json(
                 ),
             });
         }
-        if !is_affirmative_proof_rejection(err, false) {
+        if diag.unused_simp_argument() {
+            continue; // Never searchable as the expected rejection.
+        }
+        if is_affirmative_proof_rejection(err, false) {
+            independent_rejection = true;
+        } else if !diag.reports_declared_sorry(obligations) {
             return Err(VerifyError::NegativeMismatch {
                 name: neg_name.to_string(),
                 detail: format!(
@@ -2292,6 +2266,13 @@ fn classify_negative_lean_json(
                 ),
             });
         }
+        errors.push(diag.data);
+    }
+    if !independent_rejection {
+        return Err(VerifyError::NegativeMismatch {
+            name: neg_name.to_string(),
+            detail: format!("{step} exited 1 with no independent proof rejection:\n{combined}"),
+        });
     }
     Ok(Some((errors, combined)))
 }
@@ -2442,6 +2423,18 @@ pub fn replay_manifest(
     repo_root: &Path,
     opts: &ReplayOptions,
     cfg: &ProveRsConfig,
+) -> Result<VerificationReceipt> {
+    replay_manifest_with_workers(manifest_path, repo_root, opts, cfg, None)
+}
+
+/// Replay with bounded negative-control workers. Callers without a host
+/// slot retain the serial, uncached library behavior.
+pub fn replay_manifest_with_workers(
+    manifest_path: &Path,
+    repo_root: &Path,
+    opts: &ReplayOptions,
+    cfg: &ProveRsConfig,
+    workers: Option<ReplayWorkers<'_>>,
 ) -> Result<VerificationReceipt> {
     let canon_root = validate_trusted_repo_root(repo_root, cfg)?;
     if opts.timeout_secs == 0 {
@@ -2617,6 +2610,24 @@ pub fn replay_manifest(
 
     let extraction_snapshot_sha256 =
         compute_extraction_snapshot_sha256(&work_dir, &generated_lean_files)?;
+    // The embedded helper imports only Lean. Snapshot its output before any
+    // handwritten module runs, then give each mutant its own private copy.
+    // Explicit manifest modules (including user ProofIndex files) still run.
+    let helper = if should_auto_compile_proof_index(&manifest) {
+        require_success(
+            run_lean_module(
+                "ProofIndex", true, &work_dir, &lp, opts.timeout_secs, opts.memory_mib, false,
+            )?,
+            "lean ProofIndex",
+        )?;
+        if opts.run_negatives && !manifest.negatives.is_empty() {
+            Some(read_bounded_file(&work_dir.join("ProofIndex.olean"), MAX_ARTIFACT_BYTES)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let audit_result = run_lean_and_audit(
         &manifest,
         &work_dir,
@@ -2703,11 +2714,39 @@ pub fn replay_manifest(
     };
 
     let negatives_declared = manifest.negatives.len();
-    let mut negatives_checked = 0usize;
-    let mut negatives_passed = 0usize;
-    if opts.run_negatives {
-        for neg in &manifest.negatives {
-            negatives_checked += 1;
+    let negatives_checked = if opts.run_negatives { negatives_declared } else { 0 };
+    if negatives_checked != 0 {
+        // Resolve Lake's search path once per replay, never across MCP calls.
+        let backend = lp.strip_prefix(&format!("{}:", work_dir.display())).unwrap();
+        let refresh = workers.as_ref().is_some_and(|w| w.refresh);
+        let memo = workers.as_ref().filter(|w| w.memoize).and_then(|w| {
+            let Some(stamp) = memo::toolchain_stamp(&lean_bin, &work_dir, backend) else {
+                eprintln!("cannot fingerprint Lean libraries, running uncached");
+                return None;
+            };
+            memo::Memo::new(
+                w.slot.lock_path.parent().unwrap(),
+                (
+                    REPLAY_POLICY_VERSION,
+                    &canon_root,
+                    &snapshot.manifest_rel,
+                    &snapshot.manifest_sha256,
+                    &snapshot.source_shas,
+                    &extraction_snapshot_sha256,
+                    &proof_index_helper_sha256,
+                    (&lean_probe, stamp, build_sanitized_env(&[])),
+                    backend,
+                    DEFAULT_AENEAS_PIN,
+                    &charon_version,
+                    &aeneas_version,
+                    opts.memory_mib,
+                    opts.timeout_secs,
+                ),
+            ).map_err(|e| eprintln!("cannot open replay cache, running uncached: {e}")).ok()
+        });
+        let hits = std::sync::atomic::AtomicUsize::new(0);
+        workers::run(workers.as_ref(), negatives_checked, |index| {
+            let neg = &manifest.negatives[index];
             let mut_build = tempfile::Builder::new()
                 .prefix("brain-verify-neg-")
                 .tempdir_in(&parent)?;
@@ -2818,27 +2857,34 @@ pub fn replay_manifest(
             })?;
             let mut_gen_mods = generated_lean_module_names(&mut_gen_files);
 
-            let mut_lp = lean_path(&data_dir, &mut_work)?;
+            // Re-extract and scan even on a hit. Only the expensive Lean
+            // phase can be reused, and only for identical generated bytes.
+            let entry = if let Some(memo) = memo.as_ref().filter(|_| target != mut_work.join("lean-toolchain")) {
+                let digest = compute_extraction_snapshot_sha256(&mut_work, &mut_gen_files)?;
+                let entry = memo.entry(&neg.name, digest)?;
+                if refresh {
+                    entry.invalidate()?;
+                } else if entry.matches(&manifest, neg, &mut_gen_mods) {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(());
+                }
+                Some(entry)
+            } else {
+                None
+            };
+            let mut rejection = None;
+            let mut_lp = format!("{}:{backend}", mut_work.display());
             let mut caught_output: Option<(Vec<String>, String)> = None;
 
-            // Unchanged ProofIndex helper compilation failure is always an
-            // infrastructure failure, never a valid negative-control rejection.
-            if should_auto_compile_proof_index(&manifest) {
-                let out = run_lean_module(
-                    "ProofIndex",
-                    true,
-                    &mut_work,
-                    &mut_lp,
-                    opts.timeout_secs,
-                    opts.memory_mib,
-                    false,
-                )?;
-                require_success(out, "mutant ProofIndex helper").map_err(|e| {
-                    VerifyError::NegativeMismatch {
-                        name: neg.name.clone(),
-                        detail: format!("unchanged ProofIndex helper failed: {e}"),
-                    }
-                })?;
+            if let Some(bytes) = &helper {
+                if target == mut_work.join("lean-toolchain") {
+                    let out = run_lean_module(
+                        "ProofIndex", true, &mut_work, &mut_lp, opts.timeout_secs, opts.memory_mib, false,
+                    )?;
+                    require_success(out, "mutant ProofIndex helper")?;
+                } else {
+                    fs::write(mut_work.join("ProofIndex.olean"), bytes)?;
+                }
             }
 
             for module in &manifest.lean_modules {
@@ -2851,13 +2897,19 @@ pub fn replay_manifest(
                     opts.memory_mib,
                     true,
                 )?;
+                if entry.is_some() && !out.success {
+                    rejection = Some(memo::Rejection {
+                        module: module.name.clone(),
+                        outcome: out.clone(),
+                    });
+                }
                 if let Some(output) = evaluate_negative_module_step(
                     &neg.name,
                     &module.name,
                     &mut_gen_mods,
                     out,
                     neg.expect_substring.as_deref(),
-                    true,
+                    Some(&manifest.obligations),
                 )? {
                     caught_output = Some(output);
                     break;
@@ -2877,7 +2929,7 @@ pub fn replay_manifest(
                         &mut_lp,
                         opts,
                         expected,
-                        &generated_lean_files,
+                        &mut_gen_files,
                     )?;
                     if let Some(output) = classify_negative_lean_outcome(
                         &neg.name,
@@ -2921,15 +2973,21 @@ pub fn replay_manifest(
                             &neg.name,
                         )?;
                     }
-                    negatives_passed += 1;
+                    if let (Some(entry), Some(rejection)) = (entry, rejection) {
+                        if let Err(e) = entry.store(&rejection) {
+                            eprintln!("cannot save negative-control diagnostics: {e}");
+                        }
+                    }
+                    Ok(())
                 }
-                None => {
-                    return Err(VerifyError::NegativeSurvived {
-                        name: neg.name.clone(),
-                        file: neg.file.display().to_string(),
-                    });
-                }
+                None => Err(VerifyError::NegativeSurvived {
+                    name: neg.name.clone(),
+                    file: neg.file.display().to_string(),
+                }),
             }
+        })?;
+        if memo.is_some() {
+            eprintln!("reused {}/{} negative-control diagnostics", hits.into_inner(), negatives_checked);
         }
     }
 
@@ -3035,7 +3093,7 @@ pub fn replay_manifest(
         axioms_union,
         negatives_declared,
         negatives_checked,
-        negatives_passed,
+        negatives_passed: negatives_checked,
         comparator: comparator_report,
         verdict: verdict.to_string(),
         receipt_sha256: String::new(),
@@ -3676,7 +3734,7 @@ mod tests {
         assert!(classify_negative_lean_outcome("m", "lean M", &mk(true, 0, false, false, false, ""), None)
             .unwrap()
             .is_none());
-        assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 1, false, false, false, "M.lean:3:2: error: unsolved goals\n  \u{22a2} True"), None)
+        assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 1, false, false, false, "M.lean:3:2: error: unsolved goals\n  ⊢ True"), None)
             .unwrap()
             .is_some());
         assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 1, false, false, false, "M.lean:3:2: error: Type mismatch\n  Nat\nhas type\n  Type\nbut is expected to have type\n  String"), None)
@@ -3728,7 +3786,7 @@ mod tests {
         assert!(classify_negative_lean_outcome(
             "m",
             "lean M",
-            &mk(false, 1, false, false, false, "M.lean:1:1: error: unsolved goals\n  \u{22a2} True\nM.lean:5:1: error: Type mismatch\n  Nat\nhas type\n  Nat\nbut is expected to have type\n  String\n"),
+            &mk(false, 1, false, false, false, "M.lean:1:1: error: unsolved goals\n  ⊢ True\nM.lean:5:1: error: Type mismatch\n  Nat\nhas type\n  Nat\nbut is expected to have type\n  String\n"),
             None
         )
         .unwrap()
@@ -3886,7 +3944,7 @@ mod tests {
             &mut_gen_mods,
             mk_err(),
             None,
-            false,
+            None,
         )
         .unwrap_err();
         assert!(matches!(err, VerifyError::NegativeMismatch { .. }), "{err:?}");
@@ -3897,7 +3955,7 @@ mod tests {
             &mut_gen_mods,
             mk_err(),
             None,
-            false,
+            None,
         )
         .unwrap();
         assert!(ok.is_some());
@@ -3921,13 +3979,13 @@ mod tests {
         };
         // Trailing information after a parser-only failure: inconclusive.
         let trailing = "{\"caption\":\"\",\"data\":\"unexpected character\",\"endPos\":null,\"fileName\":\"j7.lean\",\"isSilent\":false,\"keepFullRange\":true,\"kind\":\"[anonymous]\",\"pos\":{\"column\":11,\"line\":3},\"severity\":\"error\"}\n{\"caption\":\"\",\"data\":\"\\\"Function expected\\\"\",\"endPos\":{\"column\":5,\"line\":4},\"fileName\":\"j7.lean\",\"isSilent\":false,\"keepFullRange\":false,\"kind\":\"[anonymous]\",\"pos\":{\"column\":0,\"line\":4},\"severity\":\"information\"}\n";
-        assert!(classify_negative_lean_json("m", "lean M", &mk(trailing)).is_err());
+        assert!(classify_negative_lean_json("m", "lean M", &mk(trailing), &[]).is_err());
         // Leading information before a parser-only failure: inconclusive.
         let leading = "{\"severity\":\"information\",\"data\":\"\\\"Function expected\\\"\"}\n{\"severity\":\"error\",\"data\":\"unexpected character\"}\n";
-        assert!(classify_negative_lean_json("m", "lean M", &mk(leading)).is_err());
+        assert!(classify_negative_lean_json("m", "lean M", &mk(leading), &[]).is_err());
         // Genuine decide refutation: credit.
         let decide = "{\"caption\":\"\",\"data\":\"Tactic `decide` proved that the proposition\\n  0 = 1\\nis false\",\"endPos\":{\"column\":30,\"line\":1},\"fileName\":\"j1.lean\",\"isSilent\":false,\"keepFullRange\":false,\"kind\":\"[anonymous]\",\"pos\":{\"column\":24,\"line\":1},\"severity\":\"error\"}\n";
-        assert!(classify_negative_lean_json("m", "lean M", &mk(decide))
+        assert!(classify_negative_lean_json("m", "lean M", &mk(decide), &[])
             .unwrap()
             .is_some());
         // Multiple recognized proof errors: credit.
@@ -3936,31 +3994,31 @@ mod tests {
             serde_json::json!({"severity": "error", "data": "unsolved goals\ncase left\n\u{22a2} True"}),
             serde_json::json!({"severity": "error", "data": "Type mismatch\n \"s\"\nhas type\n String\nbut is expected to have type\n Nat"}),
         );
-        assert!(classify_negative_lean_json("m", "lean M", &mk(&multi))
+        assert!(classify_negative_lean_json("m", "lean M", &mk(&multi), &[])
             .unwrap()
             .is_some());
         // Sorry-as-error renders with backticks in `--json`: credit.
         let sorry = "{\"severity\":\"error\",\"data\":\"declaration uses `sorry`\"}\n";
-        assert!(classify_negative_lean_json("m", "lean M", &mk(sorry))
+        assert!(classify_negative_lean_json("m", "lean M", &mk(sorry), &[])
             .unwrap()
             .is_some());
         // Unparseable diagnostics: inconclusive, never credit.
-        assert!(classify_negative_lean_json("m", "lean M", &mk("not json\n")).is_err());
+        assert!(classify_negative_lean_json("m", "lean M", &mk("not json\n"), &[]).is_err());
         // Unstructured stderr alongside diagnostics: inconclusive.
         let mut noisy = mk(&multi);
         noisy.stderr = "elan: toolchain error\n".into();
-        assert!(classify_negative_lean_json("m", "lean M", &noisy).is_err());
+        assert!(classify_negative_lean_json("m", "lean M", &noisy, &[]).is_err());
         // Exit 1 with no error diagnostic: inconclusive.
         let no_errors = "{\"severity\":\"information\",\"data\":\"42\"}\n";
-        assert!(classify_negative_lean_json("m", "lean M", &mk(no_errors)).is_err());
+        assert!(classify_negative_lean_json("m", "lean M", &mk(no_errors), &[]).is_err());
         // Verbatim `IO.userError "Function expected"` exception (review
         // turn 4): severity error, but the bare phrase without the
         // application shape is not a proof rejection.
         let userex = "{\"caption\":\"\",\"data\":\"Function expected\",\"endPos\":{\"column\":5,\"line\":3},\"fileName\":\"/tmp/j8.lean\",\"isSilent\":false,\"keepFullRange\":false,\"kind\":\"[anonymous]\",\"pos\":{\"column\":0,\"line\":3},\"severity\":\"error\"}\n";
-        assert!(classify_negative_lean_json("m", "lean M", &mk(userex)).is_err());
+        assert!(classify_negative_lean_json("m", "lean M", &mk(userex), &[]).is_err());
         // Credit returns decoded messages as separate records for
         // expectation matching.
-        let (search, raw) = classify_negative_lean_json("m", "lean M", &mk(&multi))
+        let (search, raw) = classify_negative_lean_json("m", "lean M", &mk(&multi), &[])
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -4039,6 +4097,7 @@ mod tests {
             "no goals to be solved",
             "invalid alternative",
             "is not definitionally equal",
+            "'change' tactic failed, pattern",
             "(kernel)",
         ] {
             assert!(
@@ -4068,6 +4127,7 @@ mod tests {
             "omega could not prove the goal:\nNo usable constraints found",
             "Invalid alternative name `bogus`: Expected `zero` or `succ`",
             "Not a definitional equality: the left-hand side\n  1\nis not definitionally equal to the right-hand side\n  2",
+            "'change' tactic failed, pattern\n  ↑remTpm < ↑reqTokens\nis not definitionally equal to target\n  reqTokens ≥ remTpm",
         ] {
             assert!(
                 is_affirmative_proof_rejection(full, false),

@@ -168,6 +168,14 @@ root), cite the resulting `proof_evidence_refs` as `EvidenceType::Proof`
 (`<rel-manifest.toml>#<Theorem>@<hex>`, ≥ 6 hex digits) in `learn`/`relearn`,
 and re-check drift with `braind-prove-rs.freshness` (`repo_root`, `receipt`)
 (or standalone `braind verify freshness --receipt <file.json|->`).
+
+Replay uses idle host slots for independent mutants and reuses matching
+negative diagnostics by default. Limit parallelism with `--jobs 2`, rebuild
+cached checks with `--refresh`, or run independently with `--no-memoize`.
+The standalone MCP replay tool exposes `jobs`, `refresh`, and `memoize`.
+See [parallel replay and local caching](verification/README.md#parallel-replay-and-local-caching)
+for resource limits and cache assumptions.
+
 Note the daemon vs standalone CLI boundary: `[grpc] allow_remote = true` refusal
 on `status`/`replay`/`freshness` and opt-in `brain`/`key` cataloguing into the
 `verifications` collection apply to daemon (`brains.verify`) calls; the

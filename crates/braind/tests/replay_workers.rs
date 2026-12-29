@@ -1,0 +1,120 @@
+use std::fs;
+use std::process::Command;
+
+const MANIFEST: &str = r#"schema = "brain-verify/manifest@2"
+name = "worker-test"
+copy_sources = ["Check.lean"]
+
+[[lean_modules]]
+name = "Check"
+
+[[negatives]]
+name = "first"
+file = "Check.lean"
+find = "ok 5"
+replace = "ok 10"
+expect_substring = "is false"
+
+[[negatives]]
+name = "second"
+file = "Check.lean"
+find = "ok 7"
+replace = "ok 11"
+expect_substring = "is false"
+"#;
+
+#[test]
+fn replay_parallel_and_memoized_are_identical_and_invalidate_on_drift() {
+    let home = tempfile::tempdir().unwrap();
+    let coord = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    fs::write(
+        home.path().join("prove-rs.toml"),
+        format!("trusted_repo_roots = [{:?}]\n", repo.path()),
+    )
+    .unwrap();
+    fs::write(
+        coord.path().join("coord.toml"),
+        "max_concurrent_replays = 2\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("lean-toolchain"),
+        "leanprover/lean4:v4.36.0\n",
+    )
+    .unwrap();
+    let path = repo.path().join("verify.toml");
+    fs::write(&path, MANIFEST).unwrap();
+    let proof = "abbrev ok (n : Nat) : Prop := n < 10\ntheorem a : ok 5 := by decide\ntheorem b : ok 7 := by decide\n";
+    fs::write(repo.path().join("Check.lean"), proof).unwrap();
+
+    let run = |args: &[&str], success: bool| {
+        let out = Command::new(env!("CARGO_BIN_EXE_braind"))
+            .env("BRAIND_HOME", home.path())
+            .env("BRAIND_COORD_DIR", coord.path())
+            .current_dir(repo.path())
+            .args(["verify", "replay", "verify.toml"])
+            .args(args)
+            .output()
+            .unwrap();
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.success(), success, "{args:?}: {log}");
+        (out.stdout, log)
+    };
+    assert!(run(&["--jobs", "0"], false).1.contains("positive integer"));
+    let serial = run(&["--jobs", "1", "--no-memoize"], true).0;
+    let cache = coord.path().join("negative-cache-v1");
+    assert!(!cache.exists());
+    let (cold, log) = run(&["--jobs", "2"], true);
+    assert_eq!(cold, serial);
+    assert!(log.contains("reused 0/2"), "{log}");
+    let (warm, log) = run(&[], true);
+    assert_eq!(warm, serial);
+    assert!(log.contains("reused 2/2"), "{log}");
+    let (rebuilt, log) = run(&["--refresh"], true);
+    assert_eq!(rebuilt, serial);
+    assert!(log.contains("reused 0/2"), "{log}");
+    let (bypass, log) = run(&["--no-memoize"], true);
+    assert_eq!(bypass, serial);
+    assert!(!log.contains("reused"));
+    assert!(run(&["--no-memoize", "--refresh"], false)
+        .1
+        .contains("conflicts"));
+    let file = fs::read_dir(&cache)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(file, "broken").unwrap();
+    let (repaired, log) = run(&[], true);
+    assert_eq!(repaired, serial);
+    assert!(log.contains("reused 1/2"), "{log}");
+
+    let (skipped, log) = run(&["--no-negatives"], true);
+    assert!(!log.contains("reused"));
+    let receipt: brain_verify::VerificationReceipt = serde_json::from_slice(&skipped).unwrap();
+    assert_eq!(
+        (
+            receipt.negatives_declared,
+            receipt.negatives_checked,
+            receipt.negatives_passed
+        ),
+        (2, 0, 0)
+    );
+
+    fs::write(&path, MANIFEST.replace("is false", "wrong diagnostic")).unwrap();
+    let (_, log) = run(&[], false);
+    assert!(
+        log.contains("first") && log.contains("wrong diagnostic"),
+        "{log}"
+    );
+    fs::write(&path, MANIFEST).unwrap();
+    fs::write(
+        repo.path().join("Check.lean"),
+        proof.replace("n < 10", "n < 11"),
+    )
+    .unwrap();
+    let (_, log) = run(&[], false);
+    assert!(log.contains("first") && log.contains("survived"), "{log}");
+}

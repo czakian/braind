@@ -1,0 +1,93 @@
+//! Secondary Lean 4.36 messages seen after failed proof elaboration.
+//! Neither a linter nor a user-authored axiom report is a proof rejection.
+use crate::manifest::ObligationSpec;
+
+#[derive(serde::Deserialize)]
+pub(super) struct Diagnostic {
+    pub severity: String,
+    pub data: String,
+    #[serde(default)]
+    kind: String,
+}
+
+impl Diagnostic {
+    pub fn unused_simp_argument(&self) -> bool {
+        self.kind == "linter.unusedSimpArgs"
+            && self.data.starts_with("This simp argument is unused:\n")
+            && self
+                .data
+                .contains("Hint: Omit it from the simp argument list.")
+            && self.data.trim_end().ends_with(
+                "Note: This linter can be disabled with `set_option linter.unusedSimpArgs false`",
+            )
+    }
+
+    /// Coverage proofs report the affected theorems with collectAxioms after
+    /// an earlier error caused Lean to insert sorryAx. Match the entire name.
+    pub fn reports_declared_sorry(&self, obligations: &[ObligationSpec]) -> bool {
+        self.kind == "[anonymous]"
+            && self
+                .data
+                .strip_prefix("unapproved axiom sorryAx in ")
+                .is_some_and(|name| obligations.iter().any(|ob| ob.submitted_theorem == name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{classify_negative_lean_json, CmdOutcome};
+    use crate::manifest::ObligationSpec;
+    use serde_json::json;
+
+    #[test]
+    fn secondary_errors_need_independent_rejection_and_exact_origin() {
+        let ob: ObligationSpec = toml::from_str(
+            r#"
+            id = "check"
+            obligation_kind = "rust_impl"
+            target_symbol = "kernels.check"
+            expected_prop_module = "CoverageProof"
+            expected_prop_name = "CoverageProof.exactProp"
+            submitted_theorem = "CoverageProof.exact"
+        "#,
+        )
+        .unwrap();
+        let error = |kind: &str, data: &str| {
+            json!({"severity":"error","kind":kind,"data":data}).to_string()
+        };
+        let primary = error("[anonymous]", "unsolved goals\n⊢ False");
+        let report = "unapproved axiom sorryAx in CoverageProof.exact";
+        let sorry = error("[anonymous]", report);
+        let message = "This simp argument is unused:\n  h\n\nHint: Omit it from the simp argument list.\n\nNote: This linter can be disabled with `set_option linter.unusedSimpArgs false`";
+        let linter = error("linter.unusedSimpArgs", message);
+        let check = |records: &[&str]| {
+            let out = CmdOutcome {
+                success: false,
+                exit_code: 1,
+                timed_out: false,
+                killed_by_signal: false,
+                stdout: records.join("\n"),
+                stderr: String::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                pipes_open: false,
+            };
+            classify_negative_lean_json("m", "lean CoverageProof", &out, std::slice::from_ref(&ob))
+        };
+        let (records, _) = check(&[&sorry, &linter, &primary]).unwrap().unwrap();
+        assert_eq!(records, [report, "unsolved goals\n⊢ False"]);
+        assert!(check(&[&linter, &sorry]).is_err());
+        assert!(check(&[&linter]).is_err());
+        assert!(check(&[&sorry]).is_err());
+        for other in [
+            error("[anonymous]", &format!("{report}_other")),
+            error("other", report),
+            error("[anonymous]", message),
+            error("linter.unusedSimpArgs", "unused"),
+            error("[anonymous]", "out of memory"),
+            error("[anonymous]", "unknown identifier"),
+        ] {
+            assert!(check(&[&primary, &other]).is_err(), "{other}");
+        }
+    }
+}

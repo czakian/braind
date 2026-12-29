@@ -16,10 +16,10 @@ use brain_decide::{
 };
 use brain_verify::{
     check_receipt_freshness_on_disk, discover_kani_harnesses_checked, execute_trusted_repo_tool,
-    replay_manifest, resolve_contained_cargo_package, resolve_user_tool, toolchain_status,
+    replay_manifest_with_workers, resolve_contained_cargo_package, resolve_user_tool, toolchain_status,
     triage_v2, validate_package_name, validate_rust_symbol, validate_trusted_repo_root,
     AgentBooleanSpec, ProofGoalSpec, ProveRsConfig, ReplayOptions, RustIrOptions, RustIrReport,
-    TriageInputV2, VerificationReceipt, MAX_TOOL_OUTPUT_BYTES,
+    ReplayWorkers, TriageInputV2, VerificationReceipt, MAX_TOOL_OUTPUT_BYTES,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -184,6 +184,15 @@ struct ReplayArgs {
     /// Run declared negative-control mutants (default: true).
     #[serde(default = "default_true")]
     run_negatives: bool,
+    /// Maximum concurrent mutants including the primary slot (default all idle host slots).
+    #[serde(default)]
+    jobs: Option<std::num::NonZeroUsize>,
+    /// Reuse matching local negative-control diagnostics (default true).
+    #[serde(default = "default_true")]
+    memoize: bool,
+    /// Invalidate matching entries and recheck every negative control.
+    #[serde(default)]
+    refresh: bool,
     /// Optional per-step timeout override (bounded by `prove-rs.toml` `replay_timeout_secs`).
     #[serde(default)]
     timeout_secs: Option<u64>,
@@ -574,6 +583,9 @@ async fn handle_replay(
 ) -> Result<Value, String> {
     let a: ReplayArgs =
         serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+    if a.refresh && !a.memoize {
+        return Err("refresh requires memoize".into());
+    }
     let cfg = prove_cfg.clone();
     let prove_cfg_path_buf = prove_cfg_path.to_path_buf();
     let repo_root = PathBuf::from(&a.repo_root);
@@ -591,13 +603,20 @@ async fn handle_replay(
         data_dir: cfg.data_dir.clone(),
     };
     let receipt = tokio::task::spawn_blocking(move || {
-        let _slot = acquire_replay_slot(
+        let slot = acquire_replay_slot(
             &coord_dir_buf,
             cfg.max_concurrent_replays
                 .map(|n| (n, prove_cfg_path_buf.as_path())),
             std::time::Duration::from_secs(timeout_secs),
         )?;
-        replay_manifest(&manifest_path, &canon_root, &opts, &cfg).map_err(|e| e.to_string())
+        replay_manifest_with_workers(
+            &manifest_path,
+            &canon_root,
+            &opts,
+            &cfg,
+            Some(ReplayWorkers { slot: &slot, jobs: a.jobs, memoize: a.memoize, refresh: a.refresh }),
+        )
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("replay task failed: {e}"))??;

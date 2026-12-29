@@ -161,6 +161,35 @@ pub struct ReplaySlotGuard {
     _file: File,
 }
 
+impl ReplaySlotGuard {
+    /// Borrow idle capacity without ever queuing behind another replay while
+    /// already holding a slot. Each extra worker must hold its own guard.
+    pub fn try_acquire_sibling(&self) -> std::result::Result<Option<Self>, String> {
+        let dir = self.lock_path.parent().expect("slot file has a parent");
+        try_slot(dir, self.max_slots)
+    }
+}
+
+fn try_slot(dir: &Path, max_slots: usize) -> std::result::Result<Option<ReplaySlotGuard>, String> {
+    for slot in 0..max_slots {
+        let lock_path = dir.join(format!("replay-{slot}.lock"));
+        let file = open_lock_file(&lock_path)?;
+        #[cfg(unix)]
+        let acquired = try_flock_ex(&file)?;
+        #[cfg(not(unix))]
+        let acquired = true;
+        if acquired {
+            return Ok(Some(ReplaySlotGuard {
+                slot,
+                max_slots,
+                lock_path,
+                _file: file,
+            }));
+        }
+    }
+    Ok(None)
+}
+
 /// Acquire one replay slot from `<coord_dir>`'s authoritative replay pool.
 ///
 /// If `home_override` specifies a `max_concurrent_replays` value different from
@@ -192,21 +221,8 @@ pub fn acquire_replay_slot(
         .unwrap_or_else(Instant::now);
 
     loop {
-        for slot in 0..max_slots {
-            let lock_path = coord_dir.join(format!("replay-{slot}.lock"));
-            let file = open_lock_file(&lock_path)?;
-            #[cfg(unix)]
-            let acquired = try_flock_ex(&file)?;
-            #[cfg(not(unix))]
-            let acquired = true;
-            if acquired {
-                return Ok(ReplaySlotGuard {
-                    slot,
-                    max_slots,
-                    lock_path,
-                    _file: file,
-                });
-            }
+        if let Some(guard) = try_slot(coord_dir, max_slots)? {
+            return Ok(guard);
         }
         if Instant::now() >= deadline {
             return Err(format!(

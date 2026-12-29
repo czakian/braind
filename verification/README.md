@@ -18,7 +18,7 @@ The first command reads this checkout and uses a private build directory. It lea
 | Can a partition stop reading early? | [pageLimit](Controls.lean) proves the [Rust limit](../crates/brain-search/src/think/page.rs) saturates at the machine maximum. [mergePrefix and exactPage](Partitions.lean) show that keeping each partition's first `offset + max(n, 1) + 1` rows preserves the ordered page and its lookahead. | The merged order restricted to each partition must agree with its local order. Use a fixed snapshot, partition-qualified identities, valid pointers and counts representable by the underlying store. The claim ends before live assembly and token budgeting. |
 | Does every query token get a fresh maximum? | [score](MaxSim.lean) proves the [production scoring loops](../crates/brain-embed/src/maxsim.rs) terminate and compute the specified left folds for arbitrary token counts and total callbacks on valid indices. No associativity of addition is needed. | The adapter in [brain-embed](../crates/brain-embed/src/lib.rs) supplies the four-lane dot product, zero floor, floating-point maximum, addition and initial sum. The naive implementation stays independent. |
 | When does an improved match help? | [best_le, dominates and jointRerank](MaxSim.lean) show that if every old match has an equal or better replacement for the same query token, the new score cannot decrease. Reordering or duplicating document tokens preserves that score. This carries through a common normalization with nonnegative MaxSim weight and equal other contributions. | Integer dot scores and rational blend arithmetic model exact comparisons. The concrete integer backend witnesses the assumptions. Float rounding, overflow, quantization, candidate recall and learned relevance remain separate questions. |
-| Can quota admission overflow or mis-order rejections? | [budgetAdmit](DecideVerify.lean) proves [admit_budget](../crates/brain-decide/src/budget_kernel.rs) terminates without 64-bit unsigned overflow or underflow for all nine `u64` inputs, increments the four counters iff every request and window ceiling holds, and otherwise returns the exact precedence rejection code (`1`–`5`). | [BudgetGuard](../crates/brain-decide/src/budget.rs) defaults to `BudgetLimits::unbounded()` (upstream OpenAI/Gemini account spend limits govern live usage directly) and applies `admit_budget` only when explicit finite caps are configured. Local Lean/Aeneas `replay` concurrency is serialized via `coord.toml` and `replay-<slot>.lock` under `BRAIND_COORD_DIR`. |
+| Can quota admission overflow or mis-order rejections? | [budgetAdmit](DecideVerify.lean) proves [admit_budget](../crates/brain-decide/src/budget_kernel.rs) terminates without 64-bit unsigned overflow or underflow for all nine `u64` inputs, increments the four counters iff every request and window ceiling holds, and otherwise returns the exact precedence rejection code (`1`–`5`). | [BudgetGuard](../crates/brain-decide/src/budget.rs) defaults to `BudgetLimits::unbounded()` (upstream OpenAI/Gemini account spend limits govern live usage directly) and applies `admit_budget` only when explicit finite caps are configured. Local Lean/Aeneas `replay` concurrency is bounded via `coord.toml` and `replay-<slot>.lock` under `BRAIND_COORD_DIR`. |
 | Do `VERIFY_RUBRIC_V2` triage scores preserve epistemic unknowns, bounds, and check precedence? | [hasAnyCheckIff](DecideVerify.lean) proves [has_any_check_counts](../crates/brain-verify/src/triage_kernel.rs) is true iff at least one of the 6 check-class counts is nonzero. [triageEvalV2](DecideVerify.lean) proves [eval_triage_v2](../crates/brain-verify/src/triage_kernel.rs) matches the pure basis-point specification across all coverage, loop, fan-in, and check-completeness states. [aeneasFitBounds, checkElisionBounds, haltingBounds and kaniFitPrecedence](DecideVerify.lean) prove `Unassessed` vs `Assessed(0)` vs bounded `[0, 10_000]` scores and fail-closed `kani_fit` precedence (`mut_rec`/`has_dyn` → `Unassessed`, `Blocked` or incomplete MIR → `Unassessed`). | Upstream rubric evaluation and IR extraction supply the `u16` signals and `Obs*` facts. Decision-model probabilities remain advisory and uncalibrated unless empirically calibrated against a ground-truth suite. |
 | When do two decision models agree on a boolean, pooled signal, or obligation precedence? | [booleanPairConsensus](DecideVerify.lean) proves [adjudicate_boolean_pair](../crates/brain-decide/src/consensus_kernel.rs) validates `[0, 10_000]` basis points and declares `AgreedTrue`/`AgreedFalse` iff both models fall on the same side of `0.50` within `max_spread_bps`. [poolSignalPairSpec and obligationPrecedesSpec](DecideVerify.lean) prove [pool_signal_pair and obligation_precedes](../crates/brain-verify/src/triage_kernel.rs) pool missing/disagreeing signals conservatively and order mandatory obligations strictly deterministically. | Provider adapters supply validated probabilities, and `preflight` checks every selected provider before spending tokens. |
 | When is a proof receipt fresh? | [freshnessAdmit](DecideVerify.lean) proves [check_receipt_freshness](../crates/brain-verify/src/freshness_kernel.rs) rejects empty input sets (`Err(1)`) and admits a receipt (`Ok(true)`) iff at least one input is bound and proved verdict, standard axioms, negative controls, obligation digest and input hashes all hold. | [brain-verify](../crates/brain-verify/src/engine.rs) enforces `brain-verify/manifest@2` obligation binding, path containment, single-read snapshotting, SHA-256 hashing and manifest input coverage on disk before calling the pure kernel. |
@@ -28,6 +28,53 @@ The exact row comparison is update time descending, attachment index ascending, 
 Two checked counterexamples constrain [semantic search](../crates/brain-search/src/think.rs). `densePruningCanLoseWinner` shows that a dense top-one cut can discard the best late-interaction candidate. `singletonPools` shows why a score of 1 in one brain and 9 in another tie after separate singleton normalization, yet order strictly under their joint mean 5 and population deviation 4. The Rust test checks joint ranking even with identical group IDs across brains. Never infer full-corpus recall from the prefix theorem.
 
 Braind starts each maximum at zero. This matters when every dot product is negative and for empty documents. Compare the [original ColBERT formulation](https://arxiv.org/pdf/2004.12832#page=4). The tests cover all 625 two-by-two integer score matrices over −2 through 2, duplicated tokens, signed zero, non-finite inputs and parity with the reference kernel on larger floating-point matrices.
+
+## Parallel replay and local caching
+
+```sh
+braind verify replay verification/verify.toml --jobs 8
+braind verify replay verification/verify.toml --refresh
+braind verify replay verification/verify.toml --jobs 1 --no-memoize
+```
+
+The CLI and standalone MCP tool (`jobs`, `memoize`) first run the baseline
+and audit once. Independent negative controls can then overlap. Each has
+its own scratch directory, extraction, and ordered Lean modules. The embedded
+ProofIndex helper is compiled once and copied privately within this replay.
+Each Lean process still uses `-j1` and the configured per-process memory
+limit. All controls must pass to emit the same complete receipt. When several
+fail, the first failure in manifest order is reported.
+
+`--jobs` sets a positive upper bound including the primary slot. By default
+the runner uses spare slots from the same pool as other CLI and MCP replays.
+Extra workers release their slots between mutants. Set `max_concurrent_replays`
+in `${XDG_STATE_HOME:-$HOME/.local/state}/braind-coord/coord.toml` (or the
+configured coordination directory). The default is one, the maximum is 64,
+and `--jobs` cannot exceed the available pool. Size it for simultaneous
+Lean processes and competing builds. The similarly named setting in
+`prove-rs.toml` only checks agreement with the host setting.
+
+By default CLI and MCP reuse successful handwritten-module rejection
+diagnostics under `<coord_dir>/negative-cache-v1/`. This assumes a trusted
+local cache, a stable toolchain during a run, and deterministic proofs that
+depend only on the declared inputs. The runner always captures inputs,
+checks the baseline, re-extracts Rust mutants and scans generated Lean.
+It binds each entry to the repository, manifest, source hashes, toolchain,
+replay policy, limits, mutant and generated bytes. On a hit it rechecks
+the saved Lean output and diagnostic expectation. A damaged entry triggers
+a fresh run. Surviving mutants, infrastructure failures and audit-only
+rejections are never cached. No generated Lean or receipt is loaded from
+the cache. Unix file identities and change timestamps cover Lean and its
+library trees, including the Lake search path. If the runner cannot inspect
+those trees, it bypasses reuse. Charon and Aeneas run again on Rust changes
+and the generated Lean digest must match. The runner treats every declared
+input as a dependency. This also covers metaprograms that read other
+declared files outside the Lean import graph.
+
+Use `--refresh` (MCP `refresh: true`) to invalidate and repopulate matching
+entries. Use `--no-memoize` (`memoize: false`) to bypass reads and writes
+entirely, including for independent validation or proofs that depend on
+external state. `--no-negatives` skips all controls, including hits.
 
 ## Replay and review
 

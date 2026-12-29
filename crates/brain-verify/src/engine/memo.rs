@@ -1,0 +1,263 @@
+//! Local memoization of handwritten Lean rejections. The private
+//! coordination directory and installed toolchain are trusted, just like
+//! the tools running under this user. Cache entries are never proof receipts.
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::{
+    check_negative_expectation, evaluate_negative_module_step, read_bounded_file, sha256_hex,
+    CmdOutcome, Result, MAX_OUTPUT_BYTES,
+};
+use crate::manifest::{NegativeMutationSpec, VerifyManifest};
+
+pub(super) struct Memo {
+    dir: PathBuf,
+    context: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Rejection {
+    pub module: String,
+    pub outcome: CmdOutcome,
+}
+
+pub(super) struct Entry {
+    path: PathBuf,
+    key: String,
+}
+
+// Lean resolves imports in these trees even when no source file changed.
+// Track local file identities and kernel-maintained change times (including
+// same-size rewrites and replacements). Never follow directory links recursively.
+// An unsupported host or an unreadable tree disables reuse for this replay.
+#[cfg(unix)]
+fn stamp(path: &Path, digest: &mut Sha256) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path)?;
+    if meta.is_dir() {
+        if path.is_symlink() {
+            return Err(std::io::Error::other("linked library directory"));
+        }
+        let mut children = fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
+        children.sort_unstable_by_key(|e| e.file_name());
+        for child in children {
+            stamp(&child.path(), digest)?;
+        }
+    } else {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        digest.update(bytes.len().to_le_bytes());
+        digest.update(bytes);
+        digest.update(meta.dev().to_le_bytes());
+        digest.update(meta.ino().to_le_bytes());
+        digest.update(meta.len().to_le_bytes());
+        digest.update(meta.ctime().to_le_bytes());
+        digest.update(meta.ctime_nsec().to_le_bytes());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn toolchain_stamp(lean: &Path, cwd: &Path, backend: &str) -> Option<[u8; 32]> {
+    let prefix = super::probe_tool(lean, &["--print-prefix"], Some(cwd)).version?;
+    let mut digest = Sha256::new();
+    let prefix = Path::new(&prefix);
+    stamp(lean, &mut digest).ok()?;
+    stamp(&prefix.join("bin/lean"), &mut digest).ok()?;
+    let libs = prefix.join("lib/lean");
+    let mut paths: Vec<_> = std::env::split_paths(backend).collect();
+    if !paths.contains(&libs) {
+        paths.push(libs);
+    }
+    for path in paths {
+        if !path.is_absolute() {
+            return None;
+        }
+        if path.try_exists().ok()? {
+            stamp(&path, &mut digest).ok()?;
+        }
+    }
+    Some(digest.finalize().into())
+}
+
+#[cfg(not(unix))]
+pub(super) fn toolchain_stamp(_: &Path, _: &Path, _: &str) -> Option<[u8; 32]> {
+    None
+}
+
+impl Memo {
+    /// The context binds the immutable input snapshot and effective toolchain.
+    /// Never key on scratch paths, scheduling order or worker count.
+    pub fn new(coord: &Path, context: impl Serialize) -> Result<Self> {
+        let dir = coord.join("negative-cache-v1");
+        fs::create_dir_all(&dir)?;
+        Ok(Self {
+            dir,
+            context: sha256_hex(&serde_json::to_vec(&context)?),
+        })
+    }
+
+    pub fn entry(&self, name: &str, extraction: Option<String>) -> Result<Entry> {
+        let key = sha256_hex(&serde_json::to_vec(&(&self.context, name, extraction))?);
+        Ok(Entry {
+            path: self.dir.join(&key),
+            key,
+        })
+    }
+}
+
+impl Entry {
+    // Bind the diagnostics to the exact key, so truncated, corrupted or
+    // misplaced files miss. This checksum does not authenticate the user.
+    fn checksum(&self, bytes: &[u8]) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(self.key.as_bytes())
+            .chain_update(bytes)
+            .finalize()
+            .into()
+    }
+
+    pub fn invalidate(&self) -> Result<()> {
+        match fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn read(&self) -> Option<Rejection> {
+        let bytes = read_bounded_file(&self.path, MAX_OUTPUT_BYTES * 2).ok()?;
+        let (digest, body) = bytes.split_at_checked(32)?;
+        if !crate::bytes_equal(digest, &self.checksum(body)) {
+            return None;
+        }
+        serde_json::from_slice(body).ok()
+    }
+
+    /// Replay today's process, severity, generated-module and expectation
+    /// gates on the original Lean output. Any doubt forces a fresh run.
+    pub fn matches(
+        &self,
+        manifest: &VerifyManifest,
+        neg: &NegativeMutationSpec,
+        generated: &[String],
+    ) -> bool {
+        let Some(record) = self.read() else {
+            return false;
+        };
+        if !manifest
+            .lean_modules
+            .iter()
+            .any(|m| m.name == record.module)
+        {
+            return false;
+        }
+        let expected = neg.expect_substring.as_deref();
+        let Ok(Some((records, raw))) = evaluate_negative_module_step(
+            &neg.name,
+            &record.module,
+            generated,
+            record.outcome,
+            expected,
+            Some(&manifest.obligations),
+        ) else {
+            return false;
+        };
+        expected.is_none_or(|s| check_negative_expectation(&records, &raw, s, &neg.name).is_ok())
+    }
+
+    pub fn store(&self, rejection: &Rejection) -> Result<()> {
+        let body = serde_json::to_vec(rejection)?;
+        if body.len() + 32 > MAX_OUTPUT_BYTES * 2 {
+            return Ok(());
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
+        tmp.write_all(&self.checksum(&body))?;
+        tmp.write_all(&body)?;
+        tmp.persist(&self.path).map_err(|e| e.error)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn library_changes_invalidate_even_when_size_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Example.olean");
+        let read = || {
+            let mut hash = Sha256::new();
+            stamp(dir.path(), &mut hash).unwrap();
+            hash.finalize()
+        };
+        fs::write(&file, b"old").unwrap();
+        let before = read();
+        assert_eq!(before, read());
+        fs::write(dir.path().join("new"), b"new").unwrap();
+        fs::rename(dir.path().join("new"), &file).unwrap();
+        assert_ne!(before, read());
+    }
+
+    #[test]
+    fn only_a_matching_revalidated_rejection_can_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let memo = Memo::new(dir.path(), "policy-v1").unwrap();
+        let entry = memo.entry("counter", Some("extraction".into())).unwrap();
+        let manifest: VerifyManifest = toml::from_str(
+            r#"
+            schema = "brain-verify/manifest@2"
+            name = "memo"
+            copy_sources = ["Proof.lean"]
+            [[lean_modules]]
+            name = "Proof"
+            [[negatives]]
+            name = "counter"
+            file = "Proof.lean"
+            find = "5"
+            replace = "6"
+            expect_substring = "is false"
+        "#,
+        )
+        .unwrap();
+        let neg = &manifest.negatives[0];
+        let mut record = Rejection {
+            module: "Proof".into(),
+            outcome: CmdOutcome {
+                success: false, exit_code: 1, timed_out: false, killed_by_signal: false,
+                stdout: r#"{"severity":"error","data":"Tactic `decide` proved that the proposition 5 = 6 is false"}"#.into(),
+                stderr: String::new(), stdout_truncated: false, stderr_truncated: false, pipes_open: false,
+            },
+        };
+        entry.store(&record).unwrap();
+        assert!(entry.matches(&manifest, neg, &[]));
+        assert!(!entry.matches(&manifest, neg, &["Proof".into()]));
+        let mut changed = neg.clone();
+        changed.expect_substring = Some("another diagnostic".into());
+        assert!(!entry.matches(&manifest, &changed, &[]));
+
+        let other = Memo::new(dir.path(), "policy-v2").unwrap();
+        for different in [
+            memo.entry("counter", Some("other".into())).unwrap(),
+            memo.entry("other", Some("extraction".into())).unwrap(),
+            other.entry("counter", Some("extraction".into())).unwrap(),
+        ] {
+            assert_ne!(entry.path, different.path);
+            fs::copy(&entry.path, &different.path).unwrap();
+            assert!(!different.matches(&manifest, neg, &[]));
+        }
+
+        record.outcome.timed_out = true;
+        entry.store(&record).unwrap();
+        assert!(!entry.matches(&manifest, neg, &[]));
+        record.outcome.timed_out = false;
+        record.outcome.stdout.push_str("\ninvalid diagnostic");
+        entry.store(&record).unwrap();
+        assert!(!entry.matches(&manifest, neg, &[]));
+    }
+}

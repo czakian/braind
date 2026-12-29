@@ -144,6 +144,10 @@ fn stdio_lifecycle_untrusted_refusal_and_fixture_triage() {
         names,
         ["status", "inspect_ir", "triage", "check_spec", "replay", "freshness"]
     );
+    let replay = &list["result"]["tools"][4]["inputSchema"]["properties"];
+    assert!(replay["jobs"].is_object());
+    assert_eq!(replay["memoize"]["type"], "boolean");
+    assert_eq!(replay["refresh"]["type"], "boolean");
 
     // 3. status reports empty trusted_repo_roots and coord_dir
     let st = send(
@@ -170,7 +174,7 @@ fn stdio_lifecycle_untrusted_refusal_and_fixture_triage() {
         (
             6,
             "replay",
-            json!({ "repo_root": untrusted.path(), "manifest_path": "verify.toml" }),
+            json!({ "repo_root": untrusted.path(), "manifest_path": "verify.toml", "jobs": 2, "memoize": true }),
         ),
         (
             7,

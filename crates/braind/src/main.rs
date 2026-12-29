@@ -62,7 +62,10 @@ USAGE:
   braind verify triage --bundle <file.json|-> [--profile <name> | --profiles <p1,p2>]
                                       evaluate a TriageBundleV2 via VERIFY_RUBRIC_V2
   braind verify replay <manifest.toml> [--repo-root <dir>] [--no-negatives] [--timeout-secs <n>]
-                                      replay a verify.toml manifest in disposable scratch
+                       [--jobs <n>] [--refresh | --no-memoize]
+                                      use up to n host slots for mutants (default all idle)
+                                      --refresh invalidates and rebuilds matching local diagnostics
+                                      --no-memoize bypasses the cache entirely
   braind verify freshness --receipt <file.json|-> [--repo-root <dir>]
                                       check a VerificationReceipt against live files on disk
   braind verify baseline freeze <manifest.toml> [--repo-root <dir>] [--out <file>]
@@ -1066,6 +1069,15 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
             let canon_root = brain_verify::validate_trusted_repo_root(&repo_root, &prove_cfg)
                 .unwrap_or_else(|e| die(e.to_string()));
             let no_negatives = args.flag("--no-negatives");
+            let jobs = args.value("--jobs").map(|raw| {
+                raw.parse::<std::num::NonZeroUsize>()
+                    .unwrap_or_else(|_| die(format!("--jobs needs a positive integer, got {raw:?}")))
+            });
+            let memoize = !args.flag("--no-memoize");
+            let refresh = args.flag("--refresh");
+            if !memoize && refresh {
+                die("--refresh conflicts with --no-memoize");
+            }
             let timeout_secs = prove_cfg
                 .resolve_replay_timeout_secs(
                     args.value("--timeout-secs").map(|raw| {
@@ -1080,7 +1092,7 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
             }
             let manifest_path = PathBuf::from(&pos[0]);
             validate_manifest_arg(&pos[0], &canon_root).unwrap_or_else(|e| die(e));
-            let _slot = brain_decide::acquire_replay_slot(
+            let slot = brain_decide::acquire_replay_slot(
                 &coord_dir,
                 prove_cfg
                     .max_concurrent_replays
@@ -1097,9 +1109,14 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
                     .clone()
                     .or_else(|| config.verify.data_dir.clone()),
             };
-            let receipt =
-                brain_verify::replay_manifest(&manifest_path, &canon_root, &opts, &prove_cfg)
-                    .unwrap_or_else(|e| die(e.to_string()));
+            let receipt = brain_verify::replay_manifest_with_workers(
+                &manifest_path,
+                &canon_root,
+                &opts,
+                &prove_cfg,
+                Some(brain_verify::ReplayWorkers { slot: &slot, jobs, memoize, refresh }),
+            )
+            .unwrap_or_else(|e| die(e.to_string()));
             let refs = proof_evidence_refs(&receipt).unwrap_or_else(|e| die(e));
             let mut out = serde_json::to_value(&receipt).unwrap_or_else(|e| die(e));
             out["proof_evidence_refs"] = serde_json::json!(refs);

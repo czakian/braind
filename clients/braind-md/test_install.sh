@@ -22,12 +22,7 @@ SRC="$REPO/docs/BRAIND.md"
 SCRATCH="$(mktemp -d)" || { echo "test: cannot allocate scratch root" >&2; exit 1; }
 case "$SCRATCH" in /*) ;; *) echo "test: scratch root not absolute: $SCRATCH" >&2; exit 1 ;; esac
 [ -d "$SCRATCH" ] || { echo "test: scratch root missing: $SCRATCH" >&2; exit 1; }
-DUMMY_BIN="$SCRATCH/.dummy-target-created"
-cleanup() {
-  if [ -e "$DUMMY_BIN" ]; then rm -f "$REPO/target/release/braind"; fi
-  rm -rf -- "$SCRATCH"
-}
-trap cleanup EXIT
+trap 'rm -rf -- "$SCRATCH"' EXIT
 
 PASS=0 FAIL=0
 ok()   { PASS=$((PASS+1)); echo "ok   - $1"; }
@@ -202,6 +197,7 @@ check "sentinel: AGENTS.md + symlinks byte-unchanged" "$after" "$before"
 mkhome rootrun; RH="$NEWHOME"; RBH="$RH/braindhome"; RPREFIX="$RH/prefix"
 HOME="$RH" "$AGENTS_INSTALL" >/dev/null 2>&1
 agents_before="$(digest_of "$RH/.agents/AGENTS.md")"
+export CARGO_TARGET_DIR="$SCRATCH/target"
 RSTUB="$SCRATCH/rootstub"; mkdir -p "$RSTUB"
 MUSE_LOG="$SCRATCH/muse.log"; CARGO_LOG="$SCRATCH/cargo.log"; CTL_LOG="$SCRATCH/systemctl.log"
 cat >"$RSTUB/muse" <<EOF
@@ -213,11 +209,11 @@ EOF
 cat >"$RSTUB/cargo" <<EOF
 #!/bin/sh
 printf '%s\n' "\$*" >>"$CARGO_LOG"
-prev=; for a in "\$@"; do
-  if [ "\$prev" = --manifest-path ]; then
-    d="\$(dirname "\$a")/target/release"; mkdir -p "\$d" || exit 1
-    if [ ! -e "\$d/braind" ]; then : >"$DUMMY_BIN"; printf '#!/bin/sh\nexit 0\n' >"\$d/braind"; chmod +x "\$d/braind"; fi
-  fi; prev="\$a"
+d="\$CARGO_TARGET_DIR/release"
+mkdir -p "\$d" || exit 1
+for bin in braind braind-decide braind-prove-rs braind-artifacts; do
+  printf '#!/bin/sh\nexit 0\n' >"\$d/\$bin" || exit 1
+  chmod +x "\$d/\$bin" || exit 1
 done
 exit 0
 EOF

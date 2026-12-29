@@ -22,8 +22,8 @@
 # into place by exact-destination rename (stable, links, marker LAST —
 # ownership is committed only once every path is in place); prior
 # entries are replicated first, so any publication failure rolls the
-# whole layout back. The marker must be byte-exactly one digest (with at
-# most one trailing newline) and is never written through a symlink or
+# whole layout back. The marker holds the digest and, for redirected Pi
+# profiles, their managed paths. It is never written through a symlink or
 # hard-link alias (an aliased or malformed marker is refused); the
 # digest guarantee assumes the owner trusts the marker itself. Existing
 # symlinks whose chain passes through the stable path itself (relative
@@ -159,7 +159,25 @@ case "$PI_AGENT_DIR_EFF" in
   /*) ;;
   *) PI_AGENT_DIR_EFF="$PWD/$PI_AGENT_DIR_EFF" ;;
 esac
-LINKS=("$HOME/.claude/CLAUDE.md" "$HOME/.codex/AGENTS.md" "$HOME/.gemini/config/AGENTS.md" "$PI_AGENT_DIR_EFF/AGENTS.md")
+LINKS=("$HOME/.claude/CLAUDE.md" "$HOME/.codex/AGENTS.md" "$HOME/.gemini/config/AGENTS.md")
+DEFAULT_PI_LINK="$HOME/.pi/agent/AGENTS.md"
+PI_LINKS=()
+
+# A digest alone records the original default profile. Store every adopted
+# Pi entry in the same transaction as the digest once profiles diverge.
+write_marker() {
+  printf '%s\n' "$1" || return 1
+  if [ "${#PI_LINKS[@]}" -ne 1 ] || [ "${PI_LINKS[0]}" != "$DEFAULT_PI_LINK" ]; then
+    printf 'pi-v1=%s\n' "${PI_LINKS[@]}"
+  fi
+}
+remember_pi_link() {
+  local link
+  for link in ${PI_LINKS[@]+"${PI_LINKS[@]}"}; do
+    if [ "$link" = "$1" ]; then return 0; fi
+  done
+  PI_LINKS+=("$1")
+}
 
 MARKER_STATE=absent MARKER_DIGEST=
 read_marker() {  # sets MARKER_STATE=absent|valid|invalid (+ MARKER_DIGEST)
@@ -167,18 +185,32 @@ read_marker() {  # sets MARKER_STATE=absent|valid|invalid (+ MARKER_DIGEST)
   if [ -L "$MARKER" ]; then MARKER_STATE=invalid; return; fi
   [ -e "$MARKER" ] || return 0
   [ -f "$MARKER" ] || { MARKER_STATE=invalid; return; }
-  local n content
+  local n content line
   n="$(nlink_of "$MARKER")" || { MARKER_STATE=invalid; return; }
   [ "$n" = 1 ] || { MARKER_STATE=invalid; return; }
   content="$(cat "$MARKER" 2>/dev/null)" || { MARKER_STATE=invalid; return; }
-  is_digest "$content" || { MARKER_STATE=invalid; return; }
-  # Command substitution strips NULs and trailing newlines, so the digest
-  # above is necessary but not sufficient: the file's exact bytes must be
-  # that digest alone, or with its single trailing newline.
-  { printf '%s\n' "$content" | cmp -s - "$MARKER"; } \
-    || { printf '%s' "$content" | cmp -s - "$MARKER"; } \
-    || { MARKER_STATE=invalid; return; }
-  MARKER_STATE=valid; MARKER_DIGEST="$content"
+  MARKER_STATE=invalid
+  if is_digest "$content"; then
+    PI_LINKS=("$DEFAULT_PI_LINK")
+    MARKER_DIGEST="$content"
+    if printf '%s' "$content" | cmp -s - "$MARKER"; then MARKER_STATE=valid; return; fi
+  else
+    {
+      IFS= read -r MARKER_DIGEST || return 0
+      is_digest "$MARKER_DIGEST" || return 0
+      while IFS= read -r line; do
+        case "$line" in
+          pi-v1=/*/AGENTS.md) remember_pi_link "${line#pi-v1=}" ;;
+          *) return 0 ;;
+        esac
+      done
+    } < "$MARKER"
+    [ "${#PI_LINKS[@]}" -gt 0 ] || return 0
+  fi
+  # Compare exact bytes too. Shell reads can strip NULs, duplicates or
+  # trailing newlines, none of which are valid ownership records.
+  write_marker "$MARKER_DIGEST" | cmp -s - "$MARKER" || return 0
+  MARKER_STATE=valid
 }
 link_points_to_stable() {  # the symlink CHAIN must reach the stable PATH
   # itself (an entry identity), not merely a shared final referent: a link
@@ -336,6 +368,7 @@ if [ "$UNINSTALL" = 1 ]; then
     say "keeping $STABLE and every harness link (no valid install record at $MARKER — not ours to remove)"
     exit 0
   fi
+  LINKS+=("${PI_LINKS[@]}")
   check_destination_collisions
   # The owned set and the stable file's fate are BOTH settled before
   # anything is unlinked: a failed hash deletes nothing at all, links
@@ -386,8 +419,14 @@ SRC_DIGEST="$(digest "$SOURCE")" || die "cannot hash $SOURCE (need sha256sum or 
 # --- preflight: refuse everything before writing anything ------------------
 read_marker
 if [ "$MARKER_STATE" = invalid ]; then
-  die "$MARKER exists but is not a regular single-link file holding one sha256 digest (symlink, hard link, or malformed). Inspect and remove it by hand, then rerun."
+  die "$MARKER exists but is not a regular single-link file holding a sha256 digest and valid profile inventory (symlink, hard link, or malformed). Inspect and remove it by hand, then rerun."
 fi
+case "$PI_AGENT_DIR_EFF" in *$'\n'*) die "Pi profile paths cannot contain newlines" ;; esac
+pi_parent="$(canon_path "$PI_AGENT_DIR_EFF")" || die "cannot resolve Pi profile directory"
+case "$pi_parent" in *$'\n'*) die "Pi profile paths cannot contain newlines" ;; esac
+pi_link="${pi_parent%/}/AGENTS.md"
+remember_pi_link "$pi_link"
+LINKS+=("$pi_link")
 check_parent_chain "$STABLE_DIR"
 for path in "${LINKS[@]}"; do check_parent_chain "$(dirname "$path")"; done
 check_destination_collisions
@@ -569,7 +608,7 @@ fi
 # its aliases — install already refused an aliased marker in preflight.
 STAGED_MARKER="$(mktemp "$STABLE_DIR/.AGENTS.md.braind-marker-XXXXXX")" \
   || die "cannot stage the install record in $STABLE_DIR; the previous $STABLE and record are untouched"
-printf '%s\n' "$SRC_DIGEST" >"$STAGED_MARKER" \
+write_marker "$SRC_DIGEST" >"$STAGED_MARKER" \
   || die "cannot write the staged install record; the previous $STABLE and record are untouched"
 chmod 644 "$STAGED_MARKER" \
   || die "cannot set permissions on the staged install record; the previous $STABLE and record are untouched"

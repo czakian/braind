@@ -113,6 +113,44 @@ for kind in absolute tilde; do
   check "pi $kind default still preserved" "$(cat "$RH/.pi/agent/AGENTS.md")" sentinel
 done
 
+# Ownership follows the installed profiles across a switch, even if an
+# unregistered profile already has a matching link at uninstall time.
+mkhome pi-switch; RH="$NEWHOME"
+for profile in "first pi" second second; do
+  check "pi switched to $profile" "$(PI_CODING_AGENT_DIR="$RH/$profile" run_in "$RH")" 0
+done
+mkdir -p "$RH/third"
+ln -s "$RH/.agents/AGENTS.md" "$RH/third/AGENTS.md"
+check "pi uninstall from unregistered profile" "$(PI_CODING_AGENT_DIR="$RH/third" run_in "$RH" --uninstall)" 0
+[ ! -L "$RH/first pi/AGENTS.md" ] && [ ! -L "$RH/second/AGENTS.md" ] \
+  && ok "pi switched profiles cleaned" || bad "pi switched profiles cleaned"
+[ -L "$RH/third/AGENTS.md" ] && ok "pi third profile untouched" || bad "pi third profile untouched"
+[ ! -e "$RH/.agents/AGENTS.md" ] && ok "pi switched stable removed" || bad "pi switched stable removed"
+
+for upgrade in yes no; do
+  mkhome "pi-legacy-$upgrade"; RH="$NEWHOME"
+  check "pi legacy install" "$(run_in "$RH")" 0
+  printf '%s' "$SRC_DIGEST" >"$RH/.agents/.AGENTS.md.braind-agents"
+  if [ "$upgrade" = yes ]; then
+    check "pi legacy switch" "$(PI_CODING_AGENT_DIR="$RH/next" run_in "$RH")" 0
+  fi
+  check "pi legacy uninstall" "$(PI_CODING_AGENT_DIR="$RH/other" run_in "$RH" --uninstall)" 0
+  [ ! -L "$RH/.pi/agent/AGENTS.md" ] && [ ! -L "$RH/next/AGENTS.md" ] \
+    && ok "pi legacy links removed" || bad "pi legacy links removed"
+done
+
+mkhome pi-rollback; RH="$NEWHOME"
+check "pi first profile install" "$(PI_CODING_AGENT_DIR="$RH/first" run_in "$RH")" 0
+cp "$RH/.agents/.AGENTS.md.braind-agents" "$RH/inventory"
+fail_rename_to ".AGENTS.md.braind-agents"
+check_ne "pi profile publication fails" "$(PI_CODING_AGENT_DIR="$RH/new" run_stubbed "$RH" "$STUBDIR")" 0
+cmp -s "$RH/inventory" "$RH/.agents/.AGENTS.md.braind-agents" && [ ! -L "$RH/new/AGENTS.md" ] \
+  && ok "pi profile rollback" || bad "pi profile rollback"
+printf 'pi-v1=relative/AGENTS.md\n' >>"$RH/.agents/.AGENTS.md.braind-agents"
+check "pi corrupt inventory uninstall" "$(run_in "$RH" --uninstall)" 0
+[ -f "$RH/.agents/AGENTS.md" ] && [ -L "$RH/first/AGENTS.md" ] \
+  && ok "pi corrupt inventory kept" || bad "pi corrupt inventory kept"
+
 # --- fresh install + idempotent rerun ---------------------------------------
 mkhome fresh; H="$NEWHOME"
 check "fresh: exit 0" "$(run_in "$H")" 0

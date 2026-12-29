@@ -22,11 +22,11 @@ fn replay_repo_verification_manifest_end_to_end() {
     assert_eq!(receipt.schema, PROOF_RECEIPT_SCHEMA);
     assert_eq!(receipt.manifest_path, "verification/verify.toml");
     assert_eq!(receipt.verdict, "proved");
-    assert_eq!(receipt.claims.len(), 21);
-    assert_eq!(receipt.verified_obligations.len(), 21);
-    assert_eq!(receipt.negatives_declared, 6);
-    assert_eq!(receipt.negatives_checked, 6);
-    assert_eq!(receipt.negatives_passed, 6);
+    assert_eq!(receipt.claims.len(), 24);
+    assert_eq!(receipt.verified_obligations.len(), 24);
+    assert_eq!(receipt.negatives_declared, 10);
+    assert_eq!(receipt.negatives_checked, 10);
+    assert_eq!(receipt.negatives_passed, 10);
 
     for ax in &receipt.axioms_union {
         assert!(
@@ -52,6 +52,9 @@ fn replay_repo_verification_manifest_end_to_end() {
         "Verify.poolSignalPairSpec",
         "Verify.obligationPrecedesSpec",
         "Verify.freshnessAdmit",
+        "Verify.containsToken",
+        "Verify.countTrue",
+        "Verify.bytesEqual",
     ] {
         assert!(
             theorem_names.contains(expected_thm),
@@ -73,4 +76,13 @@ fn replay_repo_verification_manifest_end_to_end() {
     assert!(freshness.all_inputs_match);
     assert!(freshness.drifted_files.is_empty());
     assert!(freshness.missing_files.is_empty());
+
+    // The committed spec baseline must be clean against the live manifest:
+    // review hardening (H2) binds baseline freshness to this suite so a
+    // stale committed baseline fails here, not silently in production.
+    let baseline = brain_verify::load_baseline_file(&manifest_path.with_file_name("spec_baseline.json"))
+        .expect("verification/spec_baseline.json must load");
+    let drift = brain_verify::check_manifest_baseline(&repo_root, &baseline)
+        .expect("baseline check against the live manifest must run");
+    assert!(drift.clean, "committed spec baseline drifted: {drift:?}");
 }

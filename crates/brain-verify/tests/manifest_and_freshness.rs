@@ -766,7 +766,7 @@ fn recompute_receipt_digests(receipt: &mut VerificationReceipt) {
         format!("{:x}", h.finalize())
     };
     let payload = json!({
-        "replay_policy": "engine-driver@3",
+        "replay_policy": "engine-driver@5",
         "manifest_sha256": receipt.manifest_sha256,
         "source_shas": receipt.source_shas,
         "claims": receipt.claims,
@@ -1355,6 +1355,30 @@ submitted_theorem = "ChangeDemo.mountEdit"
         legacy.receipt_sha256.clear();
         legacy.receipt_sha256 = hex(&serde_json::to_vec(&legacy).unwrap());
         let rep = check_receipt_freshness_on_disk(&legacy, repo.path()).unwrap();
+        assert!(!rep.fresh && !rep.obligation_matches);
+
+        // Prior-policy receipt (engine-driver@3, predating the item-A
+        // kernel-integrity acceptance rule) MUST fail freshness even with
+        // unchanged inputs and an internally consistent receipt_sha256:
+        // inputs the old policy accepted may be ones the new policy
+        // rejects, so the policy change invalidates prior receipts.
+        let mut prior = receipt.clone();
+        let prior_payload = json!({
+            "replay_policy": "engine-driver@3",
+            "manifest_sha256": prior.manifest_sha256,
+            "source_shas": prior.source_shas,
+            "claims": prior.claims,
+            "axioms_union": prior.axioms_union,
+            "proof_index_helper_sha256": prior.proof_index_helper_sha256,
+            "expected_index_sha256": prior.expected_index_sha256,
+            "extraction_snapshot_sha256": prior.extraction_snapshot_sha256,
+            "verified_obligations": prior.verified_obligations,
+            "comparator_config": prior.comparator.as_ref().map(|c| (&c.config, c.paranoid)),
+        });
+        prior.obligation_digest = hex(&serde_json::to_vec(&prior_payload).unwrap());
+        prior.receipt_sha256.clear();
+        prior.receipt_sha256 = hex(&serde_json::to_vec(&prior).unwrap());
+        let rep = check_receipt_freshness_on_disk(&prior, repo.path()).unwrap();
         assert!(!rep.fresh && !rep.obligation_matches);
     }
 }

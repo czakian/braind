@@ -10,13 +10,19 @@ copy_sources = [
   "crates/brain-embed/src/maxsim.rs",
   "crates/brain-search/src/think/page.rs",
   "crates/brain-store/src/bus/advance.rs",
+  "crates/brain-verify/src/eq_kernel.rs",
+  "crates/brain-verify/src/fold_kernel.rs",
   "crates/brain-verify/src/freshness_kernel.rs",
+  "crates/brain-verify/src/integrity_kernel.rs",
   "crates/brain-verify/src/triage_kernel.rs",
   "verification/kernels.rs",
   "verification/Controls.lean",
   "verification/Partitions.lean",
   "verification/MaxSim.lean",
   "verification/DecideVerify.lean",
+  "verification/ScanVerify.lean",
+  "verification/FoldVerify.lean",
+  "verification/EqVerify.lean",
   "verification/Audit.lean",
 ]
 
@@ -42,6 +48,18 @@ emit_olean = true
 
 [[lean_modules]]
 name = "DecideVerify"
+emit_olean = true
+
+[[lean_modules]]
+name = "ScanVerify"
+emit_olean = true
+
+[[lean_modules]]
+name = "FoldVerify"
+emit_olean = true
+
+[[lean_modules]]
+name = "EqVerify"
 emit_olean = true
 
 [audit]
@@ -212,6 +230,30 @@ expected_prop_module = "DecideVerify"
 expected_prop_name = "Verify.freshnessAdmitProp"
 submitted_theorem = "Verify.freshnessAdmit"
 
+[[obligations]]
+id = "verify-scan-integrity"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.integrity.contains_token"
+expected_prop_module = "ScanVerify"
+expected_prop_name = "Verify.containsTokenProp"
+submitted_theorem = "Verify.containsToken"
+
+[[obligations]]
+id = "verify-fold-count"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.fold.count_true"
+expected_prop_module = "FoldVerify"
+expected_prop_name = "Verify.countTrueProp"
+submitted_theorem = "Verify.countTrue"
+
+[[obligations]]
+id = "verify-bytes-equal"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.eq.bytes_equal"
+expected_prop_module = "EqVerify"
+expected_prop_name = "Verify.bytesEqualProp"
+submitted_theorem = "Verify.bytesEqual"
+
 [[negatives]]
 name = "budget-off-by-one-tpm-boundary"
 file = "crates/brain-decide/src/budget_kernel.rs"
@@ -254,4 +296,32 @@ find = """if tier_a != tier_b {
     }"""
 replace = """if tier_a != tier_b {
         return tier_a < tier_b;
+    }"""
+
+[[negatives]]
+name = "integrity-match-returns-false"
+file = "crates/brain-verify/src/integrity_kernel.rs"
+find = "            return true;"
+replace = "            return false;"
+
+[[negatives]]
+name = "integrity-init-matches-false"
+file = "crates/brain-verify/src/integrity_kernel.rs"
+find = "        let mut matches = true;"
+replace = "        let mut matches = false;"
+
+[[negatives]]
+name = "fold-count-true-skips-first-element"
+file = "crates/brain-verify/src/fold_kernel.rs"
+find = "    let mut i: usize = 0;"
+replace = "    let mut i: usize = 1;"
+
+[[negatives]]
+name = "eq-bytes-equal-length-arm-returns-true"
+file = "crates/brain-verify/src/eq_kernel.rs"
+find = """    if a.len() != b.len() {
+        return false;
+    }"""
+replace = """    if a.len() != b.len() {
+        return true;
     }"""

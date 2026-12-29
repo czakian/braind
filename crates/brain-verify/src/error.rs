@@ -12,6 +12,8 @@ pub enum VerifyError {
     ProviderWire(String),
     #[error("invalid verification manifest: {0}")]
     InvalidManifest(String),
+    #[error("invalid spec baseline: {0}")]
+    InvalidBaseline(String),
     #[error("invalid verification receipt: {0}")]
     InvalidReceipt(String),
     #[error("path containment violation: {0}")]
@@ -32,6 +34,8 @@ pub enum VerifyError {
     NegativeMismatch { name: String, detail: String },
     #[error("lake comparator failed: {0}")]
     ComparatorFailed(String),
+    #[error("kernel-integrity token {token:?} in captured source {path:?}")]
+    KernelIntegrityViolation { path: String, token: String },
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("TOML parse error: {0}")]

@@ -2,18 +2,28 @@
 //! replay, proof auditing, negative-control mutation testing, and receipt
 //! freshness engine.
 
+pub mod baseline;
 pub mod engine;
+pub mod eq_kernel;
 pub mod error;
 pub mod exec_boundary;
+pub mod fold_kernel;
 pub mod freshness_kernel;
+pub mod integrity_kernel;
 pub mod manifest;
 pub mod prove_rs_config;
 pub mod rust_ir;
 pub mod triage;
 pub mod triage_kernel;
 
+pub use baseline::{
+    check_manifest_baseline, diff_baseline, freeze_manifest_baseline, freeze_modules,
+    freeze_module_source, load_baseline_file, split_decls, BaselineReport, DeclRef, ModuleBaseline,
+    SpecBaseline, SPEC_BASELINE_SCHEMA,
+};
 pub use engine::{
-    check_llbc, check_receipt_freshness_on_disk, lean_path, replay_manifest, toolchain_status,
+    check_kernel_integrity, check_llbc, check_receipt_freshness_on_disk, lean_path, replay_manifest,
+    toolchain_status,
     ClaimRecord, CmdOutcome, ComparatorReport, FreshnessReport, ReplayOptions, ToolProbe,
     ToolchainReceipt, ToolchainStatus, VerificationReceipt, VerifiedObligation, DEFAULT_AENEAS_PIN,
     PROOF_INDEX_LEAN,
@@ -24,7 +34,10 @@ pub use exec_boundary::{
     validate_package_name, validate_rust_symbol, validate_trusted_repo_root, MAX_ARTIFACT_BYTES,
     MAX_SOURCE_INPUT_BYTES, MAX_TOOL_OUTPUT_BYTES,
 };
+pub use eq_kernel::bytes_equal;
+pub use fold_kernel::count_true;
 pub use freshness_kernel::check_receipt_freshness;
+pub use integrity_kernel::contains_token;
 pub use manifest::{
     resolve_contained_file, resolve_contained_manifest, validate_comparator_config_bytes,
     validate_rel_path, AuditSpec, ComparatorSpec, LeanModuleSpec, NegativeMutationSpec,

@@ -7,8 +7,14 @@ mod ack;
 mod budget;
 #[path = "../crates/brain-decide/src/consensus_kernel.rs"]
 mod consensus;
+#[path = "../crates/brain-verify/src/eq_kernel.rs"]
+mod eq;
+#[path = "../crates/brain-verify/src/fold_kernel.rs"]
+mod fold;
 #[path = "../crates/brain-verify/src/freshness_kernel.rs"]
 mod freshness;
+#[path = "../crates/brain-verify/src/integrity_kernel.rs"]
+mod integrity;
 #[path = "../crates/brain-embed/src/maxsim.rs"]
 mod maxsim;
 #[path = "../crates/brain-search/src/think/page.rs"]

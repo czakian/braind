@@ -2,6 +2,9 @@ import ProofIndex
 import Partitions
 import MaxSim
 import DecideVerify
+import ScanVerify
+import FoldVerify
+import EqVerify
 
 run_cmd Lean.Elab.Command.liftTermElabM do
   printProofIndex #[
@@ -25,5 +28,8 @@ run_cmd Lean.Elab.Command.liftTermElabM do
     `Verify.kaniFitPrecedence,
     `Verify.poolSignalPairSpec,
     `Verify.obligationPrecedesSpec,
-    `Verify.freshnessAdmit
+    `Verify.freshnessAdmit,
+    `Verify.containsToken,
+    `Verify.countTrue,
+    `Verify.bytesEqual
   ]

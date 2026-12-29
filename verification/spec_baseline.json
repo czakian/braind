@@ -1,0 +1,168 @@
+{
+  "schema": "brain-verify/spec-baseline@2",
+  "manifest": "verification/verify.toml",
+  "modules": {
+    "verification/Audit.lean": {
+      "order_digest": "bf58c90bff70343c176c88c44ed9af3c907531f619ec7ee20f93acdd3eb1a858",
+      "module_digest": "488832672bd5ae6bded4112ff6c16affb5a2f0adee758f777fdf62718c3ab549",
+      "decls": {
+        "<prelude>": "488832672bd5ae6bded4112ff6c16affb5a2f0adee758f777fdf62718c3ab549"
+      }
+    },
+    "verification/Controls.lean": {
+      "order_digest": "d8a41994ab857cba70a2810cb251cfcdadc66e79d4c2a6361226741b740d10b3",
+      "module_digest": "7d65300f20e17af4e814c330fe89a390b62f3963759a7355946ba50b5892d998",
+      "decls": {
+        "<prelude>": "091c48807a831d10c3767724f70f38dcd0b9fe74c64684c2819fa977c052f766",
+        "abbrev firstGapProp": "f85b230eaa1a0709ebac925a3477829fb39656d9403bc2529d2103be6e29eab9",
+        "abbrev pageLimitProp": "6d946344c777b21e93608cf86709e06ae213c4ebb2f5752810bcefe0a1f4c3c6",
+        "def cleared": "958e41e832136cc5bcb315b80ceeb4e599a72595b474b94e9f368265b07b7c76",
+        "def decision": "f3ff14d745b57955729cff70eb168142d08c3edf9fe7a94a4881d89af39e6b85",
+        "theorem firstGap": "a0939ed41d79a1ae6415af0453d52afb6c69160fefa1984cecfeb8d36b5d5099",
+        "theorem pageLimit": "2f5c6025733b4ca54ed92e7d8c6300d63eb5c0a5c88719d036536a6579940c9f",
+        "theorem sat": "c466b1dc2c68b1b5862b8923f5d2dffcd449f8c12d68e18a25428cee391ae7d4"
+      }
+    },
+    "verification/DecideVerify.lean": {
+      "order_digest": "147a8907acda8ce7cbad04e6b8c8dc29ff909a05f4198bf26a23304dbf8fe1e7",
+      "module_digest": "aceadd902c81290b017fabdbdb4e8ee3172900bfdce77277f784c2861c6b1bb5",
+      "decls": {
+        "<prelude>": "67d00656c1892a38b08938ae438d3d2a5e83969b9ebe8ff249bc49587dca7687",
+        "abbrev aeneasFitBoundsProp": "c7c1e345b86cdc31e1f039e29c14cfb3ce6093a9dadf862a0e84a3005f2527ea",
+        "abbrev booleanPairConsensusProp": "a843adc5d88e3b2c27c0e231e2e3476cd638af9af0f2e7a6345f67099a4bfaa2",
+        "abbrev budgetAdmitProp": "11aab6b8f1a9dc61fa3f0fb258793a2b604a45a617a82b6ed900f4751f1d170e",
+        "abbrev checkElisionBoundsProp": "118863359d6235cab4408047e6b2a18b064d8c7650f91a35cee454faecc16d13",
+        "abbrev freshnessAdmitProp": "7d73a93021f6d4a23916fb3c5e2ef1aa1e5afc063c7d1108b25b2b2b586d2c2b",
+        "abbrev haltingBoundsProp": "ce5881517464c438a13c0521cb76611d1e5da522d31e2d702d1679b33fa8e50b",
+        "abbrev hasAnyCheckIffProp": "aa721c37a09ab486945439c5bb5c4451559e7b13c914eca0b28de694ab32454d",
+        "abbrev kaniFitPrecedenceProp": "339f8249dd9c516347f9d4f4767d5c6f560929f42e8e1ce5196112737627b887",
+        "abbrev obligationPrecedesSpecProp": "5a3bd9f5f8258c7b012cfbbe25f964e242b946b132fcb9bd25af320d3baed56f",
+        "abbrev poolSignalPairSpecProp": "374aa4e9ac1cb2aacded100e97ae98e7add21cbd3616d7b87d6e2b1a198ec0fa",
+        "abbrev triageEvalV2Prop": "a23af64260011d643dd25d91305145e13fc95f09ef2ea5df63fda6362e9784cc",
+        "def budgetSpec": "865c71d9b932cf80250f2f6d4a4f7d8558c5d44be398fc0edcba38d624e3080a",
+        "def fanInFactorNat": "4c2e165d2ba015cf0ea042fdba6c826464c967d68c12cd0923cd4fb29356b98f",
+        "def freshnessSpec": "6629be9e55e5e42865df599c98d493f1bb2a0e74dfa0b78556a35caaaf3de150",
+        "def missingBitNat": "568dc236dc47042523a2f4654faf7cfe3a1ae8d87a9281015461281ddb4db5ee",
+        "def mulBpNat": "d00840df9c183b2c15649896abee578751e02ea2141f3f5ccb871087d93fc5d5",
+        "def pairBoolSpec": "cd81f1e1c204505a297cc45f5801e8cebe22d0fce48d55da53b37ba89df61920",
+        "def scoreNat": "b8a491ca9bda9335dae496c98a58da4ce2bb32e86f80d8b29e7b0f047d5f73ac",
+        "def sig0Nat": "72d6c72c212eb4416e5e7cfca2d41f971c69630a02b37c0c1620013518ba06a9",
+        "def signalValid": "0bf649eee3641feeb44b820156f4ea8623c9848629f26812198f3147ec15fa1a",
+        "def specEvalV2": "ee799edd065c8f37ea82c4611c031b76e327f3b3df54e1ae96666297e2c71213",
+        "def specValidate": "fb00a202a1e6bf1eda18a5f9c7021f7acb3ca931ad42eb5bca0b1bdfad4f9c60",
+        "def wavg2Nat": "17649aaa1b7643936d6762cfc39e25679c45dc2fffc4610103ceb0e0cb9138be",
+        "def wavg3Nat": "1192a23f9cc796fda08e653cfe28dbfb8385913ce87d95aae28f6ef3ce522248",
+        "theorem aeneasFitBounds": "757269c03e0b88de6d555980146473bc15b5fbb8ffeaeac804ffc957b6d2ee63",
+        "theorem booleanPairConsensus": "974d45cfe8ee9c8e6c0d90f3625004e4e5297412ca565f0e14d61a9c7d04f054",
+        "theorem budgetAdmit": "15bc3253bd86ddbd88d0d1fcddd72e3468d49fd411eae00b92c3e401501e8ec1",
+        "theorem cast_u16_u32": "13ed6f086a4abe0aeb2a21545c912aa205ffc4470e49d03a04404c8cdca58b91",
+        "theorem cast_u32_u16": "b38cbf82589c4716a82c81106d5a33465cd9423575f9ee89df93a88113ab5741",
+        "theorem checkElisionBounds": "d7b001ae2853d4bfeabbd9a8c9cd346e8691d2f450cc703f582e6e69f7df0b9e",
+        "theorem fan_in_bounds": "d8c364197186d1c9a7c2adc7befa856ebdee21737a08ca0fa2334cebd0848dd3",
+        "theorem fan_in_eq": "689f2956da20998c81f59a09afd7d5fce91dec25943ce23f9d2e763034d07741",
+        "theorem freshnessAdmit": "2630237952c5b12d031d9538612867e92ee34680be654ae6a2a947a3fa650088",
+        "theorem haltingBounds": "a2e853c21fd8f0d5f76c0a925fe77c7550f193d36936e794263c18643f3d5468",
+        "theorem hasAnyCheckIff": "05a9ae67c12d7e6aee19431db26fb4175cf6fc238edb65fde92d7a5b5c212727",
+        "theorem ite_neg": "6195f94fc43fd0cf6577c1e4895aa4ba137fde9ff31b51375ef991a7fd31ff1a",
+        "theorem ite_pos": "5d1dc6a067dd56da016b5a4fec2a1c9b5e1627298849a69e41a5c59b6a95072a",
+        "theorem kaniFitPrecedence": "2a53d9afbc58a631f736d27171d2fca83f55541162f26aafc1df2c2da4f61de7",
+        "theorem missing_bit_eq": "f57b064e13710ad1de0f4ef12215a7a9bccfdca0b019dee4de840766152fb51d",
+        "theorem mulBpNat_le_10000": "0a32f347970abe25373ac8fb6720630929fba92ceba879959f4a63ea12214b5c",
+        "theorem mul_bp_spec": "c1489c1ff922720625b91533a7348113a8494a2b677209f323981d1bb2a5e7cc",
+        "theorem obligationPrecedesSpec": "d0d9b4b47465082f1fdc2be8c163e2a85fc1829585064fa6d56895b665752e44",
+        "theorem poolSignalPairSpec": "cd0c05f6e1244d641037d67ca81a21506c9970be0de5ab31fccaad07d205043b",
+        "theorem sig0_eq": "ac97a1d8ab7433fb4332009ef04366c29013ff6fe0ac8c683fd19d0d1b101c4b",
+        "theorem sig0_le_of_valid": "84f6e5930f0d3408a1f5a28b50eee7fc5f0bff5047702874951b69c8f7ccc2f4",
+        "theorem specValidate_signals": "314f42d0e33a5f942ef4f8c4579ccc7a9cf5e6367e876e0c000c8fb9fb9b0d05",
+        "theorem triageEvalV2": "29fdd299b8f7dd6efd8f63fd3ce1c35fae6319eacfc57af51e8b2c6b88868cb5",
+        "theorem validate_signal_eq": "3d931f1d58ed53cd297d38af1d624d942491fca981fa8aaee9a775722dc26b56",
+        "theorem wavg2Nat_le_10000": "cc12d35d8657697ef43e40311c99918e4836a3011f19880e127dd188a8f74a8c",
+        "theorem wavg2_spec": "a0d6913df08d7bce993841c38032e0e42414bdb23226594597fd267b20b4f117",
+        "theorem wavg3Nat_le_10000": "716999f4f3372f0ecda6f80ea7655393722b535daa837ccac779dde57305e9ee",
+        "theorem wavg3_spec": "041d7f57bc22364edacaadb5d329c1be5d300447b8c2c13020b9b01c72fee175"
+      }
+    },
+    "verification/EqVerify.lean": {
+      "order_digest": "9e137a8c3237f9e72ca950fa774ad8bd704ebfb5685b59d56511d54a147d7421",
+      "module_digest": "cae98a6dea6957dc3c4ff35131ef47fa93d484a7ce0ff27a2378756622f35ccb",
+      "decls": {
+        "<prelude>": "6cf10497befe1c9484978dc460985dde0ecded65bdb9052ae2aac8c0b95d458d",
+        "abbrev bytesEqualProp": "d9454cee6a9a6aa0169d13a1baa336a6831518ba86f366ffd91224ed62cc71f9",
+        "theorem bytesEqual": "85d8b86e574daf8903599d457bf977160a7eab87d8887de29f81ae064e46ecf3",
+        "theorem eqLoop_spec": "12e31b36c1c9f3bd6c3b98fde15cba6c0a679941e6469db900366616317f9d51",
+        "theorem hz": "240c04399f3f533c5162cb4be9a9cf4b9a3233ee71642c4abb51fd5927db8da4"
+      }
+    },
+    "verification/FoldVerify.lean": {
+      "order_digest": "4ccfdcdfab06f937109a532fe0e948769548e5c1a67d6cf7a06870940981af61",
+      "module_digest": "61e0e5ac4c090997c73d5dbee522433d0aef1fb5747df684ccb8f8d65c997da3",
+      "decls": {
+        "<prelude>": "768d14b80058f42095c84c915fcfa68485fd3ffb987709cd3991df2cfc0745fb",
+        "abbrev countTrueProp": "80c4ca54a297619d352b8d5ca7a9872865b21035c2a7a7e04b5d8b59925f30b8",
+        "def countPrefix": "c7b6f3467f2ea269e4719ade34a4c50e40d3bb019485cc08aa7d32cbf4481b12",
+        "theorem countLoop_spec": "d4808bb4e0409634065827eb29f90d49da2a4ab7cdf38811e5d53be11c958eb1",
+        "theorem countPrefix_le_left": "054d1b86e54f29b0943a29710da2b63729e5245f75d23fb36cbf79aad8c24927",
+        "theorem countPrefix_succ": "940912f2c86fee1231dabddec305c5dd713312d3cfd6b2fb084ad6f97535d7f2",
+        "theorem countTrue": "6d90217ad4e9513dae3b00313161a03dfabe8a0a052f8a04baa12a7991b76146",
+        "theorem hz": "240c04399f3f533c5162cb4be9a9cf4b9a3233ee71642c4abb51fd5927db8da4"
+      }
+    },
+    "verification/MaxSim.lean": {
+      "order_digest": "366f09911476bcf35cfb8a37563135c1934fefecc157f7740dfc01d3031bede0",
+      "module_digest": "11ad7655cf878f76210da511a83f7c376dee7a7af38814e27365ee7450cdf4f6",
+      "decls": {
+        "<prelude>": "b55d2f21f7f1cc508f422aa6a35938c178ff067c8041e369a2dc621977716fe5",
+        "abbrev bestLeProp": "5c2af796c7118716e95c0ce19dce13ec2b8becd1808600ba6e857fd8c11da725",
+        "abbrev dominatesProp": "35ae1869b725d1cf923c78706deda2f8f79d353bcee2e81af6b4db34e5558e7a",
+        "abbrev jointRerankProp": "79c8dd141e7e44331be5b23ddbeb7abaf82413fff49242e7133ed289087d0fa8",
+        "abbrev scoreProp": "6709ab86af1881ccf6ee4447be94ca329e461642c09a966ea82828c264315bff",
+        "abbrev singletonPoolsProp": "3e6c3d1620945fafa00ffc6d017a5db9e405b18234a30b2cb9b12bca81cc3156",
+        "def blend": "9d62d7721ba24d3d8f38e00a7dd990d09472da516ec508bf5882e74408e612f9",
+        "def exactOps": "9a96da381b17cf69dfcf7234168e6521bb4273e6362f8793e63f6985e5284343",
+        "def integerDots": "d7371a6299564ecf5eaa53a272639a5c00303b67e5a19f82ab09468d01472530",
+        "def row": "bce6a2e2a9b0134362b3687d1316e93046476504232bb5d66d0a90d40aa69ce8",
+        "def total": "f18ca0b11fb289630db88a5defe3144bd560bcc96082d9f0c92e732faf95c30a",
+        "structure Backend": "aec57168123ece8041199fabf7df3ceb47ac1af0de77a93718cab67c21ecfbef",
+        "structure Ops": "6a2b15e0b32d89708f169f04263333256708f11b24160fa0c0597d3ef1531e52",
+        "theorem best_le": "4b26b739b2a096b57671a49a178eb39d2908a171f8ab9960952ffd6cdbc4bde2",
+        "theorem dominates": "4951a226f8bc191682c8372609213aaaa4017412ffff31087496022eddf66538",
+        "theorem jointRerank": "8681290f7efb94f8cc2af710d2581e342fa0bca34630f154f352eaad3c802baf",
+        "theorem score": "59c2ef027df20355dc79d4f09e15e02be8bbaea91b4bd69e6d3bf7ed322dabe8",
+        "theorem singletonPools": "eda4ac350f4b688ed0136ab2a7e6b5b6a5bd44233a3e50dc68792b49c2f7fc09",
+        "theorem token": "2701e74cfb354b69936cd076ca473fa4e935fa2a16396f4464f2794e84a31569"
+      }
+    },
+    "verification/Partitions.lean": {
+      "order_digest": "535908fc2249053bc2d5d3a03eb1c74328ebbc718389a10bcacb43dd518b41f4",
+      "module_digest": "ad0ad4761be4b3540fb5127965cf23ccf0dfdd92a4f592bfae47caf74a8d0747",
+      "decls": {
+        "<prelude>": "a434835d30f35102e82d86cbe977ddacc1a0297e44d865ca8504d4c8f2f4e702",
+        "abbrev densePruningCanLoseWinnerProp": "c14d8bcff6d1befd0c38c0e4eacfffda00e4ab4a9da57c4bba0a0dce08494894",
+        "abbrev exactPageProp": "2d8e8fd01ba61e8ccd58973e37e3ee5f6792cda880ab12cc3f86910c917d068b",
+        "abbrev mergePrefixProp": "9bd68d6d26b482d65b7242ed5560aa64a13b1dfb616099ea95a315873b810338",
+        "def retained": "bcc4893cb54f5e64d8d68e13921f5ad41a4c5541dc9b85d2c5abb3b13e3db4ce",
+        "theorem densePruningCanLoseWinner": "a20172286d317b0802e48965a69cd473836542a5952f5f3d2adb8449834fd9d6",
+        "theorem exactPage": "ec61ad703b91d08debc03114dc064b741539f2a87b966fca151cd469e1046ca9",
+        "theorem localRank": "1b5cf755be16e49f2c3d9cb991cff11ee7476c5d306cea6aa1447a7a4e713fbd",
+        "theorem mergePrefix": "cfb991d123aca318b7044b2faf731e48dc5ecbc38009ed8c2912d0a5c0daeefe"
+      }
+    },
+    "verification/ScanVerify.lean": {
+      "order_digest": "9af8f3af44e391fe04fbde2dd2a730d0098cc308eb1aba8d207d9ea6c15e2bff",
+      "module_digest": "5a1c0b2b62e85c1024940ed213e87ffee5bc07511ffeedbe6a795ae894eb6786",
+      "decls": {
+        "<prelude>": "9b18151c7d8aab3f43a70db56e095607ddd859f7e769b31529f1997477d2bfa6",
+        "abbrev containsTokenProp": "e0124cdb34e0783026f9cf55785bd5c68f688da3dea53af0dd78265290be0ea2",
+        "def occursAt": "39b7d00287a87e46f0383c4cdf8be386f254bdb108334ac0604e169e2b54caed",
+        "def segEq": "7346396d5faf506e57bebb8c3d6d53d57aaa7b161e3d26e9dbd0718fe96a8bb1",
+        "theorem UScalar_eq_of_val_eq": "ea5cde0977a578dc68e1bcb744f2913b010d1e12dd485c34beaed8d1747d70d5",
+        "theorem containsToken": "103ab3765452d791d25470202fc1181b2bd8bfa2aae167b6d892d4e49e83776a",
+        "theorem hz": "79c1e4b264fbb82011ab3ae28b9b056393a8c9a5fa4aa0c21cb1af2cd5eb6327",
+        "theorem inner_spec": "8593ad5a3d688ce42bb57ed591a587679f2b4653f32d4ad8e4dec8ab09d73c5c",
+        "theorem outer_spec": "0e9d467c7b05b3c994095f881f12e03928d2507a906d80ce12e19a44bdf90499",
+        "theorem segEq_empty": "bcd350c29608c54c0c3c70a85a8abeb28c1ed753b6338a58f459d79e70b508d0",
+        "theorem segEq_snoc": "3cd1969f909bb812789fd77689c0c82c8f5b60d3d940d68f343428980862a78b"
+      }
+    }
+  }
+}

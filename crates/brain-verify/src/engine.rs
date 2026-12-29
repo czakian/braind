@@ -281,7 +281,7 @@ struct AuditResult {
     axioms_union: Vec<String>,
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     format!("{:x}", hasher.finalize())
@@ -429,15 +429,17 @@ fn run_bounded_command_inner(
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().map_err(|e| {
-        if e.kind() == ErrorKind::NotFound {
-            VerifyError::Io(e)
-        } else {
-            VerifyError::CommandFailed {
-                step: step.to_string(),
-                detail: format!("failed to spawn {}: {e}", program.display()),
-            }
-        }
+    // Every spawn failure carries step, program, and working directory —
+    // including NotFound (vanished binary, relative hit, missing script
+    // interpreter), which must never surface as a context-free I/O error.
+    // Status probes still report absence through their generic error arm.
+    let mut child = cmd.spawn().map_err(|e| VerifyError::CommandFailed {
+        step: step.to_string(),
+        detail: format!(
+            "failed to spawn {} in {}: {e}",
+            program.display(),
+            cwd.display()
+        ),
     })?;
     let pgid = child.id();
     let stdout_pipe = child.stdout.take();
@@ -711,28 +713,102 @@ fn probe_tool(binary: &Path, args: &[&str], cwd: Option<&Path>) -> ToolProbe {
     }
 }
 
+/// Pure search core for [`resolve_toolchain_bin`]: prefer `path_var` entries,
+/// otherwise check `$HOME/.elan/bin`, `$HOME/.local/bin`, and
+/// `$HOME/.cargo/bin`. Returns the hit plus every directory searched, so
+/// missing-backend diagnostics can name where the binary was looked for.
+/// Takes `path_var`/`home`/`cwd` explicitly so tests never mutate process
+/// env or the process working directory.
+///
+/// Hits resolve to stable absolute paths: children spawn in scratch/backend
+/// working directories, so a relative `PATH` entry (resolved against `cwd`,
+/// production: the caller's directory) would otherwise fail at spawn. Only
+/// the containing directory is canonicalized; the invoked basename is
+/// preserved, because multicall proxies (elan-style `argv[0]` dispatch)
+/// change behavior when the final component is dereferenced. A hit that
+/// vanishes mid-resolution is skipped like a miss.
+fn search_toolchain_bin(
+    name: &str,
+    path_var: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+    cwd: &Path,
+) -> (Option<PathBuf>, Vec<String>) {
+    let probe = |dir: PathBuf| -> Option<PathBuf> {
+        let base = if dir.is_absolute() {
+            dir
+        } else {
+            cwd.join(dir)
+        };
+        // Canonicalize the directory only: resolving the final component
+        // would dereference a proxy symlink into a foreign directory and
+        // lose the invoked basename.
+        let canon_dir = std::fs::canonicalize(&base).ok()?;
+        let hit = canon_dir.join(name);
+        hit.is_file().then_some(hit)
+    };
+    let mut searched = Vec::new();
+    if let Some(path_var) = path_var {
+        for dir in std::env::split_paths(path_var) {
+            searched.push(dir.display().to_string());
+            if let Some(hit) = probe(dir) {
+                return (Some(hit), searched);
+            }
+        }
+    }
+    if let Some(home) = home {
+        for rel in [".elan/bin", ".local/bin", ".cargo/bin"] {
+            let dir = home.join(rel);
+            searched.push(dir.display().to_string());
+            if let Some(hit) = probe(dir) {
+                return (Some(hit), searched);
+            }
+        }
+    }
+    (None, searched)
+}
+
 /// Resolve a standard toolchain binary (`lean`, `lake`, `charon`, `aeneas`):
 /// prefer `PATH` when present, otherwise check `$HOME/.elan/bin`, `$HOME/.local/bin`,
 /// and `$HOME/.cargo/bin` so minimal `systemd --user` environments still work.
+/// Falls back to the bare name for status probes, which must tolerate absence;
+/// replay paths must use [`resolve_toolchain_bin_checked`] instead so a
+/// missing backend fails with step context rather than a bare spawn `ENOENT`.
 fn resolve_toolchain_bin(name: &str) -> PathBuf {
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join(name);
-            if cand.is_file() {
-                return cand;
-            }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let (hit, _) = search_toolchain_bin(
+        name,
+        std::env::var_os("PATH").as_deref(),
+        home.as_deref(),
+        Path::new("."),
+    );
+    hit.unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// Missing-backend diagnostic: names the binary, the replay step that needs
+/// it, and every directory searched, so a bare spawn `ENOENT` can never
+/// surface without context.
+fn missing_backend_error(name: &str, step: &str, searched: &[String]) -> VerifyError {
+    VerifyError::Toolchain(format!(
+        "missing backend binary `{name}` for replay step `{step}`: searched {} (provision the pinned toolchain instead of relying on PATH fallback)",
+        if searched.is_empty() {
+            "no directories (PATH and HOME are both unset)".to_string()
+        } else {
+            searched.join(", ")
         }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        for rel in [".elan/bin", ".local/bin", ".cargo/bin"] {
-            let cand = home.join(rel).join(name);
-            if cand.is_file() {
-                return cand;
-            }
-        }
-    }
-    PathBuf::from(name)
+    ))
+}
+
+/// Resolve a toolchain binary for a replay step, failing closed with the
+/// step name, binary name, and every searched directory when absent.
+fn resolve_toolchain_bin_checked(name: &str, step: &str) -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let (hit, searched) = search_toolchain_bin(
+        name,
+        std::env::var_os("PATH").as_deref(),
+        home.as_deref(),
+        Path::new("."),
+    );
+    hit.ok_or_else(|| missing_backend_error(name, step, &searched))
 }
 
 /// Inspect local `lean`, `lake`, `charon`, `aeneas`, and backend availability
@@ -890,6 +966,58 @@ fn acquire_manifest_bytes(canonical_root: &Path, manifest_path: &Path) -> Result
     acquire_contained_bytes(canonical_root, &rel, "manifest_path")
 }
 
+/// Kernel-bypass tokens invisible to `#print axioms` auditing: a source-local
+/// `set_option debug.skipKernelTC` (or an unchecked-declaration API call)
+/// still reports a clean axiom bill, so captured code inputs are scanned
+/// textually before the replay build runs (defense in depth).
+const KERNEL_BYPASS_TOKENS: [&[u8]; 2] = [b"skipKernelTC", b"addDeclWithoutChecking"];
+
+/// Scans every `copy_sources` entry ending in `.lean`/`.toml` for
+/// kernel-bypass tokens; rejects the snapshot on the first hit.
+/// Non-code inputs (notes, manifests, receipts) are out of scope by design:
+/// they are never elaborated.
+pub fn check_kernel_integrity(
+    files: &BTreeMap<String, Vec<u8>>,
+    copy_sources: &BTreeSet<String>,
+) -> Result<()> {
+    for norm in copy_sources {
+        if !(norm.ends_with(".lean") || norm.ends_with(".toml")) {
+            continue;
+        }
+        if let Some(bytes) = files.get(norm) {
+            for token in KERNEL_BYPASS_TOKENS {
+                if crate::integrity_kernel::contains_token(bytes, token) {
+                    return Err(VerifyError::KernelIntegrityViolation {
+                        path: norm.clone(),
+                        token: String::from_utf8_lossy(token).into_owned(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Scan Aeneas-generated `.lean` bytes for kernel-bypass tokens before any
+/// generated module is compiled, in both baseline and mutant extraction
+/// paths. The pinned generator is still trusted to translate faithfully;
+/// this check only ensures no bypass token reaches elaboration from any
+/// source, handwritten or generated.
+fn check_generated_integrity(work_dir: &Path, generated_lean_files: &[String]) -> Result<()> {
+    for rel in generated_lean_files {
+        let bytes = read_bounded_file(&work_dir.join(rel), MAX_ARTIFACT_BYTES)?;
+        for token in KERNEL_BYPASS_TOKENS {
+            if crate::integrity_kernel::contains_token(&bytes, token) {
+                return Err(VerifyError::KernelIntegrityViolation {
+                    path: rel.clone(),
+                    token: String::from_utf8_lossy(token).into_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn capture_snapshot_with_reader<F>(
     manifest_rel: String,
     manifest_bytes: Vec<u8>,
@@ -919,6 +1047,7 @@ where
         .iter()
         .map(|p| validate_rel_path(p, "copy_sources"))
         .collect::<Result<_>>()?;
+    check_kernel_integrity(&files, &copy_sources)?;
 
     let toolchain_norm = validate_rel_path(&manifest.toolchain_file, "toolchain_file")?;
     let toolchain_bytes = files
@@ -1124,7 +1253,7 @@ pub fn lean_path(data_dir: &Path, work_dir: &Path) -> Result<String> {
         "printenv".to_string(),
         "LEAN_PATH".to_string(),
     ];
-    let lake_bin = resolve_toolchain_bin("lake");
+    let lake_bin = resolve_toolchain_bin_checked("lake", "lake env printenv LEAN_PATH")?;
     let out = require_success(
         run_bounded_command(
             LEAN_PATH_TIMEOUT_SECS,
@@ -1230,19 +1359,25 @@ fn run_lean_module(
     lean_path_val: &str,
     timeout_secs: u64,
     memory_mib: u32,
+    json: bool,
 ) -> Result<CmdOutcome> {
     let mut args = vec![
         "-j1".to_string(),
         format!("-M{memory_mib}"),
         "-DwarningAsError=true".to_string(),
     ];
+    // Structured diagnostics for negative-classified handwritten modules:
+    // severity boundaries keep program output out of error records.
+    if json {
+        args.push("--json".to_string());
+    }
     if emit_olean {
         args.push("-o".to_string());
         args.push(format!("{module_name}.olean"));
     }
     args.push(format!("{module_name}.lean"));
     let tmp_str = work_dir.display().to_string();
-    let lean_bin = resolve_toolchain_bin("lean");
+    let lean_bin = resolve_toolchain_bin_checked("lean", &format!("lean {module_name}"))?;
     run_bounded_command(
         timeout_secs,
         &lean_bin,
@@ -1272,7 +1407,13 @@ fn normalize_claims(raw_claims: Vec<RawProofClaim>) -> Vec<ClaimRecord> {
     claims
 }
 
-const REPLAY_POLICY_VERSION: &str = "engine-driver@3";
+/// Acceptance policy: bump when negative-control classification or obligation
+/// checking changes what evidence a receipt certifies, so receipts from
+/// older policies fail freshness instead of silently inheriting weaker
+/// rules. @5: conjunctive full-shape markers for every multi-part Lean
+/// diagnostic, engine/handwritten marker separation, per-record
+/// expectation matching (full-review H1+M2).
+const REPLAY_POLICY_VERSION: &str = "engine-driver@5";
 
 fn parse_expected_index_ordered(expected_bytes: &[u8]) -> Result<Vec<RawProofClaim>> {
     let expected_val: Value = serde_json::from_slice(expected_bytes).map_err(|e| {
@@ -1458,6 +1599,7 @@ fn run_engine_audit_driver(
             lean_path_val,
             opts.timeout_secs,
             opts.memory_mib,
+            false,
         )?,
         "lean __brain_verify_proof_index",
     )?;
@@ -1638,6 +1780,7 @@ fn run_engine_audit_driver(
         lean_path_val,
         opts.timeout_secs,
         opts.memory_mib,
+        false,
     )
 }
 
@@ -1663,6 +1806,7 @@ fn run_lean_and_audit(
                 lean_path_val,
                 opts.timeout_secs,
                 opts.memory_mib,
+                false,
             )?,
             "lean ProofIndex",
         )?;
@@ -1676,6 +1820,7 @@ fn run_lean_and_audit(
                 lean_path_val,
                 opts.timeout_secs,
                 opts.memory_mib,
+                false,
             )?,
             &format!("lean {}", module.name),
         )?;
@@ -1691,6 +1836,7 @@ fn run_lean_and_audit(
                 lean_path_val,
                 opts.timeout_secs,
                 opts.memory_mib,
+                false,
             )?,
             &format!("lean {}", audit.module),
         )?;
@@ -1786,12 +1932,59 @@ pub(crate) fn has_exact_once(haystack: &str, needle: &str) -> bool {
     !haystack[first + step..].contains(needle)
 }
 
-/// Classify whether a failed Lean invocation inside a negative-control run is
-/// a valid proof/typecheck rejection (`Ok(Some(combined_output))`), inconclusive
-/// infrastructure failure (`Err`), or unexpected success (`Ok(None)`).
-fn is_inconclusive_lean_diagnostic(combined: &str) -> bool {
-    let lower = combined.to_ascii_lowercase();
-    const MARKERS: [&str; 24] = [
+/// Severity of one Lean diagnostic record, by its `<file>:<line>:<col>:`
+/// header (plain `: error:` or qualified `: error(code):` shape). Returns
+/// `None` for non-header lines (`#eval` output, message continuations),
+/// which never classify on their own.
+fn diagnostic_severity(line: &str) -> Option<&str> {
+    for sev in ["error", "warning", "information"] {
+        let needle = format!(": {sev}");
+        let mut search = line;
+        let mut offset = 0usize;
+        while let Some(pos) = search.find(&needle) {
+            let abs = offset + pos;
+            let after = &line[abs + needle.len()..];
+            let next_ok = after.starts_with(':') || after.starts_with('(');
+            if next_ok {
+                let mut parts = line[..abs].rsplit(':');
+                let col_ok = parts
+                    .next()
+                    .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+                let line_ok = parts
+                    .next()
+                    .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+                if col_ok && line_ok {
+                    return Some(sev);
+                }
+            }
+            search = &line[abs + 1..];
+            offset = abs + 1;
+        }
+    }
+    None
+}
+
+/// Split combined Lean output into `(severity, record_text)` diagnostics. A
+/// record starts at a severity header line; following non-header lines
+/// (multi-line messages, `#eval` output) attach to the open record, and
+/// leading non-header output is dropped: only error records gate credit.
+fn split_lean_diagnostics(combined: &str) -> Vec<(String, String)> {
+    let mut records: Vec<(String, String)> = Vec::new();
+    for line in combined.split_inclusive('\n') {
+        if let Some(sev) = diagnostic_severity(line) {
+            records.push((sev.to_string(), line.to_string()));
+        } else if let Some((_, text)) = records.last_mut() {
+            text.push_str(line);
+        }
+    }
+    records
+}
+
+/// Classify whether a single Lean error record inside a negative-control run
+/// is an inconclusive infrastructure failure (resource/import/IO/parser).
+fn is_inconclusive_lean_diagnostic(record: &str) -> bool {
+    let lower = record.to_ascii_lowercase();
+    const MARKERS: [&str; 25] = [
         "(deterministic) timeout",
         "maxheartbeats",
         "maximum recursion depth",
@@ -1812,6 +2005,7 @@ fn is_inconclusive_lean_diagnostic(combined: &str) -> bool {
         "error code:",
         "permission denied",
         "unexpected token",
+        "unexpected end of input",
         "expected token",
         "expected command",
         "unterminated ",
@@ -1820,7 +2014,7 @@ fn is_inconclusive_lean_diagnostic(combined: &str) -> bool {
     if MARKERS.iter().any(|m| lower.contains(m)) {
         return true;
     }
-    if combined.contains("PANIC at ")
+    if record.contains("PANIC at ")
         || lower.contains("panicked at ")
         || lower.contains("kernel panic")
         || lower.contains("internal panic")
@@ -1833,28 +2027,92 @@ fn is_inconclusive_lean_diagnostic(combined: &str) -> bool {
     lower.contains("segmentation fault")
 }
 
-fn is_affirmative_proof_rejection(combined: &str) -> bool {
-    const PROOF_MARKERS: [&str; 17] = [
-        "unsolved goals",
-        "type mismatch",
-        "Type mismatch",
-        "application type mismatch",
-        "failed to synthesize",
+/// Whether a single diagnostic is an affirmative proof/typecheck rejection.
+///
+/// Every multi-part genuine diagnostic is a CONJUNCTION: all phrases must
+/// occur in the same message, so a bare `IO.userError` carrying one short
+/// phrase ("type mismatch", "Function expected", ...) is inconclusive.
+/// Each conjunction below was transcribed from a genuine Lean 4.36
+/// diagnostic; single-phrase markers that no genuine diagnostic emits
+/// (lowercase "type mismatch", "application type mismatch",
+/// "invalid alternative", "no goals to be solved", bare
+/// "simp made no progress") were deleted, not shaped.
+///
+/// `engine_path` separates engine-authored audit markers ("obligation ",
+/// "unapproved axiom", "expected a theorem, got") from handwritten-module
+/// diagnostics: they never apply on the handwritten path, and the audit
+/// step runs only after every module step exited 0 (so its failures come
+/// from the driver itself, not mutant re-elaboration). Atomic single-line
+/// diagnostics
+/// (sorry, backtick simp, capital No-goals, kernel prefix with payload)
+/// are complete as observed and apply on both paths.
+///
+/// Residual trust (documented): arbitrary Lean metaprograms can
+/// manufacture even a full shape, so negative sources remain trusted
+/// to be operator-authored tests rather than adversarial payloads.
+fn is_affirmative_proof_rejection(combined: &str, engine_path: bool) -> bool {
+    // `decide` ran to completion and refuted the goal proposition: the
+    // proof is definitively rejected, not inconclusive. (Item E: the
+    // `eq-bytes-equal-length-arm-returns-true` mutant fails exactly this
+    // way.) Resource-exhaustion during `decide` still reports
+    // "(deterministic) timeout" etc., which the inconclusive check
+    // vetoes before this allowlist is consulted.
+    const STRUCTURED_MARKERS: [&[&str]; 9] = [
+        // Genuine application-shape diagnostic: `Function expected at
+        // <term> but this term has type <type>` (+ explanatory note).
+        &["Function expected at", "but this term has type"],
+        // Genuine decide refutation always terminates with the false result.
+        &["Tactic `decide` proved that the proposition", "is false"],
+        // Genuine elaborator mismatch: header, offending term, its type,
+        // and the expected type.
+        &["Type mismatch", "has type", "but is expected to have type"],
+        // Genuine wrong-argument diagnostic (capital A in Lean 4.36).
+        &["Application type mismatch", "in the application"],
+        // Genuine instance-resolution failure.
+        &["failed to synthesize", "type class"],
+        // Genuine leftover goals always display at least one turnstile goal.
+        &["unsolved goals", "⊢"],
+        // Genuine omega failure names the goal.
+        &["omega could not prove", "goal"],
+        // Genuine bad-case diagnostic (capital I in Lean 4.36).
+        &["Invalid alternative", "Expected"],
+        // Genuine elaborator definitional-equality failure (the
+        // `show`/`change` tactic shape is covered by the tactic-failed
+        // pattern below).
+        &["Not a definitional equality", "right-hand side"],
+    ];
+    if STRUCTURED_MARKERS
+        .iter()
+        .any(|conj| conj.iter().all(|phrase| combined.contains(phrase)))
+    {
+        return true;
+    }
+    // Atomic single-line diagnostics, complete as observed on Lean 4.36.
+    // Human output quotes sorry with apostrophes, `--json` with backticks:
+    // both renderings are genuine, one per diagnostic path.
+    const ATOMIC_MARKERS: [&str; 4] = [
         "declaration uses 'sorry'",
         "declaration uses `sorry`",
-        "unapproved axiom",
-        "expected a theorem, got",
-        "omega could not prove",
-        "simp made no progress",
         "`simp` made no progress",
-        "no goals to be solved",
-        "invalid alternative",
-        "is not definitionally equal",
-        "(kernel)",
-        "obligation ",
+        "No goals to be solved",
     ];
-    if PROOF_MARKERS.iter().any(|m| combined.contains(m)) {
+    if ATOMIC_MARKERS.iter().any(|m| combined.contains(m)) {
         return true;
+    }
+    // Kernel diagnostics always carry a payload after the prefix; a bare
+    // "(kernel)" with nothing following matches no genuine diagnostic.
+    if combined.contains("(kernel) ") {
+        return true;
+    }
+    if engine_path {
+        const ENGINE_MARKERS: [&str; 3] = [
+            "obligation ",
+            "unapproved axiom",
+            "expected a theorem, got",
+        ];
+        if ENGINE_MARKERS.iter().any(|m| combined.contains(m)) {
+            return true;
+        }
     }
     let lower = combined.to_ascii_lowercase();
     (lower.contains("tactic `") || lower.contains("tactic '")) && lower.contains("failed")
@@ -1863,13 +2121,39 @@ fn is_affirmative_proof_rejection(combined: &str) -> bool {
 /// Classify whether a failed Lean invocation inside a negative-control run is
 /// a valid proof/typecheck rejection (`Ok(Some(combined_output))`), inconclusive
 /// infrastructure failure (`Err`), or unexpected success (`Ok(None)`).
+/// Match a negative's `expect_substring` against the DECODED rejection
+/// diagnostics — never raw serialized output, where JSON escaping hides
+/// quoted text and information records plus metadata keys (`endPos`)
+/// forge false attributions. The complete expectation must occur within
+/// ONE eligible record: joining records would manufacture substrings
+/// across diagnostic boundaries that no diagnostic emitted. The raw
+/// output rides along for mismatch troubleshooting only.
+fn check_negative_expectation(
+    search_records: &[String],
+    raw_output: &str,
+    expected_sub: &str,
+    neg_name: &str,
+) -> Result<()> {
+    if search_records.iter().any(|r| r.contains(expected_sub)) {
+        return Ok(());
+    }
+    Err(VerifyError::NegativeMismatch {
+        name: neg_name.to_string(),
+        detail: format!(
+            "mutant failed as expected, but no single rejection diagnostic contained {expected_sub:?}.\n--- searched ---\n{}\n--- raw output ---\n{raw_output}",
+            search_records.join("\n")
+        ),
+    })
+}
+
 fn evaluate_negative_module_step(
     neg_name: &str,
     module_name: &str,
     mut_gen_mods: &[String],
     out: CmdOutcome,
     expect_substring: Option<&str>,
-) -> Result<Option<String>> {
+    json: bool,
+) -> Result<Option<(Vec<String>, String)>> {
     // Generated extraction modules and unchanged ProofIndex helper MUST
     // compile cleanly so negative-control credit requires handwritten
     // proof or audit-driver rejection, never broken generated defs.
@@ -1884,19 +2168,26 @@ fn evaluate_negative_module_step(
         })?;
         return Ok(None);
     }
-    classify_negative_lean_outcome(
-        neg_name,
-        &format!("lean {module_name}"),
-        &out,
-        expect_substring,
-    )
+    if json {
+        classify_negative_lean_json(neg_name, &format!("lean {module_name}"), &out)
+    } else {
+        classify_negative_lean_outcome(
+            neg_name,
+            &format!("lean {module_name}"),
+            &out,
+            expect_substring,
+        )
+    }
 }
 
-pub(crate) fn classify_negative_lean_outcome(
+/// Shared process-level gate for negative-control Lean classification:
+/// infrastructure failures (timeout/kill/truncation/non-1 exit) are
+/// inconclusive; success is `Ok(None)` (no failure to credit); otherwise
+/// returns the combined output for diagnostic classification.
+fn negative_outcome_gate(
     neg_name: &str,
     step: &str,
     out: &CmdOutcome,
-    _expect_substring: Option<&str>,
 ) -> Result<Option<String>> {
     if out.timed_out
         || out.pipes_open
@@ -1924,23 +2215,139 @@ pub(crate) fn classify_negative_lean_outcome(
             ),
         });
     }
-    let combined = format!("{}\n{}", out.stdout, out.stderr);
-    if is_inconclusive_lean_diagnostic(&combined) {
-        return Err(VerifyError::NegativeMismatch {
-            name: neg_name.to_string(),
-            detail: format!("{step} reported inconclusive Lean resource/import/IO/parser failure:\n{combined}"),
-        });
-    }
-    let accepted = is_affirmative_proof_rejection(&combined);
-    if !accepted {
+    Ok(Some(format!("{}\n{}", out.stdout, out.stderr)))
+}
+
+/// Minimal `lean --json` diagnostic: only severity and message participate
+/// in classification; positions and kinds are ignored.
+#[derive(Debug, serde::Deserialize)]
+struct LeanJsonDiagnostic {
+    severity: String,
+    data: String,
+}
+
+/// Classify a failed `lean --json` handwritten-module step: parse the
+/// structured diagnostics and require EVERY error-severity message to be a
+/// recognized proof/typecheck rejection. Severity boundaries are
+/// authoritative, so `#eval`/information output can never join an error
+/// record regardless of ordering. Anything unparseable, any non-blank
+/// stderr (lean prints nothing there), and any zero-error failure are
+/// inconclusive. On credit returns `(search_text, raw)`: `expect_substring`
+/// matches the DECODED error messages (no JSON escaping, no information
+/// records, no serialization metadata); the raw output is preserved for
+/// troubleshooting mismatch details.
+fn classify_negative_lean_json(
+    neg_name: &str,
+    step: &str,
+    out: &CmdOutcome,
+) -> Result<Option<(Vec<String>, String)>> {
+    let combined = match negative_outcome_gate(neg_name, step, out)? {
+        None => return Ok(None),
+        Some(combined) => combined,
+    };
+    if !out.stderr.trim().is_empty() {
         return Err(VerifyError::NegativeMismatch {
             name: neg_name.to_string(),
             detail: format!(
-                "{step} failed without an affirmative proof/typecheck rejection diagnostic:\n{combined}"
+                "{step} emitted unstructured stderr alongside --json diagnostics (inconclusive):\n{}",
+                out.stderr
             ),
         });
     }
-    Ok(Some(combined))
+    let mut errors: Vec<String> = Vec::new();
+    for line in out.stdout.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let diag: LeanJsonDiagnostic = serde_json::from_str(line).map_err(|e| {
+            VerifyError::NegativeMismatch {
+                name: neg_name.to_string(),
+                detail: format!("{step} emitted unparseable --json diagnostics (inconclusive): {e}"),
+            }
+        })?;
+        if diag.severity == "error" {
+            errors.push(diag.data);
+        }
+    }
+    if errors.is_empty() {
+        return Err(VerifyError::NegativeMismatch {
+            name: neg_name.to_string(),
+            detail: format!("{step} exited 1 with no error diagnostic to classify:\n{combined}"),
+        });
+    }
+    for err in &errors {
+        if is_inconclusive_lean_diagnostic(err) {
+            return Err(VerifyError::NegativeMismatch {
+                name: neg_name.to_string(),
+                detail: format!(
+                    "{step} reported inconclusive Lean resource/import/IO/parser failure:\n{err}"
+                ),
+            });
+        }
+        if !is_affirmative_proof_rejection(err, false) {
+            return Err(VerifyError::NegativeMismatch {
+                name: neg_name.to_string(),
+                detail: format!(
+                    "{step} failed with an unrecognized error diagnostic (inconclusive, not proof evidence):\n{err}"
+                ),
+            });
+        }
+    }
+    Ok(Some((errors, combined)))
+}
+
+pub(crate) fn classify_negative_lean_outcome(
+    neg_name: &str,
+    step: &str,
+    out: &CmdOutcome,
+    _expect_substring: Option<&str>,
+) -> Result<Option<(Vec<String>, String)>> {
+    // Plaintext per-record classification, used ONLY for the engine-fixed
+    // audit-driver step: that file contains no `#eval`, and its single
+    // terminal print is unreachable on failure paths (the `run_cmd` block
+    // aborts at the first check failure), so failure output is pure
+    // diagnostics and every non-header line is a genuine continuation.
+    // Handwritten mutant modules use `classify_negative_lean_json`.
+    let combined = match negative_outcome_gate(neg_name, step, out)? {
+        None => return Ok(None),
+        Some(combined) => combined,
+    };
+    // Per-record classification: EVERY error record must be a recognized
+    // proof/typecheck rejection. Ordinary program output (`#eval`) is not a
+    // record and can never forge credit; any unrecognized or
+    // infrastructure error record vetoes, including mixed failures.
+    let errors: Vec<String> = split_lean_diagnostics(&combined)
+        .into_iter()
+        .filter(|(sev, _)| sev == "error")
+        .map(|(_, text)| text)
+        .collect();
+    if errors.is_empty() {
+        return Err(VerifyError::NegativeMismatch {
+            name: neg_name.to_string(),
+            detail: format!(
+                "{step} exited 1 with no error diagnostic to classify:\n{combined}"
+            ),
+        });
+    }
+    for err in &errors {
+        if is_inconclusive_lean_diagnostic(err) {
+            return Err(VerifyError::NegativeMismatch {
+                name: neg_name.to_string(),
+                detail: format!(
+                    "{step} reported inconclusive Lean resource/import/IO/parser failure:\n{err}"
+                ),
+            });
+        }
+        if !is_affirmative_proof_rejection(err, true) {
+            return Err(VerifyError::NegativeMismatch {
+                name: neg_name.to_string(),
+                detail: format!(
+                    "{step} failed with an unrecognized error diagnostic (inconclusive, not proof evidence):\n{err}"
+                ),
+            });
+        }
+    }
+    Ok(Some((errors, combined)))
 }
 
 fn expected_manifest_input_keys(manifest: &VerifyManifest) -> Result<BTreeSet<String>> {
@@ -2089,7 +2496,7 @@ pub fn replay_manifest(
 
     // Probe Lean inside the materialized scratch work_dir so elan resolution
     // matches the exact toolchain used for replay.
-    let lean_bin = resolve_toolchain_bin("lean");
+    let lean_bin = resolve_toolchain_bin_checked("lean", "lean --version probe")?;
     let lean_probe = probe_tool(&lean_bin, &["--version"], Some(&work_dir));
     if !lean_probe.present || lean_probe.version.is_none() {
         return Err(VerifyError::Toolchain(format!(
@@ -2128,6 +2535,7 @@ pub fn replay_manifest(
     } else {
         Vec::new()
     };
+    check_generated_integrity(&work_dir, &generated_lean_files)?;
 
     // When totality obligations are declared on a Rust extraction, capture
     // declaration-level LLBC provenance (canonical repo source file + reachable
@@ -2244,7 +2652,7 @@ pub fn replay_manifest(
         let scratch_cfg = build.path().join(comp_norm);
         let comp_cwd = scratch_cfg.parent().unwrap_or(build.path());
         // Verify effective Lean version inside the comparator working directory as well.
-        let comp_lean_bin = resolve_toolchain_bin("lean");
+        let comp_lean_bin = resolve_toolchain_bin_checked("lean", "lean --version probe (comparator)")?;
         let comp_lean_probe = probe_tool(&comp_lean_bin, &["--version"], Some(comp_cwd));
         if !comp_lean_probe.present || comp_lean_probe.version.is_none() {
             return Err(VerifyError::Toolchain(format!(
@@ -2272,7 +2680,7 @@ pub fn replay_manifest(
         }
         args.push(format!("--config={}", scratch_cfg.display()));
         let tmp_str = comp_cwd.display().to_string();
-        let lake_bin = resolve_toolchain_bin("lake");
+        let lake_bin = resolve_toolchain_bin_checked("lake", "lake comparator")?;
         let out = run_bounded_command(
             opts.timeout_secs,
             &lake_bin,
@@ -2330,6 +2738,33 @@ pub fn replay_manifest(
                 });
             }
             let mutated = content.replacen(&neg.find, &neg.replace, 1);
+            // Mutant-expanded bytes are new elaboration inputs: a `replace`
+            // text could introduce a kernel-bypass token post-capture.
+            // Mutant-generated modules are scanned after re-extraction
+            // below: only `.lean`/`.toml` mutant targets are scanned here,
+            // so Rust-mutant extraction outputs need their own pass.
+            let is_code = neg
+                .file
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("lean") || e.eq_ignore_ascii_case("toml"));
+            if is_code {
+                for token in KERNEL_BYPASS_TOKENS {
+                    if crate::integrity_kernel::contains_token(
+                        mutated.as_bytes(),
+                        token,
+                    ) {
+                        return Err(VerifyError::NegativeMismatch {
+                            name: neg.name.clone(),
+                            detail: format!(
+                                "mutant introduces kernel-bypass token {:?} in {:?}",
+                                String::from_utf8_lossy(token),
+                                neg.file
+                            ),
+                        });
+                    }
+                }
+            }
             fs::write(&target, mutated)?;
 
             let is_rs = neg
@@ -2375,10 +2810,16 @@ pub fn replay_manifest(
                 }
                 generated_lean_files.clone()
             };
+            check_generated_integrity(&mut_work, &mut_gen_files).map_err(|e| {
+                VerifyError::NegativeMismatch {
+                    name: neg.name.clone(),
+                    detail: format!("mutant-generated Lean failed kernel-integrity scan: {e}"),
+                }
+            })?;
             let mut_gen_mods = generated_lean_module_names(&mut_gen_files);
 
             let mut_lp = lean_path(&data_dir, &mut_work)?;
-            let mut caught_output: Option<String> = None;
+            let mut caught_output: Option<(Vec<String>, String)> = None;
 
             // Unchanged ProofIndex helper compilation failure is always an
             // infrastructure failure, never a valid negative-control rejection.
@@ -2390,6 +2831,7 @@ pub fn replay_manifest(
                     &mut_lp,
                     opts.timeout_secs,
                     opts.memory_mib,
+                    false,
                 )?;
                 require_success(out, "mutant ProofIndex helper").map_err(|e| {
                     VerifyError::NegativeMismatch {
@@ -2407,6 +2849,7 @@ pub fn replay_manifest(
                     &mut_lp,
                     opts.timeout_secs,
                     opts.memory_mib,
+                    true,
                 )?;
                 if let Some(output) = evaluate_negative_module_step(
                     &neg.name,
@@ -2414,6 +2857,7 @@ pub fn replay_manifest(
                     &mut_gen_mods,
                     out,
                     neg.expect_substring.as_deref(),
+                    true,
                 )? {
                     caught_output = Some(output);
                     break;
@@ -2454,9 +2898,12 @@ pub fn replay_manifest(
                                 });
                             }
                             Err(AuditError::SemanticMismatch(msg)) => {
-                                caught_output = Some(format!(
-                                    "{}\n{}\n{msg}",
-                                    drv_out.stdout, drv_out.stderr
+                                caught_output = Some((
+                                    vec![msg.clone()],
+                                    format!(
+                                        "{}\n{}\n{msg}",
+                                        drv_out.stdout, drv_out.stderr
+                                    ),
                                 ));
                             }
                         }
@@ -2465,16 +2912,14 @@ pub fn replay_manifest(
             }
 
             match caught_output {
-                Some(output) => {
+                Some((search_records, raw_output)) => {
                     if let Some(expected_sub) = &neg.expect_substring {
-                        if !output.contains(expected_sub) {
-                            return Err(VerifyError::NegativeMismatch {
-                                name: neg.name.clone(),
-                                detail: format!(
-                                    "mutant failed as expected, but output omitted {expected_sub:?}:\n{output}"
-                                ),
-                            });
-                        }
+                        check_negative_expectation(
+                            &search_records,
+                            &raw_output,
+                            expected_sub,
+                            &neg.name,
+                        )?;
                     }
                     negatives_passed += 1;
                 }
@@ -2922,6 +3367,271 @@ mod tests {
     use super::*;
 
     #[test]
+    fn audit_rejects_native_bv_decide_axiom() {
+        // Item D (bv gating): a claim depending on a `bv_decide` native
+        // auxiliary axiom (emitted per-theorem as
+        // `<t>._native.bv_decide.ax_<i>_<j>` when the tactic falls back to
+        // the native solver) must be rejected: it sits outside
+        // STANDARD_AXIOMS, so a successful tactic invocation can still
+        // yield an un-replayable theorem. Native-dependent imported
+        // lemmas stay rejected here.
+        let stdout = r#"{"lean": "4.36.0", "claims": [{"theorem": "t",
+            "statement": "p", "axioms": ["propext", "t._native.bv_decide.ax_1_5"],
+            "directSelectedDependencies": []}]}"#;
+        let spec = AuditSpec {
+            module: "Audit".to_string(),
+            expected_index: PathBuf::from("index.json"),
+            allowed_axioms: STANDARD_AXIOMS.iter().map(|s| s.to_string()).collect(),
+        };
+        match audit_claims_and_compare(stdout, &spec, stdout.as_bytes()) {
+            Err(AuditError::SemanticMismatch(msg)) => {
+                assert!(
+                    msg.contains("non-standard axiom")
+                        && msg.contains("t._native.bv_decide.ax_1_5"),
+                    "{msg}"
+                );
+            }
+            other => panic!("native axiom was not rejected: ok={}", other.is_ok()),
+        }
+    }
+
+    #[test]
+    fn search_toolchain_bin_prefers_path_then_home_dirs() {
+        // Item H: the search core is pure (explicit PATH/HOME) so tests
+        // never mutate process env.
+        use std::ffi::OsStr;
+        let root = tempfile::tempdir().unwrap();
+        let path_dir = root.path().join("pathbin");
+        let home_local = root.path().join("home/.local/bin");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(&home_local).unwrap();
+        std::fs::write(path_dir.join("wbin"), b"x").unwrap();
+        std::fs::write(home_local.join("hbin"), b"x").unwrap();
+        let home = root.path().join("home");
+
+        let (hit, searched) = search_toolchain_bin(
+            "wbin",
+            Some(OsStr::new(&path_dir)),
+            Some(&home),
+            root.path(),
+        );
+        let want_wbin = std::fs::canonicalize(path_dir.join("wbin")).unwrap();
+        assert_eq!(hit, Some(want_wbin));
+        assert!(searched.iter().any(|d| d.contains("pathbin")));
+
+        let empty = root.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let (hit, searched) =
+            search_toolchain_bin("hbin", Some(OsStr::new(&empty)), Some(&home), root.path());
+        let want_hbin = std::fs::canonicalize(home_local.join("hbin")).unwrap();
+        assert_eq!(hit, Some(want_hbin));
+        assert!(searched.iter().any(|d| d.contains(".local/bin")));
+        // Hits are canonicalized: a relative PATH entry must still resolve
+        // to an absolute path that survives the child's cwd change.
+        assert!(hit.as_ref().is_some_and(|p| p.is_absolute()));
+
+        let (hit, searched) =
+            search_toolchain_bin("missing", Some(OsStr::new(&empty)), Some(&home), root.path());
+        assert_eq!(hit, None);
+        assert!(searched.len() >= 4, "searched dirs: {searched:?}");
+
+        let (hit, searched) = search_toolchain_bin("missing", None, None, root.path());
+        assert_eq!(hit, None);
+        assert!(searched.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn search_toolchain_bin_resolves_relative_path_and_preserves_proxy_basename() {
+        // Review hardening (T2-M2): relative PATH entries resolve against
+        // the caller's directory into absolute hits, and a symlinked
+        // multicall proxy (elan-style argv[0] dispatch) keeps its invoked
+        // basename — dereferencing the final component would change which
+        // tool the proxy dispatches to.
+        use std::ffi::OsStr;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let bindir = root.path().join("bindir");
+        let otherdir = root.path().join("otherdir");
+        std::fs::create_dir_all(&bindir).unwrap();
+        std::fs::create_dir_all(&otherdir).unwrap();
+        // Proxy target in a FOREIGN directory: resolving the final
+        // component would strand the hit where no `lean` entry exists.
+        let real = otherdir.join("real-proxy");
+        std::fs::write(&real, "#!/bin/sh\necho \"argv0=$(basename \"$0\")\"\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&real, bindir.join("lean")).unwrap();
+
+        // Relative PATH entry + explicit cwd: absolute hit, basename kept.
+        let (hit, _) = search_toolchain_bin(
+            "lean",
+            Some(OsStr::new("bindir")),
+            None,
+            root.path(),
+        );
+        let hit = hit.expect("relative PATH entry must resolve");
+        assert!(hit.is_absolute(), "{hit:?}");
+        assert_eq!(hit.file_name().unwrap(), "lean");
+        assert_ne!(hit.file_name().unwrap(), "real-proxy");
+
+        // Spawned from an unrelated cwd, the proxy still dispatches on the
+        // invoked basename.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let out = run_bounded_command(
+            10,
+            &hit,
+            &[],
+            elsewhere.path(),
+            &[],
+            MAX_OUTPUT_BYTES,
+            "proxy dispatch probe",
+        )
+        .unwrap();
+        assert!(out.success, "{out:?}");
+        assert_eq!(out.stdout.trim(), "argv0=lean");
+    }
+
+    #[test]
+    fn missing_backend_error_names_binary_step_and_dirs() {
+        // Item H: a missing backend must fail with step context, never a
+        // bare spawn ENOENT.
+        let err = missing_backend_error("lake", "lake comparator", &["/a".into(), "/b".into()]);
+        let msg = err.to_string();
+        assert!(msg.contains("`lake`"), "{msg}");
+        assert!(msg.contains("lake comparator"), "{msg}");
+        assert!(msg.contains("/a, /b"), "{msg}");
+        let err = missing_backend_error("lean", "lean M", &[]);
+        assert!(
+            err.to_string().contains("PATH and HOME are both unset"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn require_success_reports_step_exit_and_streams() {
+        // Item H: nonzero exits carry the step, exit code, and both
+        // captured streams.
+        let out = CmdOutcome {
+            success: false,
+            exit_code: 3,
+            timed_out: false,
+            killed_by_signal: false,
+            stdout: "out-words".into(),
+            stderr: "err-words".into(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            pipes_open: false,
+        };
+        match require_success(out, "lake comparator") {
+            Err(VerifyError::CommandFailed { step, detail }) => {
+                assert_eq!(step, "lake comparator");
+                assert!(detail.contains("exit 3"), "{detail}");
+                assert!(detail.contains("out-words"), "{detail}");
+                assert!(detail.contains("err-words"), "{detail}");
+            }
+            other => panic!("expected CommandFailed, got {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bounded_command_forwards_argv_and_sanitized_env() {
+        // Item H: argv-only forwarding plus the sanitized env allowlist —
+        // explicit extras arrive, ambient secrets never do (even when set
+        // in the ambient test environment).
+        let tmp = tempfile::tempdir().unwrap();
+        let echo = run_bounded_command(
+            10,
+            Path::new("/bin/echo"),
+            &["hello".to_string(), "world".to_string()],
+            tmp.path(),
+            &[("BRAIN_VERIFY_PROBE_VAR", "probe-value-123")],
+            MAX_OUTPUT_BYTES,
+            "echo probe",
+        )
+        .unwrap();
+        assert!(echo.success, "{echo:?}");
+        assert_eq!(echo.stdout, "hello world\n");
+
+        let printenv = run_bounded_command(
+            10,
+            Path::new("/usr/bin/printenv"),
+            &["BRAIN_VERIFY_PROBE_VAR".to_string()],
+            tmp.path(),
+            &[("BRAIN_VERIFY_PROBE_VAR", "probe-value-123")],
+            MAX_OUTPUT_BYTES,
+            "printenv probe",
+        )
+        .unwrap();
+        assert!(printenv.success, "{printenv:?}");
+        assert_eq!(printenv.stdout.trim(), "probe-value-123");
+
+        let secret = run_bounded_command(
+            10,
+            Path::new("/usr/bin/printenv"),
+            &["GEMINI_API_KEY".to_string()],
+            tmp.path(),
+            &[],
+            MAX_OUTPUT_BYTES,
+            "printenv secret probe",
+        )
+        .unwrap();
+        assert!(
+            !secret.success,
+            "ambient GEMINI_API_KEY must not reach the child: {secret:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_failure_carries_step_program_and_cwd() {
+        // Review hardening (M2): a vanished binary, relative hit, or
+        // missing script interpreter must fail with step context, never a
+        // bare I/O error.
+        let tmp = tempfile::tempdir().unwrap();
+        let err = run_bounded_command(
+            10,
+            Path::new("/nonexistent-dir-7f3a/no-such-binary"),
+            &[],
+            tmp.path(),
+            &[],
+            MAX_OUTPUT_BYTES,
+            "vanished backend probe",
+        )
+        .unwrap_err();
+        match err {
+            VerifyError::CommandFailed { step, detail } => {
+                assert_eq!(step, "vanished backend probe");
+                assert!(detail.contains("no-such-binary"), "{detail}");
+                assert!(detail.contains(&tmp.path().display().to_string()), "{detail}");
+            }
+            other => panic!("expected CommandFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn generated_integrity_scan_rejects_bypass_tokens() {
+        // Review hardening (M1): generated Lean is elaborated, so it is
+        // scanned like handwritten sources in both baseline and mutant
+        // paths; only the translation itself is trusted to the pin.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Kernels.lean"), "def x : Nat := 1\n").unwrap();
+        assert!(check_generated_integrity(dir.path(), &["Kernels.lean".to_string()]).is_ok());
+        std::fs::write(
+            dir.path().join("Kernels.lean"),
+            "set_option debug.skipKernelTC true in\ndef x : Nat := 1\n",
+        )
+        .unwrap();
+        match check_generated_integrity(dir.path(), &["Kernels.lean".to_string()]) {
+            Err(VerifyError::KernelIntegrityViolation { path, token }) => {
+                assert_eq!(path, "Kernels.lean");
+                assert_eq!(token, "skipKernelTC");
+            }
+            other => panic!("expected KernelIntegrityViolation, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn exact_once_handles_overlaps_and_utf8() {
         assert!(!has_exact_once("aaa", "aa"));
         assert!(has_exact_once("aba", "ab"));
@@ -2966,12 +3676,94 @@ mod tests {
         assert!(classify_negative_lean_outcome("m", "lean M", &mk(true, 0, false, false, false, ""), None)
             .unwrap()
             .is_none());
-        assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 1, false, false, false, "M.lean:3:2: error: unsolved goals"), None)
+        assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 1, false, false, false, "M.lean:3:2: error: unsolved goals\n  \u{22a2} True"), None)
             .unwrap()
             .is_some());
-        assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 1, false, false, false, "M.lean:3:2: error: Type mismatch\n  Nat\nhas type\n  Type"), None)
+        assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 1, false, false, false, "M.lean:3:2: error: Type mismatch\n  Nat\nhas type\n  Type\nbut is expected to have type\n  String"), None)
             .unwrap()
             .is_some());
+        // Item E: a completed `decide` refutation is an affirmative proof
+        // rejection (observed from the length-arm mutant of `bytes_equal`).
+        assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 1, false, false, false, "M.lean:101:44: error: Tactic `decide` proved that the proposition\n  ¬True\nis false\n"), None)
+            .unwrap()
+            .is_some());
+        // Review hardening: `#eval` output can forge the bare phrase, so a
+        // parser-only failure carrying it MUST be inconclusive, and a
+        // genuine refutation mixed with a parser error MUST veto rather
+        // than earn credit. Both outputs reproduced verbatim via
+        // `lean --stdin` on 4.36.
+        assert!(classify_negative_lean_outcome(
+            "m",
+            "lean M",
+            &mk(false, 1, false, false, false, "\"proved that the proposition\"\n<stdin>:3:14: error: unexpected end of input\n"),
+            None
+        )
+        .is_err());
+        assert!(classify_negative_lean_outcome(
+            "m",
+            "lean M",
+            &mk(false, 1, false, false, false, "<stdin>:1:22: error: Tactic `decide` proved that the proposition\n  False\nis false\n<stdin>:2:14: error: unexpected end of input\n"),
+            None
+        )
+        .is_err());
+        // Review hardening (T2-H2): diagnostics classify per error record.
+        // `#eval` output is not an error record, so a forged phrase plus a
+        // malformed literal earns nothing; a genuine refutation mixed with
+        // an unrecognized error is inconclusive; multiple recognized proof
+        // errors still earn credit. Verbatim `lean --stdin` 4.36 outputs.
+        assert!(classify_negative_lean_outcome(
+            "m",
+            "lean M",
+            &mk(false, 1, false, false, false, "\"Tactic `decide` proved that the proposition\"\n<stdin>:2:11: error: unexpected character\n"),
+            None
+        )
+        .is_err());
+        assert!(classify_negative_lean_outcome(
+            "m",
+            "lean M",
+            &mk(false, 1, false, false, false, "<stdin>:1:24: error: Tactic `decide` proved that the proposition\n  0 = 1\nis false\n<stdin>:2:11: error: unexpected character\n"),
+            None
+        )
+        .is_err());
+        assert!(classify_negative_lean_outcome(
+            "m",
+            "lean M",
+            &mk(false, 1, false, false, false, "M.lean:1:1: error: unsolved goals\n  \u{22a2} True\nM.lean:5:1: error: Type mismatch\n  Nat\nhas type\n  Nat\nbut is expected to have type\n  String\n"),
+            None
+        )
+        .unwrap()
+        .is_some());
+        // A mutant that changes an extracted definition's shape breaks the
+        // proof's applications against it: the full `Function expected at
+        // … but this term has type …` shape is a genuine elaboration
+        // rejection (observed from the `integrity-init-matches-false`
+        // cascade), while a bare program exception carrying the short
+        // phrase is not (review turn 4).
+        assert!(classify_negative_lean_outcome(
+            "m",
+            "lean M",
+            &mk(false, 1, false, false, false, "M.lean:47:4: error: Function expected at\n  f a b\nbut this term has type\n  Result Unit\n"),
+            None
+        )
+        .unwrap()
+        .is_some());
+        assert!(classify_negative_lean_outcome(
+            "m",
+            "lean M",
+            &mk(false, 1, false, false, false, "M.lean:3:0: error: Function expected\n"),
+            None
+        )
+        .is_err());
+        // Likewise the decide refutation requires its terminal false
+        // result; the bare tactic phrase alone (e.g. an `IO.userError`
+        // carrying it) is inconclusive.
+        assert!(classify_negative_lean_outcome(
+            "m",
+            "lean M",
+            &mk(false, 1, false, false, false, "M.lean:3:0: error: Tactic `decide` proved that the proposition\n"),
+            None
+        )
+        .is_err());
         assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 124, true, false, false, ""), None).is_err());
         assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 1, true, true, false, ""), None).is_err());
         assert!(classify_negative_lean_outcome("m", "lean M", &mk(false, 1, false, false, true, "error: unsolved goals"), None).is_err());
@@ -3067,7 +3859,7 @@ mod tests {
         assert!(classify_negative_lean_outcome(
             "m",
             "lean M",
-            &mk(false, 1, false, false, false, "M.lean:1:0: error: type mismatch: custom domain rejection"),
+            &mk(false, 1, false, false, false, "M.lean:1:0: error: Type mismatch\n  x\nhas type\n  Nat\nbut is expected to have type\n  String"),
             Some("custom domain rejection")
         )
         .unwrap()
@@ -3081,7 +3873,7 @@ mod tests {
             exit_code: 1,
             timed_out: false,
             killed_by_signal: false,
-            stdout: "Kernels.lean:3:2: error: Type mismatch\n  Nat\nhas type\n  Type".into(),
+            stdout: "Kernels.lean:3:2: error: Type mismatch\n  Nat\nhas type\n  Nat\nbut is expected to have type\n  String".into(),
             stderr: String::new(),
             stdout_truncated: false,
             stderr_truncated: false,
@@ -3094,6 +3886,7 @@ mod tests {
             &mut_gen_mods,
             mk_err(),
             None,
+            false,
         )
         .unwrap_err();
         assert!(matches!(err, VerifyError::NegativeMismatch { .. }), "{err:?}");
@@ -3104,9 +3897,207 @@ mod tests {
             &mut_gen_mods,
             mk_err(),
             None,
+            false,
         )
         .unwrap();
         assert!(ok.is_some());
+    }
+
+    #[test]
+    fn classify_negative_json_uses_severity_boundaries() {
+        // Review hardening (T2 turn 3): `lean --json` diagnostics classify
+        // by severity, so program output can never join an error record in
+        // either ordering. Verbatim Lean 4.36 `--json` bytes.
+        let mk = |stdout: &str| CmdOutcome {
+            success: false,
+            exit_code: 1,
+            timed_out: false,
+            killed_by_signal: false,
+            stdout: stdout.into(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            pipes_open: false,
+        };
+        // Trailing information after a parser-only failure: inconclusive.
+        let trailing = "{\"caption\":\"\",\"data\":\"unexpected character\",\"endPos\":null,\"fileName\":\"j7.lean\",\"isSilent\":false,\"keepFullRange\":true,\"kind\":\"[anonymous]\",\"pos\":{\"column\":11,\"line\":3},\"severity\":\"error\"}\n{\"caption\":\"\",\"data\":\"\\\"Function expected\\\"\",\"endPos\":{\"column\":5,\"line\":4},\"fileName\":\"j7.lean\",\"isSilent\":false,\"keepFullRange\":false,\"kind\":\"[anonymous]\",\"pos\":{\"column\":0,\"line\":4},\"severity\":\"information\"}\n";
+        assert!(classify_negative_lean_json("m", "lean M", &mk(trailing)).is_err());
+        // Leading information before a parser-only failure: inconclusive.
+        let leading = "{\"severity\":\"information\",\"data\":\"\\\"Function expected\\\"\"}\n{\"severity\":\"error\",\"data\":\"unexpected character\"}\n";
+        assert!(classify_negative_lean_json("m", "lean M", &mk(leading)).is_err());
+        // Genuine decide refutation: credit.
+        let decide = "{\"caption\":\"\",\"data\":\"Tactic `decide` proved that the proposition\\n  0 = 1\\nis false\",\"endPos\":{\"column\":30,\"line\":1},\"fileName\":\"j1.lean\",\"isSilent\":false,\"keepFullRange\":false,\"kind\":\"[anonymous]\",\"pos\":{\"column\":24,\"line\":1},\"severity\":\"error\"}\n";
+        assert!(classify_negative_lean_json("m", "lean M", &mk(decide))
+            .unwrap()
+            .is_some());
+        // Multiple recognized proof errors: credit.
+        let multi = format!(
+            "{}\n{}\n",
+            serde_json::json!({"severity": "error", "data": "unsolved goals\ncase left\n\u{22a2} True"}),
+            serde_json::json!({"severity": "error", "data": "Type mismatch\n \"s\"\nhas type\n String\nbut is expected to have type\n Nat"}),
+        );
+        assert!(classify_negative_lean_json("m", "lean M", &mk(&multi))
+            .unwrap()
+            .is_some());
+        // Sorry-as-error renders with backticks in `--json`: credit.
+        let sorry = "{\"severity\":\"error\",\"data\":\"declaration uses `sorry`\"}\n";
+        assert!(classify_negative_lean_json("m", "lean M", &mk(sorry))
+            .unwrap()
+            .is_some());
+        // Unparseable diagnostics: inconclusive, never credit.
+        assert!(classify_negative_lean_json("m", "lean M", &mk("not json\n")).is_err());
+        // Unstructured stderr alongside diagnostics: inconclusive.
+        let mut noisy = mk(&multi);
+        noisy.stderr = "elan: toolchain error\n".into();
+        assert!(classify_negative_lean_json("m", "lean M", &noisy).is_err());
+        // Exit 1 with no error diagnostic: inconclusive.
+        let no_errors = "{\"severity\":\"information\",\"data\":\"42\"}\n";
+        assert!(classify_negative_lean_json("m", "lean M", &mk(no_errors)).is_err());
+        // Verbatim `IO.userError "Function expected"` exception (review
+        // turn 4): severity error, but the bare phrase without the
+        // application shape is not a proof rejection.
+        let userex = "{\"caption\":\"\",\"data\":\"Function expected\",\"endPos\":{\"column\":5,\"line\":3},\"fileName\":\"/tmp/j8.lean\",\"isSilent\":false,\"keepFullRange\":false,\"kind\":\"[anonymous]\",\"pos\":{\"column\":0,\"line\":3},\"severity\":\"error\"}\n";
+        assert!(classify_negative_lean_json("m", "lean M", &mk(userex)).is_err());
+        // Credit returns decoded messages as separate records for
+        // expectation matching.
+        let (search, raw) = classify_negative_lean_json("m", "lean M", &mk(&multi))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            search,
+            vec![
+                "unsolved goals\ncase left\n⊢ True".to_string(),
+                "Type mismatch\n \"s\"\nhas type\n String\nbut is expected to have type\n Nat"
+                    .to_string(),
+            ]
+        );
+        assert!(raw.contains("\"severity\":\"error\""));
+    }
+
+    #[test]
+    fn negative_expectation_matches_decoded_diagnostics_only() {
+        // Review turn 4: `expect_substring` matches decoded error text —
+        // quoted content survives (JSON escaping would hide it), while
+        // information records and serialization metadata can never match.
+        let rec = |s: &str| vec![s.to_string()];
+        assert!(check_negative_expectation(
+            &rec("Tactic `decide` proved that the proposition\n  \"dog\" = \"cat\"\nis false"),
+            "{\"severity\":\"error\",\"data\":\"Tactic `decide` proved that the proposition\\n  \\\"dog\\\" = \\\"cat\\\"\\nis false\"}",
+            "\"dog\" = \"cat\"",
+            "m",
+        )
+        .is_ok());
+        let err = check_negative_expectation(
+            &rec("unexpected character"),
+            "{\"severity\":\"error\",\"data\":\"unexpected character\",\"endPos\":null}\n{\"severity\":\"information\",\"data\":\"Type mismatch\"}",
+            "Type mismatch",
+            "m",
+        )
+        .unwrap_err();
+        assert!(matches!(err, VerifyError::NegativeMismatch { .. }));
+        let err = check_negative_expectation(
+            &rec("unexpected character"),
+            "{\"severity\":\"error\",\"data\":\"unexpected character\",\"endPos\":null}",
+            "endPos",
+            "m",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no single rejection diagnostic"), "{err}");
+        // Full-review M2: the complete expectation must occur within ONE
+        // record — a spanning expectation across two genuine decide errors
+        // manufactured by joining must miss, while a genuine multiline
+        // single diagnostic still matches.
+        let two = vec![
+            "Tactic `decide` proved that the proposition\n  1 = 2\nis false".to_string(),
+            "Tactic `decide` proved that the proposition\n  2 = 3\nis false".to_string(),
+        ];
+        assert!(check_negative_expectation(
+            &two,
+            "raw",
+            "is false\nTactic `decide` proved that the proposition",
+            "m",
+        )
+        .is_err());
+        assert!(check_negative_expectation(&two, "raw", "1 = 2\nis false", "m").is_ok());
+    }
+
+    #[test]
+    fn affirmative_rejection_requires_full_shapes_and_path_markers() {
+        // Full-review H1: every multi-part diagnostic is a conjunction and
+        // engine markers apply on the audit path only. Bare exceptions —
+        // including the reviewer's verbatim "type mismatch" and
+        // "obligation failed" cases — are inconclusive everywhere.
+        for bare in [
+            "type mismatch",
+            "Type mismatch",
+            "application type mismatch",
+            "Application type mismatch",
+            "failed to synthesize",
+            "unsolved goals",
+            "omega could not prove",
+            "simp made no progress",
+            "no goals to be solved",
+            "invalid alternative",
+            "is not definitionally equal",
+            "(kernel)",
+        ] {
+            assert!(
+                !is_affirmative_proof_rejection(bare, false),
+                "handwritten credited {bare:?}"
+            );
+            assert!(
+                !is_affirmative_proof_rejection(bare, true),
+                "audit credited {bare:?}"
+            );
+        }
+        // The reviewer's "obligation failed" exception: inconclusive on the
+        // handwritten path (engine markers never apply there). The audit
+        // step runs only after every module step exited 0, so its
+        // diagnostics come from the driver and olean-backed imports — a
+        // re-elaborated non-olean module could only newly fail there via a
+        // nondeterministic `#eval`, which is operator-visible flakiness,
+        // not silent credit.
+        assert!(!is_affirmative_proof_rejection("obligation failed", false));
+        assert!(is_affirmative_proof_rejection("obligation failed", true));
+        // Full shapes credit on both paths.
+        for full in [
+            "Type mismatch\n  \"s\"\nhas type\n  String\nbut is expected to have type\n  Nat",
+            "Application type mismatch: The argument\n  \"s\"\nhas type\n  String\nbut is expected to have type\n  Nat\nin the application\n  g \"s\"",
+            "failed to synthesize instance of type class\n  ToString (Nat → Nat)",
+            "unsolved goals\ncase left\n⊢ True",
+            "omega could not prove the goal:\nNo usable constraints found",
+            "Invalid alternative name `bogus`: Expected `zero` or `succ`",
+            "Not a definitional equality: the left-hand side\n  1\nis not definitionally equal to the right-hand side\n  2",
+        ] {
+            assert!(
+                is_affirmative_proof_rejection(full, false),
+                "handwritten missed {full:?}"
+            );
+            assert!(
+                is_affirmative_proof_rejection(full, true),
+                "audit missed {full:?}"
+            );
+        }
+        // Atomic single-line diagnostics credit on both paths.
+        for atomic in [
+            "declaration uses 'sorry'",
+            "declaration uses `sorry`",
+            "`simp` made no progress",
+            "No goals to be solved",
+            "(kernel) declaration has free variables",
+        ] {
+            assert!(is_affirmative_proof_rejection(atomic, false));
+            assert!(is_affirmative_proof_rejection(atomic, true));
+        }
+        // Engine markers: audit path only, never handwritten.
+        for engine in [
+            "obligation 0_t: submitted_theorem t not found",
+            "unapproved axiom Classical.choice in t",
+            "expected a theorem, got t",
+        ] {
+            assert!(!is_affirmative_proof_rejection(engine, false));
+            assert!(is_affirmative_proof_rejection(engine, true));
+        }
     }
 
     #[test]

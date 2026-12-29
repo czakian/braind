@@ -65,6 +65,10 @@ USAGE:
                                       replay a verify.toml manifest in disposable scratch
   braind verify freshness --receipt <file.json|-> [--repo-root <dir>]
                                       check a VerificationReceipt against live files on disk
+  braind verify baseline freeze <manifest.toml> [--repo-root <dir>] [--out <file>]
+                                      freeze declaration bodies into a spec baseline
+  braind verify baseline check --baseline <file> [--repo-root <dir>]
+                                      report declarations drifted since the baseline
   braind help | --version
 
 ENVIRONMENT:
@@ -984,11 +988,11 @@ fn validate_manifest_arg(manifest: &str, repo_root: &Path) -> Result<(), String>
 async fn verify_cli(home: PathBuf, mut args: Args) {
     let sub = args.rest.first().cloned();
     match sub.as_deref() {
-        Some("status" | "triage" | "replay" | "freshness") => {
+        Some("status" | "triage" | "replay" | "freshness" | "baseline") => {
             args.rest.remove(0);
         }
         _ => die(format!(
-            "verify takes status | triage | replay | freshness\n\n{USAGE}"
+            "verify takes status | triage | replay | freshness | baseline\n\n{USAGE}"
         )),
     }
     let config = load_config(&home);
@@ -1121,6 +1125,66 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
             let report = brain_verify::check_receipt_freshness_on_disk(&receipt, &canon_root)
                 .unwrap_or_else(|e| die(e.to_string()));
             print_json(&report);
+        }
+        "baseline" => {
+            let verb = args.rest.first().cloned().unwrap_or_default();
+            if verb != "freeze" && verb != "check" {
+                die("verify baseline takes freeze <manifest.toml> [--out <file>] | check --baseline <file> [--repo-root <dir>]");
+            }
+            args.rest.remove(0);
+            let repo_root = args
+                .value("--repo-root")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|e| die(e)));
+            let canon_root = brain_verify::validate_trusted_repo_root(&repo_root, &prove_cfg)
+                .unwrap_or_else(|e| die(e.to_string()));
+            match verb.as_str() {
+                "freeze" => {
+                    let out_path = args.value("--out");
+                    let pos = args.positional();
+                    if pos.len() != 1 {
+                        die("verify baseline freeze needs exactly one <manifest.toml>");
+                    }
+                    validate_manifest_arg(&pos[0], &canon_root).unwrap_or_else(|e| die(e));
+                    let baseline =
+                        brain_verify::freeze_manifest_baseline(Path::new(&pos[0]), &canon_root)
+                            .unwrap_or_else(|e| die(e.to_string()));
+                    let out =
+                        serde_json::to_string_pretty(&baseline).unwrap_or_else(|e| die(e));
+                    if let Some(path) = out_path {
+                        std::fs::write(&path, format!("{out}\n")).unwrap_or_else(|e| die(e));
+                    } else {
+                        println!("{out}");
+                    }
+                }
+                "check" => {
+                    let baseline_path = args
+                        .value("--baseline")
+                        .unwrap_or_else(|| die("verify baseline check needs --baseline <file>"));
+                    let extra = args.positional();
+                    if !extra.is_empty() {
+                        die(format!("unexpected arguments {extra:?}"));
+                    }
+                    let baseline = brain_verify::load_baseline_file(Path::new(&baseline_path))
+                        .unwrap_or_else(|e| die(e.to_string()));
+                    let report =
+                        brain_verify::check_manifest_baseline(&canon_root, &baseline)
+                            .unwrap_or_else(|e| die(e.to_string()));
+                    print_json(&report);
+                    if !report.clean {
+                        die(format!(
+                            "spec baseline drift: {} changed, {} added, {} removed, {} modules-missing, {} reordered, {} module-blind (review required)",
+                            report.changed.len(),
+                            report.added.len(),
+                            report.removed.len(),
+                            report.missing_modules.len(),
+                            report.order_changed.len(),
+                            report.module_changed.len()
+                        ));
+                    }
+                }
+                _ => unreachable!(),
+            }
         }
         _ => unreachable!(),
     }

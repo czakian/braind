@@ -645,6 +645,60 @@ replace = "def badHelper : Nat := missingName\ntheorem t : 1 = 2 := by rfl"
     .unwrap_err();
     assert!(matches!(err2, VerifyError::NegativeMismatch { .. }), "{err2:?}");
 
+    // Review turn 4 + full-review H1: a bare `IO.userError` carrying an
+    // affirmative marker phrase (severity error, anonymous kind) is an
+    // ordinary program exception, not a proof rejection — inconclusive in
+    // all cases, including the full-review verbatim "type mismatch" and
+    // "obligation failed" payloads.
+    for (stem, payload) in [
+        ("userex", "Function expected"),
+        (
+            "usedecide",
+            "Tactic `decide` proved that the proposition",
+        ),
+        ("usetypemis", "type mismatch"),
+        ("useoblig", "obligation failed"),
+    ] {
+        let m_ex = format!(
+            r#"
+schema = "brain-verify/manifest@2"
+name = "gen-neg-{stem}"
+copy_sources = ["Gen.lean", "Proof.lean", "Audit.lean"]
+proof_index_helper = true
+[[lean_modules]]
+name = "Gen"
+[[lean_modules]]
+name = "Proof"
+[audit]
+module = "Audit"
+expected_index = "index.json"
+[[obligations]]
+id = "t"
+obligation_kind = "lean_spec"
+expected_prop_module = "Proof"
+expected_prop_name = "p"
+submitted_theorem = "t"
+[[negatives]]
+name = "bare_exception_{stem}"
+file = "Proof.lean"
+find = "theorem t : p := rfl"
+replace = '#eval (throw (IO.userError "{payload}") : IO Unit)'
+"#
+        );
+        write_file(&dir.path().join(format!("v_{stem}.toml")), &m_ex);
+        let err_ex = replay_manifest(
+            &dir.path().join(format!("v_{stem}.toml")),
+            dir.path(),
+            &ReplayOptions::default(),
+            &cfg,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_ex, VerifyError::NegativeMismatch { .. }),
+            "{stem}: {err_ex:?}"
+        );
+    }
+
     // Valid negative control whose displayed goal contains `noPanic` MUST be accepted (not mistaken for runtime panic).
     let dir_np = tempfile::tempdir().unwrap();
     let cfg_np = trusted_cfg(dir_np.path());
@@ -704,6 +758,132 @@ replace = "abbrev p : Prop := noPanic = 0"
     .unwrap();
     assert_eq!(rec_np.verdict, "proved");
     assert_eq!(rec_np.negatives_passed, 1);
+}
+
+#[test]
+fn negative_control_scans_mutant_bytes_for_kernel_bypass_tokens() {
+    // Historical-negatives pilot, case 2 (`ends_with` defect): a `.lean`
+    // mutant whose `replace` text introduces a kernel-bypass token must be
+    // rejected at scan time with `NegativeMismatch`, before elaboration.
+    // `Path::ends_with` uses component semantics and never matches ".lean",
+    // so the `.extension()` classifier is load-bearing here: restoring the
+    // defect surfaces `NegativeSurvived` instead and this test fails.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = trusted_cfg(dir.path());
+    write_file(
+        &dir.path().join("lean-toolchain"),
+        "leanprover/lean4:v4.36.0\n",
+    );
+    write_file(
+        &dir.path().join("Proof.lean"),
+        "abbrev p : Prop := 1 = 1\ntheorem t : p := rfl\n",
+    );
+    write_file(&dir.path().join("Audit.lean"), "import Proof\n");
+    write_file(
+        &dir.path().join("index.json"),
+        &serde_json::to_string_pretty(&json!({
+            "lean": "4.36.0",
+            "claims": [{
+                "theorem": "t",
+                "statement": "p",
+                "axioms": [],
+                "directSelectedDependencies": []
+            }]
+        }))
+        .unwrap(),
+    );
+    let m = r#"
+schema = "brain-verify/manifest@2"
+name = "lean-mutant-token"
+copy_sources = ["Proof.lean", "Audit.lean"]
+proof_index_helper = true
+[[lean_modules]]
+name = "Proof"
+[audit]
+module = "Audit"
+expected_index = "index.json"
+[[obligations]]
+id = "t"
+obligation_kind = "lean_spec"
+expected_prop_module = "Proof"
+expected_prop_name = "p"
+submitted_theorem = "t"
+[[negatives]]
+name = "lean_mutant_introduces_token"
+file = "Proof.lean"
+find = "theorem t : p := rfl"
+replace = "set_option debug.skipKernelTC true in\ntheorem t : p := rfl"
+"#;
+    write_file(&dir.path().join("v.toml"), m);
+    let err = replay_manifest(&dir.path().join("v.toml"), dir.path(), &ReplayOptions::default(), &cfg)
+        .unwrap_err();
+    match err {
+        VerifyError::NegativeMismatch { detail, .. }
+            if detail.contains("mutant introduces kernel-bypass token") => {}
+        other => panic!("wrong error: {other:?}"),
+    }
+}
+
+#[test]
+fn replay_rejects_native_bv_decide_axiom_end_to_end() {
+    // Item D (bv gating, e2e): `bv_decide` on a nontrivial goal succeeds
+    // but emits a per-theorem `<t>._native.bv_decide.ax_*` auxiliary axiom
+    // outside STANDARD_AXIOMS (observed: `[propext, Classical.choice,
+    // Quot.sound, bv_hard._native.bv_decide.ax_1_5]`). The replay must
+    // reject the claim even though the tactic invocation itself succeeds:
+    // the ProofIndex helper refuses to elaborate over the disallowed axiom
+    // (fail-closed before the audit-JSON comparison is even reached) — a
+    // bitvector playbook needs this gate before any workflow.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = trusted_cfg(dir.path());
+    write_file(
+        &dir.path().join("lean-toolchain"),
+        "leanprover/lean4:v4.36.0\n",
+    );
+    write_file(
+        &dir.path().join("Bv.lean"),
+        "import Std.Tactic.BVDecide\n\nabbrev p : Prop := ∀ a b c : BitVec 16, a &&& b = b → (a ||| c) &&& b = b\ntheorem t : p := by\n  intro a b c h\n  bv_decide\n",
+    );
+    write_file(&dir.path().join("Audit.lean"), "import Bv\n");
+    write_file(
+        &dir.path().join("index.json"),
+        &serde_json::to_string_pretty(&json!({
+            "lean": "4.36.0",
+            "claims": [{
+                "theorem": "t",
+                "statement": "p",
+                "axioms": ["propext", "Classical.choice", "Quot.sound", "t._native.bv_decide.ax_1_5"],
+                "directSelectedDependencies": []
+            }]
+        }))
+        .unwrap(),
+    );
+    let m = r#"
+schema = "brain-verify/manifest@2"
+name = "bv-native-gate"
+copy_sources = ["Bv.lean", "Audit.lean"]
+proof_index_helper = true
+[[lean_modules]]
+name = "Bv"
+[audit]
+module = "Audit"
+expected_index = "index.json"
+[[obligations]]
+id = "t"
+obligation_kind = "lean_spec"
+expected_prop_module = "Bv"
+expected_prop_name = "p"
+submitted_theorem = "t"
+"#;
+    write_file(&dir.path().join("v.toml"), m);
+    let err = replay_manifest(&dir.path().join("v.toml"), dir.path(), &ReplayOptions::default(), &cfg)
+        .unwrap_err();
+    match err {
+        VerifyError::CommandFailed { detail, .. }
+            if detail.contains("disallowed axiom")
+                && detail.contains("_native.bv_decide") => {}
+        other => panic!("wrong error: {other:?}"),
+    }
 }
 
 #[test]

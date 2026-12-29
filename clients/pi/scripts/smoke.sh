@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # smoke.sh — sanity check for the braind pi client.
 #
-# Static only: reads repo files, writes nothing outside a mktemp
+# Reads repo files, previews the agents installer and uses only a mktemp
 # scratch dir, never talks to a daemon and never touches live state
 # (no `pi install`, no mcp.json writes). Asserts:
 # - package.json is valid JSON whose pi manifest paths exist;
@@ -197,7 +197,17 @@ if [ -z "$agent_check" ]; then ok "agent canonical rendering"; else fail "agent:
 
 # --- repo installer wiring ---
 wiring_missing=()
-grep -qF '$PI_AGENT_DIR_EFF/AGENTS.md' "$REPO/clients/agents/install.sh" || wiring_missing+=("agents LINKS lacks the pi symlink")
+# Verify the planned link, independently of how the installer stores paths.
+check_pi_link() (
+  local scratch plan
+  scratch="$(mktemp -d)" || exit 1
+  trap 'rm -rf -- "$scratch"' EXIT
+  scratch="$(cd "$scratch" && pwd -P)" || exit 1
+  plan="$(HOME="$scratch" PI_CODING_AGENT_DIR="$scratch/custom pi" \
+    "$REPO/clients/agents/install.sh" --dry-run)" || exit 1
+  grep -Fxq "  would link $scratch/custom pi/AGENTS.md -> $scratch/.agents/AGENTS.md" <<<"$plan"
+)
+check_pi_link || wiring_missing+=("agents installer did not plan the redirected Pi symlink")
 grep -qF 'pi)' "$REPO/install.sh" || wiring_missing+=("root install.sh lacks a pi branch")
 grep -qF 'PI_AGENT_DIR_EFF' "$REPO/install.sh" || wiring_missing+=("root install.sh lacks PI_AGENT_DIR_EFF")
 grep -qF 'clients/pi/install.sh' "$REPO/install.sh" || wiring_missing+=("root install.sh never invokes clients/pi/install.sh")

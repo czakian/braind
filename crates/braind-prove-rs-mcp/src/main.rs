@@ -187,6 +187,9 @@ struct ReplayArgs {
     /// Run declared negative-control mutants (default: true).
     #[serde(default = "default_true")]
     run_negatives: bool,
+    /// Use replay-local generated Lean partitions. Set false with memoize=false for a whole-module comparison.
+    #[serde(default = "default_true")]
+    partition_generated: bool,
     /// Maximum concurrent mutants including the primary slot (default all idle host slots).
     #[serde(default)]
     jobs: Option<std::num::NonZeroUsize>,
@@ -610,6 +613,7 @@ async fn handle_replay(
     let manifest_path = PathBuf::from(&a.manifest_path);
     let opts = ReplayOptions {
         run_negatives: a.run_negatives,
+        partition_generated: a.partition_generated,
         timeout_secs,
         memory_mib: cfg.memory_mib,
         data_dir: cfg.data_dir.clone(),

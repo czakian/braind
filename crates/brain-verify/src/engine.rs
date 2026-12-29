@@ -39,6 +39,7 @@ mod impact;
 mod imports;
 mod local;
 mod memo;
+mod partition;
 mod workers;
 pub use local::{LocalReplay, ModuleTiming, ReplayProfile};
 pub use workers::ReplayWorkers;
@@ -101,6 +102,8 @@ pub struct ToolchainStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayOptions {
     pub run_negatives: bool,
+    /// Compile eligible Aeneas output as replay-local generated modules.
+    pub partition_generated: bool,
     /// Per-subprocess wall-clock timeout in seconds (enforced via `timeout -k 2`
     /// on process groups across replay, probes, and `lake env`).
     pub timeout_secs: u64,
@@ -114,6 +117,7 @@ impl Default for ReplayOptions {
     fn default() -> Self {
         Self {
             run_negatives: true,
+            partition_generated: true,
             timeout_secs: 120,
             memory_mib: 4200,
             data_dir: None,
@@ -1815,6 +1819,12 @@ fn should_auto_compile_proof_index(manifest: &VerifyManifest) -> bool {
         && !manifest.lean_modules.iter().any(|m| m.name == "ProofIndex")
 }
 
+struct PositiveBuild {
+    audit: Option<AuditResult>,
+    imports: Option<imports::Imports>,
+    partition: Option<partition::Partition>,
+}
+
 fn run_lean_and_audit(
     manifest: &VerifyManifest,
     work_dir: &Path,
@@ -1823,8 +1833,21 @@ fn run_lean_and_audit(
     expected_index_bytes: Option<&[u8]>,
     generated_lean_files: &[String],
     profile: &mut ReplayProfile,
-) -> Result<(Option<AuditResult>, Option<imports::Imports>)> {
+) -> Result<PositiveBuild> {
+    let partition = partition::Partition::prepare(
+        manifest,
+        generated_lean_files,
+        work_dir,
+        lean_path_val,
+        opts,
+        profile,
+    )?;
     for module in &manifest.lean_modules {
+        // A prepared partition has already compiled and installed the root
+        // and every generated prerequisite before any handwritten proofs.
+        if partition.as_ref().is_some_and(|p| p.root() == module.name) {
+            continue;
+        }
         let start = Instant::now();
         require_success(
             run_lean_module(
@@ -1861,6 +1884,7 @@ fn run_lean_and_audit(
             VerifyError::AuditFailed("missing expected_index bytes during replay".into())
         })?;
         let collect_imports = opts.run_negatives && imports::enabled(manifest);
+        let origins = partition.as_ref().map(partition::Partition::origins);
         let out = require_success(
             run_engine_audit_driver(
                 manifest,
@@ -1868,7 +1892,7 @@ fn run_lean_and_audit(
                 lean_path_val,
                 opts,
                 expected,
-                generated_lean_files,
+                origins.as_deref().unwrap_or(generated_lean_files),
                 collect_imports,
             )?,
             "lean __brain_verify_audit",
@@ -1879,9 +1903,17 @@ fn run_lean_and_audit(
             (out.stdout.as_str(), None)
         };
         let parsed = audit_claims_and_compare(index, audit, expected)?;
-        return Ok((Some(parsed), imports));
+        return Ok(PositiveBuild {
+            audit: Some(parsed),
+            imports,
+            partition,
+        });
     }
-    Ok((None, None))
+    Ok(PositiveBuild {
+        audit: None,
+        imports: None,
+        partition,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2641,7 +2673,11 @@ fn replay_profiled(
         None
     };
     profile.init_modules(&manifest, &snapshot, &generated_lean_files);
-    let (audit_result, imports) = run_lean_and_audit(
+    let PositiveBuild {
+        audit: audit_result,
+        imports,
+        partition,
+    } = run_lean_and_audit(
         &manifest,
         &work_dir,
         &lp,
@@ -2744,10 +2780,14 @@ fn replay_profiled(
             // own full mutation. Editing a sibling should not evict its peers.
             let mut shared = manifest.clone();
             shared.negatives.clear();
+            let policy = match &partition {
+                Some(_) => format!("{REPLAY_POLICY_VERSION}/{}", partition::VERSION),
+                None => REPLAY_POLICY_VERSION.to_string(),
+            };
             memo::Memo::new(
                 w.slot.lock_path.parent().unwrap(),
                 (
-                    REPLAY_POLICY_VERSION,
+                    policy,
                     &canon_root,
                     &snapshot.manifest_rel,
                     &shared,
@@ -2900,6 +2940,12 @@ fn replay_profiled(
                 }
             })?;
             let mut_gen_mods = generated_lean_module_names(&mut_gen_files);
+            if partition.is_some() && generated_lean_files != mut_gen_files {
+                return Err(VerifyError::NegativeMismatch {
+                    name: neg.name.clone(),
+                    detail: "generated file set changed during partitioned replay".into(),
+                });
+            }
             if generated != mut_gen_mods {
                 plan = None;
             }
@@ -2926,6 +2972,7 @@ fn replay_profiled(
                 None
             };
             let mut rejection = None;
+            let mut partition_origins = None;
             let mut_lp = format!("{}:{backend}", mut_work.display());
             let mut caught_output: Option<(Vec<String>, String)> = None;
 
@@ -2943,6 +2990,16 @@ fn replay_profiled(
             for step in 0..manifest.lean_modules.len() {
                 let idx = plan.as_ref().map_or(step, |p| p.order[step]);
                 let module = &manifest.lean_modules[idx];
+                if let Some(p) = partition.as_ref().filter(|p| p.root() == module.name) {
+                    p.mutant(&mut_work, &mut_lp, opts, profile).map_err(|e| {
+                        VerifyError::NegativeMismatch {
+                            name: neg.name.clone(),
+                            detail: format!("generated module failed before proof checking: {e}"),
+                        }
+                    })?;
+                    partition_origins = Some(p.origins());
+                    continue;
+                }
                 let start = Instant::now();
                 let out = run_lean_module(
                     &module.name,
@@ -2995,7 +3052,7 @@ fn replay_profiled(
                         &mut_lp,
                         opts,
                         expected,
-                        &mut_gen_files,
+                        partition_origins.as_deref().unwrap_or(&mut_gen_files),
                         false,
                     )?;
                     if let Some(output) = classify_negative_lean_outcome(

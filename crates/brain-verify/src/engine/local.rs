@@ -20,7 +20,7 @@ pub struct ReplayProfile {
     pub reused_receipt: bool,
     pub cache: &'static str,
     pub phase_ms: BTreeMap<&'static str, u64>,
-    /// Only actual Lean invocations, never estimates for cache hits.
+    /// Actual Lean invocations and replay-local generated reuse counts.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub modules: BTreeMap<String, ModuleTiming>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -38,6 +38,11 @@ pub struct ModuleTiming {
     pub source_lines: Option<usize>,
     pub positive_ms: u64,
     pub negative_runs: AtomicUsize,
+    /// Byte-identical generated modules with identical transitive inputs.
+    pub negative_reuses: AtomicUsize,
+    /// Direct generated dependencies, present only for a partitioned extraction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generated_imports: Option<Vec<String>>,
     pub negative_rejections: AtomicUsize,
     /// Sum of process wall times. Parallel intervals overlap.
     pub negative_ms: AtomicUsize,
@@ -243,6 +248,11 @@ fn installation(
     );
     memo::stamp(&lake, &mut digest).ok()?;
     if rust {
+        // A request for an unpartitioned control run must miss the
+        // partitioned receipt, even if all source bytes still match.
+        if !opts.partition_generated {
+            digest.update(b"whole-extraction");
+        }
         let pin = data.join(DEFAULT_AENEAS_PIN);
         for file in ["charon", "charon-driver", "aeneas", "rust-toolchain"] {
             memo::stamp(&pin.join(file), &mut digest).ok()?;

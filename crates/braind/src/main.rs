@@ -61,13 +61,14 @@ USAGE:
   braind verify status                inspect pinned Lean 4 / Lake / Charon / Aeneas toolchain
   braind verify triage --bundle <file.json|-> [--profile <name> | --profiles <p1,p2>]
                                       evaluate a TriageBundleV2 via VERIFY_RUBRIC_V2
-  braind verify check <manifest.toml> [--repo-root <dir>] [--jobs <n>] [--refresh | --no-memoize]
+  braind verify check <manifest.toml> [--repo-root <dir>] [--jobs <n>] [--refresh | --no-memoize] [--no-partition]
                                       check prior audited evidence or replay on a miss
   braind verify replay <manifest.toml> [--repo-root <dir>] [--no-negatives] [--timeout-secs <n>] [--timings]
-                       [--jobs <n>] [--refresh | --no-memoize]
+                       [--jobs <n>] [--refresh | --no-memoize] [--no-partition]
                                       use up to n host slots for mutants (default all idle)
                                       --refresh invalidates and rebuilds matching local results
-                                      --no-memoize bypasses the cache entirely
+                                      --no-memoize bypasses persistent caches
+                                      --no-partition compiles whole generated Lean modules
                                       --timings reports phase and module costs and split suggestions on stderr
   braind verify freshness --receipt <file.json|-> [--repo-root <dir>] [--require-fresh] [--symbol <rust-symbol>]
                                       check a VerificationReceipt against live files on disk
@@ -1074,6 +1075,7 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
             let canon_root = brain_verify::validate_trusted_repo_root(&repo_root, &prove_cfg)
                 .unwrap_or_else(|e| die(e.to_string()));
             let no_negatives = args.flag("--no-negatives");
+            let partition_generated = !args.flag("--no-partition");
             let jobs = args.value("--jobs").map(|raw| {
                 raw.parse::<std::num::NonZeroUsize>()
                     .unwrap_or_else(|_| die(format!("--jobs needs a positive integer, got {raw:?}")))
@@ -1101,6 +1103,7 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
             validate_manifest_arg(&pos[0], &canon_root).unwrap_or_else(|e| die(e));
             let opts = brain_verify::ReplayOptions {
                 run_negatives: !no_negatives,
+                partition_generated,
                 timeout_secs,
                 memory_mib: prove_cfg.memory_mib,
                 data_dir: prove_cfg

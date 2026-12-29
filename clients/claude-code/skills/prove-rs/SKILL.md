@@ -58,4 +58,11 @@ Declare handwritten files in `copy_sources`, order `[[lean_modules]]` by
 imports and bind each `expected_prop_module` to its defining file. Keep the
 full audit, exact statements, axiom policy, reviewed index and all mutants.
 Compare cold elapsed time at the same worker limit. Require one complete
-fresh receipt. Never share compiled proofs across mutants.
+fresh receipt. Never share handwritten proof objects across mutants.
+
+For large Aeneas outputs, check `profile.modules` for `generated_imports`
+and `negative_reuses`. Braind privately copies a generated module only
+when its bytes and every imported input match this replay's positive
+build. Cold replay still extracts each mutant. Compare against whole
+modules with `--no-memoize --no-partition` or MCP `memoize: false` and
+`partition_generated: false`. Require identical receipts.

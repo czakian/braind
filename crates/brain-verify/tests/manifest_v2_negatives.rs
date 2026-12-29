@@ -66,6 +66,111 @@ fn two_fn_repo() -> tempfile::TempDir {
     dir
 }
 
+#[test]
+fn partitioned_extraction_preserves_whole_replay_and_detects_survivors() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let repo = two_fn_repo();
+    let root = repo.path();
+    // Put the audited target in an independent group. Changing its body
+    // must also rebuild the root even though the root's bytes are identical.
+    let mut rust = String::new();
+    for i in 0..28 {
+        rust.push_str(&format!(
+            "#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum E{i} {{ A, B, C, D }}\n"
+        ));
+    }
+    rust.push_str(
+        "pub mod k { pub fn countdown(mut n: u32) -> u32 { while n > 0 { n -= 1; } n }\n",
+    );
+    for i in 0..180 {
+        if i == 110 {
+            rust.push_str(&fs::read_to_string(root.join("pair.rs")).unwrap());
+        }
+        rust.push_str(&format!("pub fn identity{i}(x: u32) -> u32 {{ x }}\n"));
+    }
+    rust.push_str("}\n");
+    write_file(&root.join("pair.rs"), &rust);
+    write_file(
+        &root.join("PairProof.lean"),
+        r#"import Pair
+open Aeneas Aeneas.Std
+abbrev a_prop : Prop := ∀ (x : U32), pair.k.fn_a x = Result.ok true ↔ x.val ≤ 10
+theorem a_thm : a_prop := by intro x; simp [pair.k.fn_a]
+"#,
+    );
+    let manifest = r#"
+schema = "brain-verify/manifest@2"
+name = "partition"
+copy_sources = ["pair.rs", "PairProof.lean", "Audit.lean"]
+proof_index_helper = true
+[rust_extract]
+entry = "pair.rs"
+edition = "2021"
+[[lean_modules]]
+name = "Pair"
+[[lean_modules]]
+name = "PairProof"
+[audit]
+module = "Audit"
+expected_index = "index.json"
+[[obligations]]
+id = "bound"
+obligation_kind = "rust_impl"
+target_symbol = "pair.k.fn_a"
+expected_prop_module = "PairProof"
+expected_prop_name = "a_prop"
+submitted_theorem = "a_thm"
+[[negatives]]
+name = "wrong-bound"
+file = "pair.rs"
+find = "x <= 10"
+replace = "x <= 9"
+"#;
+    let path = root.join("verify.toml");
+    write_file(&path, manifest);
+    let config = trusted_cfg(root);
+    let coord = tempfile::tempdir().unwrap();
+    let local = brain_verify::LocalReplay {
+        config: &config,
+        config_path: &path,
+        coord: coord.path(),
+        jobs: None,
+        memoize: false,
+        refresh: false,
+    };
+    let run = |partition_generated| {
+        let opts = ReplayOptions {
+            partition_generated,
+            ..Default::default()
+        };
+        local.run(&path, root, &opts, false)
+    };
+    let (receipt, split) = run(true).unwrap();
+    assert_eq!(receipt.negatives_passed, 1);
+    let common = &split.modules["__BVGenerated0"];
+    assert_eq!(common.negative_reuses.load(Relaxed), 1);
+    assert_eq!(common.negative_runs.load(Relaxed), 0);
+    assert_eq!(
+        split.modules["__BVGenerated1"].negative_runs.load(Relaxed),
+        1
+    );
+    assert_eq!(split.modules["Pair"].negative_runs.load(Relaxed), 1);
+    let (reference, whole) = run(false).unwrap();
+    assert!(whole.modules["Pair"].generated_imports.is_none());
+    assert_eq!(receipt, reference);
+
+    write_file(
+        &path,
+        &manifest
+            .replace("x <= 10", "x < 20")
+            .replace("x <= 9", "x < 19"),
+    );
+    assert!(matches!(
+        run(true),
+        Err(VerifyError::NegativeSurvived { .. })
+    ));
+}
+
 // The selected theorem has no selected dependencies, lives outside the
 // proposition's module and imports a helper. Only the actual import graph
 // identifies both prerequisites and the independent sibling to defer.

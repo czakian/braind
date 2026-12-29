@@ -4,6 +4,7 @@ import MaxSim
 import DecideVerify
 import ScanVerify
 import FoldVerify
+import ClassifyVerify
 import EqVerify
 
 run_cmd Lean.Elab.Command.liftTermElabM do
@@ -31,5 +32,14 @@ run_cmd Lean.Elab.Command.liftTermElabM do
     `Verify.freshnessAdmit,
     `Verify.containsToken,
     `Verify.countTrue,
-    `Verify.bytesEqual
+    `Verify.bytesEqual,
+    `Verify.matchesAny,
+    `Verify.matchesAll,
+    `Verify.markerTables,
+    `Verify.affirmativeShape,
+    `Verify.classifyError,
+    `Verify.processGate,
+    `Verify.blindSpot,
+    `Verify.baselineClean,
+    `Verify.workerLimit
   ]

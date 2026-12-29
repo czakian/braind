@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use brain_verify::{
-    check_receipt_freshness_on_disk, replay_manifest, ReplayOptions, PROOF_RECEIPT_SCHEMA,
+    check_receipt_freshness_on_disk, replay_manifest_with_workers, ReplayWorkers, ReplayOptions, PROOF_RECEIPT_SCHEMA,
     STANDARD_AXIOMS,
 };
 
@@ -16,17 +16,23 @@ fn replay_repo_verification_manifest_end_to_end() {
         trusted_repo_roots: vec![repo_root.canonicalize().unwrap()],
         ..Default::default()
     };
-    let receipt = replay_manifest(&manifest_path, &repo_root, &ReplayOptions::default(), &cfg)
+    let coord = brain_decide::resolve_coord_dir(None).unwrap();
+    let slot = brain_decide::acquire_replay_slot(&coord, None, std::time::Duration::from_secs(180))
+        .expect("reserve a host replay slot for the clean integration test");
+    let receipt = replay_manifest_with_workers(
+        &manifest_path, &repo_root, &ReplayOptions::default(), &cfg,
+        Some(ReplayWorkers { slot: &slot, jobs: None, memoize: false, refresh: false }),
+    )
         .expect("verification/verify.toml must replay cleanly");
 
     assert_eq!(receipt.schema, PROOF_RECEIPT_SCHEMA);
     assert_eq!(receipt.manifest_path, "verification/verify.toml");
     assert_eq!(receipt.verdict, "proved");
-    assert_eq!(receipt.claims.len(), 24);
-    assert_eq!(receipt.verified_obligations.len(), 24);
-    assert_eq!(receipt.negatives_declared, 10);
-    assert_eq!(receipt.negatives_checked, 10);
-    assert_eq!(receipt.negatives_passed, 10);
+    assert_eq!(receipt.claims.len(), 33);
+    assert_eq!(receipt.verified_obligations.len(), 33);
+    assert_eq!(receipt.negatives_declared, 14);
+    assert_eq!(receipt.negatives_checked, 14);
+    assert_eq!(receipt.negatives_passed, 14);
 
     for ax in &receipt.axioms_union {
         assert!(
@@ -55,6 +61,15 @@ fn replay_repo_verification_manifest_end_to_end() {
         "Verify.containsToken",
         "Verify.countTrue",
         "Verify.bytesEqual",
+        "Verify.matchesAny",
+        "Verify.matchesAll",
+        "Verify.markerTables",
+        "Verify.affirmativeShape",
+        "Verify.classifyError",
+        "Verify.processGate",
+        "Verify.blindSpot",
+        "Verify.baselineClean",
+        "Verify.workerLimit",
     ] {
         assert!(
             theorem_names.contains(expected_thm),

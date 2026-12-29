@@ -100,8 +100,12 @@ impl Memo {
         })
     }
 
-    pub fn entry(&self, name: &str, extraction: Option<String>) -> Result<Entry> {
-        let key = sha256_hex(&serde_json::to_vec(&(&self.context, name, extraction))?);
+    pub fn entry(
+        &self,
+        mutation: &NegativeMutationSpec,
+        extraction: Option<String>,
+    ) -> Result<Entry> {
+        let key = sha256_hex(&serde_json::to_vec(&(&self.context, mutation, extraction))?);
         Ok(Entry {
             path: self.dir.join(&key),
             key,
@@ -208,7 +212,6 @@ mod tests {
     fn only_a_matching_revalidated_rejection_can_hit() {
         let dir = tempfile::tempdir().unwrap();
         let memo = Memo::new(dir.path(), "policy-v1").unwrap();
-        let entry = memo.entry("counter", Some("extraction".into())).unwrap();
         let manifest: VerifyManifest = toml::from_str(
             r#"
             schema = "brain-verify/manifest@2"
@@ -226,6 +229,7 @@ mod tests {
         )
         .unwrap();
         let neg = &manifest.negatives[0];
+        let entry = memo.entry(neg, Some("extraction".into())).unwrap();
         let mut record = Rejection {
             module: "Proof".into(),
             outcome: CmdOutcome {
@@ -243,9 +247,9 @@ mod tests {
 
         let other = Memo::new(dir.path(), "policy-v2").unwrap();
         for different in [
-            memo.entry("counter", Some("other".into())).unwrap(),
-            memo.entry("other", Some("extraction".into())).unwrap(),
-            other.entry("counter", Some("extraction".into())).unwrap(),
+            memo.entry(neg, Some("other".into())).unwrap(),
+            memo.entry(&changed, Some("extraction".into())).unwrap(),
+            other.entry(neg, Some("extraction".into())).unwrap(),
         ] {
             assert_ne!(entry.path, different.path);
             fs::copy(&entry.path, &different.path).unwrap();

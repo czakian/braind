@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::classify_kernel as policy;
 use crate::error::{Result, VerifyError};
 use crate::exec_boundary::{
     build_sanitized_env, read_bounded_file, validate_trusted_repo_root, MAX_ARTIFACT_BYTES,
@@ -1272,6 +1273,7 @@ fn run_rust_extract(
     charon_bin: &Path,
     aeneas_bin: &Path,
     timeout_secs: u64,
+    shared_host: bool,
 ) -> Result<Vec<String>> {
     let before = list_lean_files_in_dir(work_dir)?;
     let tmp_str = work_dir.display().to_string();
@@ -1310,11 +1312,13 @@ fn run_rust_extract(
     let llbc_path = work_dir.join(format!("{crate_name}.llbc"));
     check_llbc(&llbc_path)?;
 
-    let aeneas_args = vec![
-        "-backend".to_string(),
-        "lean".to_string(),
-        format!("{crate_name}.llbc"),
-    ];
+    // Aeneas otherwise starts a domain pool sized to the entire machine
+    // in *every* slot. Let the shared replay pool own that parallelism.
+    let mut aeneas_args = vec!["-no-progress-bar".to_string()];
+    if shared_host {
+        aeneas_args.push("-sequential".to_string());
+    }
+    aeneas_args.extend(["-backend".into(), "lean".into(), format!("{crate_name}.llbc")]);
     require_success(
         run_bounded_command(
             timeout_secs,
@@ -1409,7 +1413,9 @@ fn normalize_claims(raw_claims: Vec<RawProofClaim>) -> Vec<ClaimRecord> {
 /// expectation matching (full-review H1+M2).
 /// @6 recognizes secondary Lean diagnostics only alongside an independent
 /// proof rejection and binds sorryAx reports to declared theorems.
-const REPLAY_POLICY_VERSION: &str = "engine-driver@6";
+/// @7 permits paired Unit exhaustiveness consequences of a rejected Bool branch.
+/// @8 accepts the pinned Aeneas scalar_tac failure with its solver note and goal.
+const REPLAY_POLICY_VERSION: &str = "engine-driver@8";
 
 fn parse_expected_index_ordered(expected_bytes: &[u8]) -> Result<Vec<RawProofClaim>> {
     let expected_val: Value = serde_json::from_slice(expected_bytes).map_err(|e| {
@@ -1962,51 +1968,22 @@ fn split_lean_diagnostics(combined: &str) -> Vec<(String, String)> {
     records
 }
 
-/// Classify whether a single Lean error record inside a negative-control run
-/// is an inconclusive infrastructure failure (resource/import/IO/parser).
+// UTF-8 is self-synchronizing. For valid Rust strings byte containment
+// matches substring containment. Folding is ASCII-only, as in Lean's markers.
+// One flag per phrase, one conjunction per shape, never across records.
+fn matches_any(flags: impl Iterator<Item = bool>) -> bool {
+    policy::any(&flags.collect::<Vec<_>>())
+}
+
+fn matches_all(record: &str, phrases: &[&str]) -> bool {
+    policy::all(&phrases.iter().map(|s| record.contains(s)).collect::<Vec<_>>())
+}
+
 fn is_inconclusive_lean_diagnostic(record: &str) -> bool {
     let lower = record.to_ascii_lowercase();
-    const MARKERS: [&str; 25] = [
-        "(deterministic) timeout",
-        "maxheartbeats",
-        "maximum recursion depth",
-        "deep recursion",
-        "out of memory",
-        "unknown module prefix",
-        "unknown identifier",
-        "lean.unknownidentifier",
-        "unknown constant",
-        "lean.unknownconstant",
-        "unknown namespace",
-        "failed to read file",
-        "cannot open file",
-        "unknown package",
-        "bad import",
-        "internal exception",
-        "no such file or directory",
-        "error code:",
-        "permission denied",
-        "unexpected token",
-        "unexpected end of input",
-        "expected token",
-        "expected command",
-        "unterminated ",
-        "unknown option",
-    ];
-    if MARKERS.iter().any(|m| lower.contains(m)) {
-        return true;
-    }
-    if record.contains("PANIC at ")
-        || lower.contains("panicked at ")
-        || lower.contains("kernel panic")
-        || lower.contains("internal panic")
-    {
-        return true;
-    }
-    if lower.contains("object file") && lower.contains("does not exist") {
-        return true;
-    }
-    lower.contains("segmentation fault")
+    matches_any(policy::VETO.iter().map(|s| lower.contains(s)))
+        || record.contains(policy::PANIC)
+        || matches_all(&lower, policy::MISSING)
 }
 
 /// Whether a single diagnostic is an affirmative proof/typecheck rejection.
@@ -2033,76 +2010,18 @@ fn is_inconclusive_lean_diagnostic(record: &str) -> bool {
 /// manufacture even a full shape, so negative sources remain trusted
 /// to be operator-authored tests rather than adversarial payloads.
 fn is_affirmative_proof_rejection(combined: &str, engine_path: bool) -> bool {
-    // `decide` ran to completion and refuted the goal proposition: the
-    // proof is definitively rejected, not inconclusive. (Item E: the
-    // `eq-bytes-equal-length-arm-returns-true` mutant fails exactly this
-    // way.) Resource-exhaustion during `decide` still reports
-    // "(deterministic) timeout" etc., which the inconclusive check
-    // vetoes before this allowlist is consulted.
-    const STRUCTURED_MARKERS: [&[&str]; 10] = [
-        // Genuine application-shape diagnostic: `Function expected at
-        // <term> but this term has type <type>` (+ explanatory note).
-        &["Function expected at", "but this term has type"],
-        // Genuine decide refutation always terminates with the false result.
-        &["Tactic `decide` proved that the proposition", "is false"],
-        // Genuine elaborator mismatch: header, offending term, its type,
-        // and the expected type.
-        &["Type mismatch", "has type", "but is expected to have type"],
-        // Genuine wrong-argument diagnostic (capital A in Lean 4.36).
-        &["Application type mismatch", "in the application"],
-        // Genuine instance-resolution failure.
-        &["failed to synthesize", "type class"],
-        // Genuine leftover goals always display at least one turnstile goal.
-        &["unsolved goals", "⊢"],
-        // Genuine omega failure names the goal.
-        &["omega could not prove", "goal"],
-        // Genuine bad-case diagnostic (capital I in Lean 4.36).
-        &["Invalid alternative", "Expected"],
-        // Lean 4.36 puts the quoted tactic name *before* "tactic" for
-        // change, unlike the general "Tactic `name` failed" shape.
-        &["'change' tactic failed, pattern", "is not definitionally equal to target"],
-        &["Not a definitional equality", "right-hand side"],
-    ];
-    if STRUCTURED_MARKERS
-        .iter()
-        .any(|conj| conj.iter().all(|phrase| combined.contains(phrase)))
-    {
-        return true;
-    }
-    // Atomic single-line diagnostics, complete as observed on Lean 4.36.
-    // Human output quotes sorry with apostrophes, `--json` with backticks:
-    // both renderings are genuine, one per diagnostic path.
-    const ATOMIC_MARKERS: [&str; 4] = [
-        "declaration uses 'sorry'",
-        "declaration uses `sorry`",
-        "`simp` made no progress",
-        "No goals to be solved",
-    ];
-    if ATOMIC_MARKERS.iter().any(|m| combined.contains(m)) {
-        return true;
-    }
-    // Kernel diagnostics always carry a payload after the prefix; a bare
-    // "(kernel)" with nothing following matches no genuine diagnostic.
-    if combined.contains("(kernel) ") {
-        return true;
-    }
-    if engine_path {
-        const ENGINE_MARKERS: [&str; 3] = [
-            "obligation ",
-            "unapproved axiom",
-            "expected a theorem, got",
-        ];
-        if ENGINE_MARKERS.iter().any(|m| combined.contains(m)) {
-            return true;
-        }
-    }
     let lower = combined.to_ascii_lowercase();
-    (lower.contains("tactic `") || lower.contains("tactic '")) && lower.contains("failed")
+    policy::affirmative(
+        matches_any(policy::STRUCTURED.iter().map(|parts| matches_all(combined, parts))),
+        matches_any(policy::ATOMIC.iter().map(|m| combined.contains(m))),
+        matches_any(policy::ENGINE.iter().map(|m| combined.contains(m))),
+        engine_path,
+        matches_any(policy::TACTIC.iter().map(|parts| matches_all(&lower, parts))),
+        combined.contains(policy::GOALS),
+        crate::contains_token(combined.as_bytes(), policy::TURNSTILE),
+    )
 }
 
-/// Classify whether a failed Lean invocation inside a negative-control run is
-/// a valid proof/typecheck rejection (`Ok(Some(combined_output))`), inconclusive
-/// infrastructure failure (`Err`), or unexpected success (`Ok(None)`).
 /// Match a negative's `expect_substring` against the DECODED rejection
 /// diagnostics — never raw serialized output, where JSON escaping hides
 /// quoted text and information records plus metadata keys (`endPos`)
@@ -2116,7 +2035,7 @@ fn check_negative_expectation(
     expected_sub: &str,
     neg_name: &str,
 ) -> Result<()> {
-    if search_records.iter().any(|r| r.contains(expected_sub)) {
+    if matches_any(search_records.iter().map(|r| r.contains(expected_sub))) {
         return Ok(());
     }
     Err(VerifyError::NegativeMismatch {
@@ -2171,12 +2090,13 @@ fn negative_outcome_gate(
     step: &str,
     out: &CmdOutcome,
 ) -> Result<Option<String>> {
-    if out.timed_out
+    let clean = !(out.timed_out
         || out.pipes_open
         || out.killed_by_signal
         || out.stdout_truncated
-        || out.stderr_truncated
-    {
+        || out.stderr_truncated);
+    let (success, candidate) = policy::process(clean, out.success, out.exit_code == 1);
+    if !clean {
         return Err(VerifyError::NegativeMismatch {
             name: neg_name.to_string(),
             detail: format!(
@@ -2185,10 +2105,10 @@ fn negative_outcome_gate(
             ),
         });
     }
-    if out.success {
+    if success {
         return Ok(None);
     }
-    if out.exit_code != 1 {
+    if !candidate {
         return Err(VerifyError::NegativeMismatch {
             name: neg_name.to_string(),
             detail: format!(
@@ -2230,7 +2150,9 @@ fn classify_negative_lean_json(
         });
     }
     let mut errors: Vec<String> = Vec::new();
-    let mut independent_rejection = false;
+    let mut independent = Vec::new();
+    let mut missing_unit_case = false;
+    let mut rejected_bool_branch = false;
     for line in out.stdout.lines() {
         if line.trim().is_empty() {
             continue;
@@ -2245,7 +2167,16 @@ fn classify_negative_lean_json(
             continue;
         }
         let err = &diag.data;
-        if is_inconclusive_lean_diagnostic(err) {
+        let veto = is_inconclusive_lean_diagnostic(err);
+        let ancillary = diag.unused_simp_argument() || diag.missing_unit_case();
+        missing_unit_case |= diag.missing_unit_case();
+        rejected_bool_branch |= diag.invalid_unit_alternative();
+        let (admissible, primary) = policy::classify(
+            veto,
+            is_affirmative_proof_rejection(err, false),
+            ancillary || diag.reports_declared_sorry(obligations),
+        );
+        if veto {
             return Err(VerifyError::NegativeMismatch {
                 name: neg_name.to_string(),
                 detail: format!(
@@ -2253,12 +2184,7 @@ fn classify_negative_lean_json(
                 ),
             });
         }
-        if diag.unused_simp_argument() {
-            continue; // Never searchable as the expected rejection.
-        }
-        if is_affirmative_proof_rejection(err, false) {
-            independent_rejection = true;
-        } else if !diag.reports_declared_sorry(obligations) {
+        if !admissible {
             return Err(VerifyError::NegativeMismatch {
                 name: neg_name.to_string(),
                 detail: format!(
@@ -2266,9 +2192,18 @@ fn classify_negative_lean_json(
                 ),
             });
         }
-        errors.push(diag.data);
+        independent.push(primary);
+        if !ancillary {
+            errors.push(diag.data);
+        }
     }
-    if !independent_rejection {
+    if missing_unit_case && !rejected_bool_branch {
+        return Err(VerifyError::NegativeMismatch {
+            name: neg_name.to_string(),
+            detail: format!("{step} reported an unpaired missing match alternative:\n{combined}"),
+        });
+    }
+    if !policy::any(&independent) {
         return Err(VerifyError::NegativeMismatch {
             name: neg_name.to_string(),
             detail: format!("{step} exited 1 with no independent proof rejection:\n{combined}"),
@@ -2319,7 +2254,7 @@ pub(crate) fn classify_negative_lean_outcome(
                 ),
             });
         }
-        if !is_affirmative_proof_rejection(err, true) {
+        if !policy::classify(false, is_affirmative_proof_rejection(err, true), false).1 {
             return Err(VerifyError::NegativeMismatch {
                 name: neg_name.to_string(),
                 detail: format!(
@@ -2512,6 +2447,7 @@ pub fn replay_manifest_with_workers(
         }
     }
 
+    let shared_host = workers.as_ref().is_some_and(|w| w.slot.max_slots > 1);
     let lp = lean_path(&data_dir, &work_dir)?;
     let generated_lean_files = if let Some(extract) = &manifest.rust_extract {
         let crate_name = manifest
@@ -2524,6 +2460,7 @@ pub fn replay_manifest_with_workers(
             charon_bin.as_deref().unwrap(),
             aeneas_bin.as_deref().unwrap(),
             opts.timeout_secs,
+            shared_host,
         )?
     } else {
         Vec::new()
@@ -2724,13 +2661,17 @@ pub fn replay_manifest_with_workers(
                 eprintln!("cannot fingerprint Lean libraries, running uncached");
                 return None;
             };
+            // Each control depends on the shared manifest settings and its
+            // own full mutation. Editing a sibling should not evict its peers.
+            let mut shared = manifest.clone();
+            shared.negatives.clear();
             memo::Memo::new(
                 w.slot.lock_path.parent().unwrap(),
                 (
                     REPLAY_POLICY_VERSION,
                     &canon_root,
                     &snapshot.manifest_rel,
-                    &snapshot.manifest_sha256,
+                    &shared,
                     &snapshot.source_shas,
                     &extraction_snapshot_sha256,
                     &proof_index_helper_sha256,
@@ -2832,6 +2773,7 @@ pub fn replay_manifest_with_workers(
                     charon_bin.as_deref().unwrap(),
                     aeneas_bin.as_deref().unwrap(),
                     opts.timeout_secs,
+                    shared_host,
                 ) {
                     Ok(files) => files,
                     Err(err) => {
@@ -2861,7 +2803,7 @@ pub fn replay_manifest_with_workers(
             // phase can be reused, and only for identical generated bytes.
             let entry = if let Some(memo) = memo.as_ref().filter(|_| target != mut_work.join("lean-toolchain")) {
                 let digest = compute_extraction_snapshot_sha256(&mut_work, &mut_gen_files)?;
-                let entry = memo.entry(&neg.name, digest)?;
+                let entry = memo.entry(neg, digest)?;
                 if refresh {
                     entry.invalidate()?;
                 } else if entry.matches(&manifest, neg, &mut_gen_mods) {
@@ -4096,6 +4038,7 @@ mod tests {
             "simp made no progress",
             "no goals to be solved",
             "invalid alternative",
+            "scalar_tac failed to prove the goal below.",
             "is not definitionally equal",
             "'change' tactic failed, pattern",
             "(kernel)",
@@ -4125,6 +4068,7 @@ mod tests {
             "failed to synthesize instance of type class\n  ToString (Nat → Nat)",
             "unsolved goals\ncase left\n⊢ True",
             "omega could not prove the goal:\nNo usable constraints found",
+            "scalar_tac failed to prove the goal below.\n\nNote that scalar_tac is almost equivalent to:\n  scalar_tac_preprocess; omega\n\nGoal: \n⊢ False",
             "Invalid alternative name `bogus`: Expected `zero` or `succ`",
             "Not a definitional equality: the left-hand side\n  1\nis not definitionally equal to the right-hand side\n  2",
             "'change' tactic failed, pattern\n  ↑remTpm < ↑reqTokens\nis not definitionally equal to target\n  reqTokens ≥ remTpm",

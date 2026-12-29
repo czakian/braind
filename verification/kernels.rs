@@ -5,6 +5,9 @@
 mod ack;
 #[path = "../crates/brain-decide/src/budget_kernel.rs"]
 mod budget;
+#[path = "../crates/brain-verify/src/classify_kernel.rs"]
+mod classify;
+use self::fold as fold_kernel;
 #[path = "../crates/brain-decide/src/consensus_kernel.rs"]
 mod consensus;
 #[path = "../crates/brain-verify/src/eq_kernel.rs"]

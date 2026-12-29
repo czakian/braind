@@ -10,6 +10,7 @@ copy_sources = [
   "crates/brain-embed/src/maxsim.rs",
   "crates/brain-search/src/think/page.rs",
   "crates/brain-store/src/bus/advance.rs",
+  "crates/brain-verify/src/classify_kernel.rs",
   "crates/brain-verify/src/eq_kernel.rs",
   "crates/brain-verify/src/fold_kernel.rs",
   "crates/brain-verify/src/freshness_kernel.rs",
@@ -22,6 +23,7 @@ copy_sources = [
   "verification/DecideVerify.lean",
   "verification/ScanVerify.lean",
   "verification/FoldVerify.lean",
+  "verification/ClassifyVerify.lean",
   "verification/EqVerify.lean",
   "verification/Audit.lean",
 ]
@@ -30,8 +32,30 @@ copy_sources = [
 entry = "kernels.rs"
 edition = "2021"
 
+# Keep dependencies first. Most mutants fail in DecideVerify or ClassifyVerify,
+# before the unrelated search and scoring proofs. The positive audit checks all.
 [[lean_modules]]
 name = "Kernels"
+emit_olean = true
+
+[[lean_modules]]
+name = "DecideVerify"
+emit_olean = true
+
+[[lean_modules]]
+name = "FoldVerify"
+emit_olean = true
+
+[[lean_modules]]
+name = "ClassifyVerify"
+emit_olean = true
+
+[[lean_modules]]
+name = "ScanVerify"
+emit_olean = true
+
+[[lean_modules]]
+name = "EqVerify"
 emit_olean = true
 
 [[lean_modules]]
@@ -44,22 +68,6 @@ emit_olean = true
 
 [[lean_modules]]
 name = "MaxSim"
-emit_olean = true
-
-[[lean_modules]]
-name = "DecideVerify"
-emit_olean = true
-
-[[lean_modules]]
-name = "ScanVerify"
-emit_olean = true
-
-[[lean_modules]]
-name = "FoldVerify"
-emit_olean = true
-
-[[lean_modules]]
-name = "EqVerify"
 emit_olean = true
 
 [audit]
@@ -253,6 +261,102 @@ target_symbol = "kernels.eq.bytes_equal"
 expected_prop_module = "EqVerify"
 expected_prop_name = "Verify.bytesEqualProp"
 submitted_theorem = "Verify.bytesEqual"
+
+[[obligations]]
+id = "verify-matches-any"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.classify.any"
+expected_prop_module = "ClassifyVerify"
+expected_prop_name = "Verify.matchesAnyProp"
+submitted_theorem = "Verify.matchesAny"
+
+[[obligations]]
+id = "verify-matches-all"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.classify.all"
+expected_prop_module = "ClassifyVerify"
+expected_prop_name = "Verify.matchesAllProp"
+submitted_theorem = "Verify.matchesAll"
+
+[[obligations]]
+id = "verify-marker-tables"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.classify.VETO"
+expected_prop_module = "ClassifyVerify"
+expected_prop_name = "Verify.markerTablesProp"
+submitted_theorem = "Verify.markerTables"
+
+[[obligations]]
+id = "verify-affirmative-shape"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.classify.affirmative"
+expected_prop_module = "ClassifyVerify"
+expected_prop_name = "Verify.affirmativeShapeProp"
+submitted_theorem = "Verify.affirmativeShape"
+
+[[obligations]]
+id = "verify-classify-error"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.classify.classify"
+expected_prop_module = "ClassifyVerify"
+expected_prop_name = "Verify.classifyErrorProp"
+submitted_theorem = "Verify.classifyError"
+
+[[obligations]]
+id = "verify-process-gate"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.classify.process"
+expected_prop_module = "ClassifyVerify"
+expected_prop_name = "Verify.processGateProp"
+submitted_theorem = "Verify.processGate"
+
+[[obligations]]
+id = "verify-blind-spot"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.classify.blind_spot"
+expected_prop_module = "ClassifyVerify"
+expected_prop_name = "Verify.blindSpotProp"
+submitted_theorem = "Verify.blindSpot"
+
+[[obligations]]
+id = "verify-baseline-clean"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.classify.baseline_clean"
+expected_prop_module = "ClassifyVerify"
+expected_prop_name = "Verify.baselineCleanProp"
+submitted_theorem = "Verify.baselineClean"
+
+[[obligations]]
+id = "verify-worker-limit"
+obligation_kind = "rust_impl"
+target_symbol = "kernels.classify.worker_limit"
+expected_prop_module = "ClassifyVerify"
+expected_prop_name = "Verify.workerLimitProp"
+submitted_theorem = "Verify.workerLimit"
+
+[[negatives]]
+name = "worker-limit-ignore-jobs"
+file = "crates/brain-verify/src/classify_kernel.rs"
+find = "if jobs < slots { jobs } else { slots }"
+replace = "if jobs < slots { slots } else { slots }"
+
+[[negatives]]
+name = "diagnostic-ignore-veto"
+file = "crates/brain-verify/src/classify_kernel.rs"
+find = "!veto && (proof || secondary)"
+replace = "proof || secondary"
+
+[[negatives]]
+name = "diagnostic-drop-timeout"
+file = "crates/brain-verify/src/classify_kernel.rs"
+find = '"(deterministic) timeout",'
+replace = ""
+
+[[negatives]]
+name = "baseline-accept-missing-module"
+file = "crates/brain-verify/src/classify_kernel.rs"
+find = "&& !missing &&"
+replace = "&& (missing || !missing) &&"
 
 [[negatives]]
 name = "budget-off-by-one-tpm-boundary"

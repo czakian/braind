@@ -28,11 +28,11 @@ pub(super) fn run(
     let Some(workers) = workers else {
         return (0..count).try_for_each(check);
     };
-    let limit = workers
-        .jobs
-        .map_or(workers.slot.max_slots, NonZeroUsize::get)
-        .min(workers.slot.max_slots)
-        .min(count);
+    let limit = crate::classify_kernel::worker_limit(
+        workers.jobs.map_or(workers.slot.max_slots, NonZeroUsize::get),
+        workers.slot.max_slots,
+        count,
+    );
     if limit <= 1 {
         return (0..count).try_for_each(check);
     }
@@ -107,6 +107,18 @@ mod tests {
         .unwrap();
         let slot = acquire_replay_slot(dir.path(), None, Duration::ZERO).unwrap();
         (dir, slot)
+    }
+
+    #[test]
+    fn limit_handles_empty_work_and_machine_bounds() {
+        for jobs in [0, 1, 8, usize::MAX] {
+            for slots in [1, 3, 8, 64] {
+                for count in [0, 1, 46, usize::MAX] {
+                    let limit = crate::classify_kernel::worker_limit(jobs, slots, count);
+                    assert_eq!(limit, jobs.min(slots).min(count));
+                }
+            }
+        }
     }
 
     #[test]

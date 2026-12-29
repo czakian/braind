@@ -23,6 +23,14 @@ Spec-driven Rust verification via standalone daemon-free `braind-prove-rs`
 5. Prove via `lean4` MCP; commit `verify.toml` (`manifest@2`),
    `lean-toolchain`, handwritten `.lean`, `index.json`, `[[negatives]]`.
    Never commit `.llbc`, Aeneas `.lean`, or `.olean`.
-6. `replay` (slot-locked) emits `proof_evidence_refs`
+6. Freeze the specification with `braind verify baseline freeze <manifest.toml>
+   --repo-root <dir> --out <spec_baseline.json>` and review baseline changes.
+   Check it with `braind verify baseline check --baseline <file>`.
+7. Independent mutants use idle host slots. Set `jobs` (`--jobs N`) to cap
+   them. CLI and MCP reuse matching negative diagnostics by default, with
+   fresh positive proofs and Rust extraction. Use `refresh: true` (`--refresh`)
+   to invalidate matching checks or `memoize: false` (`--no-memoize`) to run
+   independently. Use an independent run for final clean-room validation.
+8. `replay` (slot-locked) emits `proof_evidence_refs`
    (`<manifest>#<Theorem>@<sha12>`) for `brains.learn`/`relearn`
    (`type: "proof"`). Re-check with `freshness` after edits.

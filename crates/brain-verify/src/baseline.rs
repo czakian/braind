@@ -364,16 +364,13 @@ pub fn diff_baseline(
                 // decl-level or order difference explains them. With unique
                 // keys and byte-complete buckets this is unreachable; if it
                 // ever fires, the splitter has a blind spot.
-                let explained_here = changed.iter().any(|r: &DeclRef| &r.module == module)
-                    || added.iter().any(|r: &DeclRef| &r.module == module)
-                    || removed.iter().any(|r: &DeclRef| &r.module == module)
-                    || order_changed.iter().any(|m| m == module);
-                if !explained_here
-                    && !bytes_equal(
-                        frozen.module_digest.as_bytes(),
-                        live.module_digest.as_bytes(),
-                    )
-                {
+                if crate::classify_kernel::blind_spot(
+                    changed.iter().any(|r: &DeclRef| &r.module == module),
+                    added.iter().any(|r: &DeclRef| &r.module == module),
+                    removed.iter().any(|r: &DeclRef| &r.module == module),
+                    order_changed.iter().any(|m| m == module),
+                    bytes_equal(frozen.module_digest.as_bytes(), live.module_digest.as_bytes()),
+                ) {
                     module_changed.push(module.clone());
                 }
             }
@@ -393,12 +390,14 @@ pub fn diff_baseline(
     order_changed.dedup();
     module_changed.sort();
     module_changed.dedup();
-    let clean = changed.is_empty()
-        && added.is_empty()
-        && removed.is_empty()
-        && missing_modules.is_empty()
-        && order_changed.is_empty()
-        && module_changed.is_empty();
+    let clean = crate::classify_kernel::baseline_clean(
+        !changed.is_empty(),
+        !added.is_empty(),
+        !removed.is_empty(),
+        !missing_modules.is_empty(),
+        !order_changed.is_empty(),
+        !module_changed.is_empty(),
+    );
     BaselineReport {
         clean,
         changed,
@@ -415,6 +414,32 @@ mod tests {
     use super::*;
 
     const SAMPLE: &str = "import Kernels\n\nopen Aeneas\n\nnamespace Verify\n\nabbrev p : Prop :=\n  True\n\ntheorem t : p := trivial\n\nprivate def helper (x : Nat) : Nat := x\n\nend Verify\n";
+
+    // Cross-check the entire splitter, ordering and map comparison against
+    // direct source equality, including absent, empty and colliding modules.
+    #[test]
+    fn baseline_agrees_with_source_map_equality() {
+        let mut maps = vec![BTreeMap::new()];
+        for a in ["", "def x := 0\n", "def x#2 := 1\n", "def «x α» := 0\n"] {
+            for b in ["", "def x := 0\n", "def x := 1\n", "def «x β» := 2\n"] {
+                let text = format!("{a}{b}def x := 3\n");
+                for name in ["A", "B"] {
+                    maps.push(BTreeMap::from([(name.to_string(), text.clone())]));
+                }
+            }
+        }
+        maps.push(BTreeMap::from([("A".to_string(), String::new())]));
+        for before in &maps {
+            let frozen = freeze_modules("verify.toml", before);
+            for after in &maps {
+                assert_eq!(
+                    diff_baseline(&frozen, after).clean,
+                    before == after,
+                    "{before:?} vs {after:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn splitter_preserves_every_byte() {

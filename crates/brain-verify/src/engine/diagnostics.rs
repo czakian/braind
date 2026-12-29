@@ -22,6 +22,25 @@ impl Diagnostic {
             )
     }
 
+    // Coverage's Bool -> Unit mutant leaves the two Boolean branches
+    // invalid. Lean also reports these two exhaustive-match consequences.
+    pub fn missing_unit_case(&self) -> bool {
+        self.kind == "[anonymous]"
+            && matches!(
+                self.data.as_str(),
+                "Missing cases:\n_" | "Alternative `unit` has not been provided"
+            )
+    }
+
+    pub fn invalid_unit_alternative(&self) -> bool {
+        self.kind == "[anonymous]"
+            && matches!(
+                self.data.as_str(),
+                "Invalid alternative name `false`: Expected `unit`"
+                    | "Invalid alternative name `true`: Expected `unit`"
+            )
+    }
+
     /// Coverage proofs report the affected theorems with collectAxioms after
     /// an earlier error caused Lean to insert sorryAx. Match the entire name.
     pub fn reports_declared_sorry(&self, obligations: &[ObligationSpec]) -> bool {
@@ -76,6 +95,19 @@ mod tests {
         };
         let (records, _) = check(&[&sorry, &linter, &primary]).unwrap().unwrap();
         assert_eq!(records, [report, "unsolved goals\n⊢ False"]);
+        let missing = error("[anonymous]", "Missing cases:\n_");
+        let unit = error("[anonymous]", "Alternative `unit` has not been provided");
+        let invalid = error(
+            "[anonymous]",
+            "Invalid alternative name `false`: Expected `unit`",
+        );
+        assert!(check(&[&missing, &unit]).is_err());
+        assert!(check(&[&primary, &missing, &unit]).is_err());
+        let (search, _) = check(&[&missing, &unit, &invalid]).unwrap().unwrap();
+        assert_eq!(
+            search,
+            ["Invalid alternative name `false`: Expected `unit`"]
+        );
         assert!(check(&[&linter, &sorry]).is_err());
         assert!(check(&[&linter]).is_err());
         assert!(check(&[&sorry]).is_err());

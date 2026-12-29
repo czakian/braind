@@ -1,0 +1,181 @@
+import FoldVerify
+
+open Aeneas Aeneas.Std kernels Result
+
+namespace Verify
+
+private theorem countZero (l : List Bool) :
+    countPrefix l l.length = 0 ↔ true ∉ l := by
+  induction l with
+  | nil => simp [countPrefix]
+  | cons a l ih => cases a <;> simp [countPrefix, ih]
+
+private theorem countFull (l : List Bool) :
+    countPrefix l l.length = l.length ↔ false ∉ l := by
+  induction l with
+  | nil => simp [countPrefix]
+  | cons a l ih =>
+    have bound := countPrefix_le_left l l.length
+    cases a
+    · simp [countPrefix]
+      omega
+    · simp only [List.length_cons, countPrefix]
+      simp [Nat.add_comm 1, ih]
+
+-- A match must come from a single record. The adapter never concatenates
+-- records to construct this vector. Empty vectors cannot supply a witness.
+abbrev matchesAnyProp : Prop :=
+  ∀ h : Slice Bool, classify.any h ⦃ r => (r = true ↔ true ∈ h.val) ⦄
+
+theorem matchesAny : matchesAnyProp := by
+  intro h
+  unfold classify.any
+  apply WP.spec_bind (countTrue h)
+  intro i hi
+  simp only [WP.spec_ok]
+  have hz : i = 0#usize ↔ true ∉ h.val := by
+    rw [← countZero, ← show h.length = h.val.length from rfl, ← hi]
+    scalar_tac
+  simp [hz]
+
+abbrev matchesAllProp : Prop :=
+  ∀ h : Slice Bool, classify.all h ⦃ r => (r = true ↔ false ∉ h.val) ⦄
+
+theorem matchesAll : matchesAllProp := by
+  intro h
+  unfold classify.all
+  apply WP.spec_bind (countTrue h)
+  intro i hi
+  simp only [WP.spec_ok, decide_eq_true_eq]
+  rw [← countFull, ← show h.length = h.val.length from rfl, ← hi]
+  have := Slice.len_val h
+  scalar_tac
+
+-- Exact strings and conjunction boundaries are part of the policy.
+-- Name the list so a failed equality goal does not itself emit every
+-- resource and parser error string as diagnostic text.
+private def expectedVeto : Slice Str :=
+    Array.to_slice (Array.make 29#usize [toStr "(deterministic) timeout",
+      toStr "maxheartbeats",
+      toStr "maximum recursion depth",
+      toStr "deep recursion",
+      toStr "out of memory",
+      toStr "unknown module prefix",
+      toStr "unknown identifier",
+      toStr "lean.unknownidentifier",
+      toStr "unknown constant",
+      toStr "lean.unknownconstant",
+      toStr "unknown namespace",
+      toStr "failed to read file",
+      toStr "cannot open file",
+      toStr "unknown package",
+      toStr "bad import",
+      toStr "internal exception",
+      toStr "no such file or directory",
+      toStr "error code:",
+      toStr "permission denied",
+      toStr "unexpected token",
+      toStr "unexpected end of input",
+      toStr "expected token",
+      toStr "expected command",
+      toStr "unterminated ",
+      toStr "unknown option",
+      toStr "panicked at ",
+      toStr "kernel panic",
+      toStr "internal panic",
+      toStr "segmentation fault"])
+
+abbrev markerTablesProp : Prop :=
+  classify.VETO = expectedVeto ∧
+  classify.STRUCTURED =
+    Array.to_slice (Array.make 10#usize [Array.to_slice (Array.make 2#usize [toStr "Function expected at", toStr "but this term has type"]),
+      Array.to_slice (Array.make 2#usize [toStr "Tactic `decide` proved that the proposition", toStr "is false"]),
+      Array.to_slice (Array.make 3#usize [toStr "Type mismatch", toStr "has type", toStr "but is expected to have type"]),
+      Array.to_slice (Array.make 2#usize [toStr "Application type mismatch", toStr "in the application"]),
+      Array.to_slice (Array.make 2#usize [toStr "failed to synthesize", toStr "type class"]),
+      Array.to_slice (Array.make 2#usize [toStr "omega could not prove", toStr "goal"]),
+      Array.to_slice (Array.make 4#usize [toStr "scalar_tac failed to prove the goal below.",
+        toStr "Note that scalar_tac is almost equivalent to:",
+        toStr "scalar_tac_preprocess; omega",
+        toStr "Goal: "]),
+      Array.to_slice (Array.make 2#usize [toStr "Invalid alternative", toStr "Expected"]),
+      Array.to_slice (Array.make 2#usize [toStr "'change' tactic failed, pattern", toStr "is not definitionally equal to target"]),
+      Array.to_slice (Array.make 2#usize [toStr "Not a definitional equality", toStr "right-hand side"])]) ∧
+  classify.ATOMIC =
+    Array.to_slice (Array.make 5#usize [toStr "declaration uses 'sorry'",
+      toStr "declaration uses `sorry`",
+      toStr "`simp` made no progress",
+      toStr "No goals to be solved",
+      toStr "(kernel) "]) ∧
+  classify.ENGINE =
+    Array.to_slice (Array.make 3#usize [toStr "obligation ",
+      toStr "unapproved axiom",
+      toStr "expected a theorem, got"]) ∧
+  classify.TACTIC =
+    Array.to_slice (Array.make 2#usize [Array.to_slice (Array.make 2#usize [toStr "tactic `", toStr "failed"]),
+      Array.to_slice (Array.make 2#usize [toStr "tactic '", toStr "failed"])]) ∧
+  classify.MISSING =
+    Array.to_slice (Array.make 2#usize [toStr "object file",
+      toStr "does not exist"]) ∧
+  classify.PANIC = toStr "PANIC at " ∧
+  classify.GOALS = toStr "unsolved goals" ∧
+  classify.TURNSTILE = Array.to_slice (Array.make 3#usize [226#u8, 138#u8, 162#u8])
+
+theorem markerTables : markerTablesProp := by
+  unfold markerTablesProp
+  repeat' first | apply And.intro | rfl'
+
+abbrev affirmativeShapeProp : Prop :=
+  ∀ s a e audit t g turn : Bool,
+    classify.affirmative s a e audit t g turn =
+      ok (s || a || (audit && e) || t || (g && turn))
+
+theorem affirmativeShape : affirmativeShapeProp := by
+  intro s a e audit t g turn
+  cases s <;> cases a <;> cases e <;> cases audit <;> cases t <;> cases g <;> rfl
+
+abbrev classifyErrorProp : Prop :=
+  ∀ veto proof secondary : Bool,
+    classify.classify veto proof secondary =
+      ok (if veto then (false, false) else (proof || secondary, proof && !secondary))
+
+theorem classifyError : classifyErrorProp := by
+  intro v p s
+  cases v <;> cases p <;> cases s <;> simp [classify.classify, bind_ok]
+
+abbrev processGateProp : Prop :=
+  ∀ clean success one : Bool,
+    classify.process clean success one =
+      ok (if clean then (if success then (true, false) else (false, one)) else (false, false))
+
+theorem processGate : processGateProp := by
+  intro c s o
+  cases c <;> cases s <;> cases o <;> simp [classify.process, bind_ok]
+
+abbrev blindSpotProp : Prop :=
+  ∀ c a r o same : Bool,
+    classify.blind_spot c a r o same = ok (!(same || c || a || r || o))
+
+theorem blindSpot : blindSpotProp := by
+  intro c a r o s
+  cases c <;> cases a <;> cases r <;> cases o <;> cases s <;> rfl
+
+abbrev baselineCleanProp : Prop :=
+  ∀ c a r m o b : Bool,
+    classify.baseline_clean c a r m o b = ok (!(c || a || r || m || o || b))
+
+theorem baselineClean : baselineCleanProp := by
+  intro c a r m o b
+  cases c <;> cases a <;> cases r <;> cases m <;> cases o <;> cases b <;> rfl
+
+abbrev workerLimitProp : Prop :=
+  ∀ jobs slots controls : Usize,
+    classify.worker_limit jobs slots controls
+      ⦃ r => r.val = min controls.val (min jobs.val slots.val) ⦄
+
+theorem workerLimit : workerLimitProp := by
+  intro jobs slots controls
+  unfold classify.worker_limit
+  split <;> simp [bind_ok] <;> split <;> simp [WP.spec_ok] <;> scalar_tac
+
+end Verify

@@ -91,6 +91,12 @@ fn replay_parallel_and_memoized_are_identical_and_invalidate_on_drift() {
     assert_eq!(repaired, serial);
     assert!(log.contains("reused 1/2"), "{log}");
 
+    fs::write(&path, MANIFEST.replace("ok 11", "ok 12")).unwrap();
+    let (modified, log) = run(&[], true);
+    assert_ne!(modified, serial);
+    assert!(log.contains("reused 1/2"), "{log}");
+    fs::write(&path, MANIFEST).unwrap();
+
     let (skipped, log) = run(&["--no-negatives"], true);
     assert!(!log.contains("reused"));
     let receipt: brain_verify::VerificationReceipt = serde_json::from_slice(&skipped).unwrap();

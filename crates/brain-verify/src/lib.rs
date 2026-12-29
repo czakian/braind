@@ -3,6 +3,7 @@
 //! freshness engine.
 
 pub mod baseline;
+mod classify_kernel;
 pub mod engine;
 pub mod eq_kernel;
 pub mod error;

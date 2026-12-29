@@ -1,0 +1,15 @@
+{
+  "lean": "4.36.0",
+  "claims": [
+    {
+      "theorem": "Artifacts.expiry",
+      "statement": "Artifacts.expiryProp",
+      "directSelectedDependencies": [],
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ]
+    }
+  ]
+}

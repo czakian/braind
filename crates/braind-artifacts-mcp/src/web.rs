@@ -1,0 +1,159 @@
+use crate::store::{clock, Key, Store};
+use anyhow::Result;
+use axum::{
+    extract::{Path, State},
+    http::{header, StatusCode},
+    response::{Html, IntoResponse, Response},
+    routing::get,
+    Router,
+};
+use std::{sync::Arc, time::Duration};
+
+fn kind(name: &str) -> &'static str {
+    match name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("txt" | "md" | "csv" | "json") => "text/plain; charset=utf-8",
+        Some("jpeg" | "jpg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("pdf") => "application/pdf",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("wav") => "audio/wav",
+        Some("mp3") => "audio/mpeg",
+        _ => "application/octet-stream",
+    }
+}
+
+fn page(inner: String) -> Response {
+    let html = include_str!("page.html").replace("<!--body-->", &inner);
+    let mut res = Html(html).into_response();
+    res.headers_mut().insert(header::CONTENT_SECURITY_POLICY,
+        "default-src 'none'; frame-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'".parse().unwrap());
+    res
+}
+fn missing() -> Response {
+    let mut r = page(
+        concat!(
+            "<main><strong>Preview unavailable</strong>",
+            "<p>This link has expired, was withdrawn, or is incorrect.</p></main>"
+        )
+        .into(),
+    );
+    *r.status_mut() = StatusCode::NOT_FOUND;
+    r
+}
+
+pub fn serve(store: &Store, route: &str, id: &str) -> Result<Response> {
+    let Ok(key) = Key::parse(id) else {
+        return Ok(missing());
+    };
+    let _guard = store.lock()?;
+    if !store.live(&key, clock()?)? {
+        return Ok(missing());
+    }
+    let mime = kind(key.name());
+    if route == "a" {
+        let view = if mime == "application/octet-stream" || mime == "application/pdf" {
+            "<main>Use Save file to open this file locally.</main>".into()
+        } else {
+            format!(
+                r#"<iframe sandbox="allow-scripts" title="{}" src="../file/{id}"></iframe>"#,
+                key.name()
+            )
+        };
+        return Ok(page(format!(
+            r#"<header><b>Temporary · 30 days</b><span>Expires {} UTC</span><a href="../save/{id}" download="{}">Save file ↓</a></header>{view}"#,
+            key.expires()?.trim_end_matches('Z').replace('T', " "),
+            key.name()
+        )));
+    }
+    let mut r = store.bytes(&key)?.into_response();
+    r.headers_mut().insert(header::CONTENT_TYPE, mime.parse()?);
+    r.headers_mut().insert(header::CONTENT_SECURITY_POLICY,
+        "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; frame-ancestors 'self'; base-uri 'none'; form-action 'none'".parse()?);
+    if route == "save" {
+        r.headers_mut().insert(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{}\"", key.name()).parse()?,
+        );
+    }
+    Ok(r)
+}
+
+async fn handle(
+    State(s): State<Arc<Store>>,
+    Path((route, id)): Path<(String, String)>,
+) -> Response {
+    if !matches!(route.as_str(), "a" | "file" | "save") {
+        return missing();
+    }
+    match tokio::task::spawn_blocking(move || serve(&s, &route, &id)).await {
+        Ok(Ok(r)) => r,
+        e => {
+            eprintln!("artifact read error: {e:?}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+async fn home() -> Response {
+    page(
+        concat!(
+        "<main><strong>Temporary artifacts</strong>",
+        "<p>Use the link from your session to open a preview.</p>",
+        "<p>Files are removed after 30 days. Keep a separate copy of anything you need.</p></main>"
+    )
+        .into(),
+    )
+}
+
+pub fn router(store: Arc<Store>) -> Router {
+    Router::new()
+        .route("/", get(home))
+        .route("/{route}/{id}", get(handle))
+        .fallback(|| async { missing() })
+        .layer(axum::middleware::map_response(
+            |mut res: Response| async move {
+                let headers = res.headers_mut();
+                headers.insert(header::CACHE_CONTROL, "private, no-store".parse().unwrap());
+                headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+                headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+                headers.insert(
+                    "x-robots-tag",
+                    "noindex, nofollow, noarchive".parse().unwrap(),
+                );
+                res
+            },
+        ))
+        .with_state(store)
+}
+
+pub fn sweep(s: &Store) -> Result<usize> {
+    let _guard = s.lock()?;
+    s.sweep(clock()?)
+}
+pub async fn run(store: Store) -> Result<()> {
+    let listener =
+        tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, store.config.port)).await?;
+    sweep(&store)?;
+    let store = Arc::new(store);
+    let s = store.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let state = s.clone();
+            match tokio::task::spawn_blocking(move || sweep(&state)).await {
+                Ok(Ok(0)) => (),
+                Ok(Ok(n)) => eprintln!("expired {n} artifacts"),
+                err => eprintln!("artifact sweep failed: {err:?}"),
+            }
+        }
+    });
+    axum::serve(listener, router(store)).await?;
+    Ok(())
+}

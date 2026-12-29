@@ -1,0 +1,22 @@
+[package]
+name = "braind-artifacts-mcp"
+description = "Local MCP file publishing and read-only temporary previews"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "braind-artifacts"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile = "3"
+tokio.workspace = true
+ulid.workspace = true

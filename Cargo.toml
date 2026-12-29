@@ -8,6 +8,7 @@ members = [
     "crates/brain-search",
     "crates/brain-verify",
     "crates/braind",
+    "crates/braind-artifacts-mcp",
     "crates/braind-decide-mcp",
     "crates/braind-prove-rs-mcp",
     "crates/brain-evals",

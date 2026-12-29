@@ -1,0 +1,43 @@
+schema = "brain-verify/manifest@2"
+name = "artifact-retention"
+toolchain_file = "verification/lean-toolchain"
+work_subdir = "verification"
+proof_index_helper = true
+copy_sources = ["src/retention.rs", "verification/policy.rs", "verification/Expiry.lean", "verification/Audit.lean"]
+
+[rust_extract]
+entry = "policy.rs"
+edition = "2021"
+
+[[lean_modules]]
+name = "Policy"
+emit_olean = true
+
+[[lean_modules]]
+name = "Expiry"
+emit_olean = true
+
+[audit]
+module = "Audit"
+expected_index = "verification/index.json"
+allowed_axioms = ["propext", "Classical.choice", "Quot.sound"]
+
+[[obligations]]
+id = "expiry-exact"
+obligation_kind = "rust_impl"
+target_symbol = "policy.retention.expired"
+expected_prop_module = "Expiry"
+expected_prop_name = "Artifacts.expiryProp"
+submitted_theorem = "Artifacts.expiry"
+
+[[negatives]]
+name = "one-millisecond-late"
+file = "src/retention.rs"
+find = ">= 2_592_000_000"
+replace = "> 2_592_000_000"
+
+[[negatives]]
+name = "one-millisecond-early"
+file = "src/retention.rs"
+find = ">= 2_592_000_000"
+replace = ">= 2_591_999_999"

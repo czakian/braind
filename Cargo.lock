@@ -722,6 +722,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "braind-artifacts-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "ulid",
+]
+
+[[package]]
 name = "braind-decide-mcp"
 version = "0.1.0"
 dependencies = [

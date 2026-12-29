@@ -12,10 +12,16 @@ and starts `braind`, seeds `skills/braind`, `skills/review`, and `personas`,
 publishes global [`AGENTS.md`](AGENTS.md) and `BRAIND.md`, sets up
 [Lean 4 and Rust verification](clients/lean4/README.md) (Charon, Aeneas, Lean
 Beam, and the shared `lean4` skill when all four harness CLIs are present),
-registers both `brains` and `lean4` MCP servers across detected harnesses
-(Claude Code, Codex, agy, and Muse), and installs their client skills/agent
+registers the MCP servers across detected harnesses
+(Claude Code, Codex, agy, Pi and Muse), and installs their client skills/agent
 definitions. Opt out individually with `--no-start`, `--no-seed`, `--no-mcp`,
-`--no-lean4`, or `--no-skills`.
+`--no-lean4`, `--no-artifacts`, or `--no-skills`.
+
+Standard host installs include [Braind Artifacts](crates/braind-artifacts-mcp/README.md)
+for temporary browser previews with a fixed 30-day lifetime. It starts on
+loopback. Set `--artifacts-host` to your own HTTPS hostname and optionally
+use `--ferron` to install the proxy binary and prepare a site configuration.
+Network access, DNS and TLS belong to each host.
 
 For standalone Lean 4 setup/verification without republishing the daemon, run
 `./install.sh --lean4` or `./install.sh --lean4 --check`.
@@ -122,7 +128,7 @@ run live probes separately without `--fixtures`:
 the f16 codec), `brain-store` (partitions + catalog), `brain-search`
 (the think pipeline: pool, rerank, blend, typed envelopes), `brain-verify`
 (verification triage, disposable replay, proof auditing, freshness), `braind`
-(the daemon exposing 12 MCP/gRPC memory/ledger/bus verbs, plus standalone local CLI subcommands `braind decide` and `braind verify`), `braind-decide-mcp` (standalone stdio `braind-decide` server), `braind-prove-rs-mcp` (standalone stdio `braind-prove-rs` server), `brain-evals` (eval harness).
+(the daemon exposing 12 MCP/gRPC memory/ledger/bus verbs, plus standalone local CLI subcommands `braind decide` and `braind verify`), `braind-decide-mcp` (standalone stdio `braind-decide` server), `braind-prove-rs-mcp` (standalone stdio `braind-prove-rs` server), `braind-artifacts-mcp` (temporary file previews), `brain-evals` (eval harness).
 
 Configure decision providers in `~/.braind/config.toml` and verification
 trust roots in `~/.braind/prove-rs.toml` (`0600`, unknown keys refuse loudly).

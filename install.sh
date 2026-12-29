@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # braind v1 installer — build, install, start, seed, set up Lean 4 tools,
-# register MCP servers (`brains` and `lean4`) across detected harnesses
-# (Claude Code, Codex, agy, Muse), and install client skills by default.
+# register MCP servers across detected harnesses (Claude Code, Codex, agy,
+# Muse and Pi), and install client skills by default.
 #
 #   ./install.sh [options]
 #   ./install.sh --lean4 [--dry-run|--check|--verify-braind]  standalone Lean 4 tools
@@ -19,6 +19,10 @@
 #     --seed          force importing seeds/braind, seeds/review, personas (default: auto)
 #     --no-seed       skip seeding skills/braind, skills/review, and personas
 #     --no-mcp        skip registering MCP servers in detected harnesses
+#     --artifacts     install temporary file hosting (default for a standard host)
+#     --no-artifacts  skip the artifact server and its MCP registration
+#     --artifacts-host <dns-name>  use this host's HTTPS origin instead of loopback
+#     --ferron        install Ferron if absent and emit a site for --artifacts-host
 #     --lean4         force Lean 4/Charon/Aeneas setup (default: auto when real user session)
 #     --no-lean4      skip Lean 4/Charon/Aeneas setup
 #     --skills        force installing client skills/agents (default: auto)
@@ -31,8 +35,8 @@
 # By default, on a real systemd user session (when `systemctl --user`'s HOME
 # matches `$HOME`) for `--name braind`, this script starts the daemon, seeds
 # the built-in brains, runs Lean 4/Charon/Aeneas setup (when all four harness
-# CLIs are present), registers `brains` (plus `lean4` when `lean-beam-mcp` is
-# present) in Muse, Claude Code, Codex, and agy, and installs client skills.
+# CLIs are present), installs the standalone MCP tools including temporary
+# artifact previews, registers detected clients and installs client skills.
 # Scratch-HOME runs keep auto-enabled session steps off automatically.
 # The repo-root AGENTS.md is installed on EVERY run (not behind --agents):
 # ~/.agents/AGENTS.md plus symlinks for Muse/Claude, Codex and agy —
@@ -80,6 +84,7 @@ PORT=27246
 PREFIX="$HOME/.local"
 GPU=auto START=auto SEED=auto AGENTS=0 REPLACE=0 DRY=0 PORT_SET=0 CLIENT_ONLY=0 REMOTE_URL=""
 MCP_REGISTER=1 LEAN4=auto CLIENT_SKILLS=auto
+ARTIFACTS=auto ARTIFACTS_HOST="" FERRON=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --name) NAME="$2"; shift 2 ;;
@@ -94,6 +99,10 @@ while [ $# -gt 0 ]; do
     --seed) SEED=1; shift ;;
     --no-seed) SEED=0; shift ;;
     --no-mcp) MCP_REGISTER=0; shift ;;
+    --artifacts) ARTIFACTS=1; shift ;;
+    --no-artifacts) ARTIFACTS=0; shift ;;
+    --artifacts-host) ARTIFACTS_HOST="${2:?--artifacts-host requires a DNS name}"; shift 2 ;;
+    --ferron) FERRON=1; shift ;;
     --lean4) LEAN4=1; shift ;;
     --no-lean4) LEAN4=0; shift ;;
     --skills) CLIENT_SKILLS=1; shift ;;
@@ -119,6 +128,7 @@ if [ -n "$REMOTE_URL" ]; then
   esac
 fi
 case "$NAME" in (*[!a-z0-9_-]*|'') echo "install: --name must be [a-z0-9_-]+" >&2; exit 2 ;; esac
+case "$NAME" in (braind-artifacts|braind-decide|braind-prove-rs) echo "install: reserved MCP binary name $NAME" >&2; exit 2 ;; esac
 # <name>-auth-headers is the helper path of the daemon <name>.
 case "$NAME" in (*-auth-headers) echo "install: --name must not end in -auth-headers (another daemon's helper path)" >&2; exit 2 ;; esac
 # With --agents, the reviewer child owns <prefix>/bin/agent-review:
@@ -221,6 +231,9 @@ DECIDE_BIN="$BIN/braind-decide"
 DECIDE_MARKER="$BIN/.braind-decide.braind-v1"
 PROVE_RS_BIN="$BIN/braind-prove-rs"
 PROVE_RS_MARKER="$BIN/.braind-prove-rs.braind-v1"
+ARTIFACTS_BIN="$BIN/braind-artifacts"
+ARTIFACTS_UNIT="$UNIT_DIR/braind-artifacts.service"
+ARTIFACTS_MARKER="$BIN/.braind-artifacts.braind-v1"
 # The headersHelper a user-scope registration runs: installed beside the
 # binary so the registration outlives the source checkout.
 HELPER="$BIN/$NAME-auth-headers"
@@ -484,7 +497,7 @@ if kind == "brains":
         )
     )
     print("same" if ok_args and ok_env else "different")
-elif kind in ("decide", "prove-rs"):
+elif kind in ("decide", "prove-rs", "artifacts"):
     ok_args = len(args) == 0
     env = row.get("env")
     ok_env = (
@@ -832,6 +845,36 @@ if [ "$CLIENT_ONLY" = 0 ] && [ "$NAME" = braind ]; then
     die "$PROVE_RS_BIN exists and was not installed by this script. Pass --replace to replace it."
   fi
 fi
+if [ "$ARTIFACTS" = auto ]; then ARTIFACTS="$STANDALONE_MCP_INSTALL"; fi
+if [ "$ARTIFACTS" = 1 ]; then
+  [ "$STANDALONE_MCP_INSTALL" = 1 ] || die "--artifacts requires a standard host install"
+  if [ -e "$ARTIFACTS_BIN" ] && [ ! -e "$ARTIFACTS_MARKER" ] && [ "$REPLACE" = 0 ]; then
+    die "$ARTIFACTS_BIN already exists outside this installation. Use --no-artifacts or --replace."
+  fi
+  if [ -e "$ARTIFACTS_UNIT" ] && ! grep -qF "$MARKER" "$ARTIFACTS_UNIT" && [ "$REPLACE" = 0 ]; then
+    die "Unmanaged $ARTIFACTS_UNIT. Use --no-artifacts or --replace."
+  fi
+  if [ -n "$ARTIFACTS_HOST" ]; then
+    [[ "$ARTIFACTS_HOST" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die "Specify a lowercase DNS name, without a scheme or port."
+    if [ -e "$HOME_DIR/artifacts.json" ]; then
+      grep -Fq "\"https://$ARTIFACTS_HOST\"" "$HOME_DIR/artifacts.json" ||
+        die "Existing artifacts.json selects another origin. Edit that host's configuration first."
+    fi
+  fi
+  if [ "$FERRON" = 1 ]; then
+    [ -n "$ARTIFACTS_HOST" ] || die "--ferron requires --artifacts-host <dns-name>"
+    [ ! -e "$HOME_DIR/artifacts.json" ] || grep -Eq '"port"[[:space:]]*:[[:space:]]*18781[[:space:]]*[,}]' "$HOME_DIR/artifacts.json" ||
+      die "--ferron generates a site for port 18781. Supply a custom proxy route for a custom port."
+  fi
+  if [ ! -e "$HOME_DIR/artifacts.json" ]; then
+    [ "$PORT" != 18781 ] || die "Port 18781 is reserved for Artifacts. Change --port or use --no-artifacts."
+    if [ "$START_RUN" = 1 ] && command -v ss >/dev/null && ss -ltn 'sport = :18781' 2>/dev/null | grep -q LISTEN; then
+      die "Artifacts port 18781 is already in use. Set a free port in artifacts.json or use --no-artifacts."
+    fi
+  fi
+elif [ "$FERRON" = 1 ] || [ -n "$ARTIFACTS_HOST" ]; then
+  die "Artifact host configuration requires the artifact service"
+fi
 # The helper has its own marker: an install from before the helper existed
 # left the binary's marker, which cannot vouch for a file at the helper's
 # path. A byte-identical copy of ours is adopted.
@@ -920,6 +963,12 @@ if [ "$MCP_REGISTER" = 1 ] && [ "$DRY" = 0 ] && command -v muse >/dev/null && [ 
       different) die "muse: an MCP server named braind-decide already exists with a different command or BRAIND_HOME. Rerun with --replace to replace it." ;;
       *) die "muse: cannot determine whether an MCP server named braind-decide is already registered; nothing has been changed yet. Fix the muse CLI, or rerun with --replace." ;;
     esac
+    if [ "$ARTIFACTS" = 1 ]; then
+      case "$(MUSE_SETTINGS_EFF="$MUSE_SETTINGS_EFF" muse_state braind-artifacts BRAIND_HOME "$HOME_DIR" "$ARTIFACTS_BIN")" in
+        absent|same) ;;
+        *) die "muse: cannot safely register braind-artifacts. Check the entry or use --replace." ;;
+      esac
+    fi
     case "$(MUSE_SETTINGS_EFF="$MUSE_SETTINGS_EFF" muse_state braind-prove-rs BRAIND_HOME "$HOME_DIR" "$PROVE_RS_BIN")" in
       absent|same) ;;
       different) die "muse: an MCP server named braind-prove-rs already exists with a different command or BRAIND_HOME. Rerun with --replace to replace it." ;;
@@ -1002,6 +1051,12 @@ if [ "$MCP_REGISTER" = 1 ]; then
           different) release_agents_lock; die "$_h: an MCP server named braind-decide already exists in $_cfg with a different command/config. Rerun with --replace to replace it." ;;
           *) release_agents_lock; die "$_h: cannot parse MCP config at $_cfg; nothing has been changed yet." ;;
         esac
+        if [ "$ARTIFACTS" = 1 ]; then
+          case "$(harness_mcp_state "$_h" "$_cfg" braind-artifacts "$ARTIFACTS_BIN" "$HOME_DIR" artifacts "$CLIENT_ONLY")" in
+            absent|same) ;;
+            *) release_agents_lock; die "$_h: cannot safely register braind-artifacts in $_cfg. Check the entry or use --replace." ;;
+          esac
+        fi
         case "$(harness_mcp_state "$_h" "$_cfg" braind-prove-rs "$PROVE_RS_BIN" "$HOME_DIR" prove-rs "$CLIENT_ONLY")" in
           absent|same) ;;
           different) release_agents_lock; die "$_h: an MCP server named braind-prove-rs already exists in $_cfg with a different command/config. Rerun with --replace to replace it." ;;
@@ -1058,7 +1113,9 @@ braind_md_args=(--home "$HOME_DIR")
 # --- build + install ----------------------------------------------------
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 if [ "$STANDALONE_MCP_INSTALL" = 1 ]; then
-  run cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" -p braind --features "$FEATURES" -p braind-decide-mcp -p braind-prove-rs-mcp
+  extra_packages=(-p braind-decide-mcp -p braind-prove-rs-mcp)
+  if [ "$ARTIFACTS" = 1 ]; then extra_packages+=(-p braind-artifacts-mcp); fi
+  run cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" -p braind --features "$FEATURES" "${extra_packages[@]}"
 else
   run cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" -p braind --features "$FEATURES"
 fi
@@ -1076,6 +1133,9 @@ else
   if [ "$STANDALONE_MCP_INSTALL" = 1 ]; then
     run install -m755 "$TARGET_DIR/release/braind-decide" "$DECIDE_BIN"
     run install -m755 "$TARGET_DIR/release/braind-prove-rs" "$PROVE_RS_BIN"
+    if [ "$ARTIFACTS" = 1 ]; then
+      run install -m755 "$TARGET_DIR/release/braind-artifacts" "$ARTIFACTS_BIN"
+    fi
   fi
   if [ "$DRY" = 0 ]; then
     git -C "$REPO_ROOT" rev-parse HEAD >"$BIN_MARKER" 2>/dev/null || date -u >"$BIN_MARKER"
@@ -1083,6 +1143,7 @@ else
     if [ "$STANDALONE_MCP_INSTALL" = 1 ]; then
       cp "$BIN_MARKER" "$DECIDE_MARKER"
       cp "$BIN_MARKER" "$PROVE_RS_MARKER"
+      if [ "$ARTIFACTS" = 1 ]; then cp "$BIN_MARKER" "$ARTIFACTS_MARKER"; fi
       say "installed $BIN/$NAME, $HELPER, $DECIDE_BIN, and $PROVE_RS_BIN"
     else
       say "installed $BIN/$NAME and $HELPER"
@@ -1142,6 +1203,11 @@ PROVE_CFG
   fi
 fi
 
+if [ "$ARTIFACTS" = 1 ]; then
+  # shellcheck source=crates/braind-artifacts-mcp/install-host.sh
+  source "$REPO_ROOT/crates/braind-artifacts-mcp/install-host.sh"
+fi
+
 # --- systemd user unit (skipped for --client-only) ------------------------
 if [ "$CLIENT_ONLY" = 0 ]; then
   if [ "$DRY" = 1 ]; then
@@ -1179,6 +1245,10 @@ if [ "$START_RUN" = 1 ]; then
   run systemctl --user daemon-reload
   run systemctl --user enable "$NAME.service"
   run systemctl --user restart "$NAME.service"
+  if [ "$ARTIFACTS" = 1 ]; then
+    run systemctl --user enable braind-artifacts.service
+    run systemctl --user restart braind-artifacts.service
+  fi
   if [ "$DRY" = 0 ]; then
     say "waiting for http://127.0.0.1:$PORT/healthz (the first start downloads the models)"
     for _ in $(seq 1 600); do
@@ -1245,6 +1315,9 @@ if [ "$MCP_REGISTER" = 1 ]; then
     if [ "$STANDALONE_MCP_INSTALL" = 1 ]; then
       MUSE_SETTINGS_EFF="$MUSE_SETTINGS_EFF" register_muse braind-decide "BRAIND_HOME=$HOME_DIR" "$DECIDE_BIN"
       MUSE_SETTINGS_EFF="$MUSE_SETTINGS_EFF" register_muse braind-prove-rs "BRAIND_HOME=$HOME_DIR" "$PROVE_RS_BIN"
+      if [ "$ARTIFACTS" = 1 ]; then
+        MUSE_SETTINGS_EFF="$MUSE_SETTINGS_EFF" register_muse braind-artifacts "BRAIND_HOME=$HOME_DIR" "$ARTIFACTS_BIN"
+      fi
     fi
     if [ "$LEAN4_WILL_REGISTER" = 1 ] && { [ -x "$LEAN_BEAM_BIN" ] || [ "$DRY" = 1 ]; }; then
       register_muse lean4 "" "$LEAN_BEAM_BIN"
@@ -1270,6 +1343,9 @@ if [ "$MCP_REGISTER" = 1 ]; then
       if [ "$STANDALONE_MCP_INSTALL" = 1 ]; then
         register_harness "$_h" braind-decide decide "$DECIDE_BIN" "$HOME_DIR"
         register_harness "$_h" braind-prove-rs prove-rs "$PROVE_RS_BIN" "$HOME_DIR"
+        if [ "$ARTIFACTS" = 1 ]; then
+          register_harness "$_h" braind-artifacts artifacts "$ARTIFACTS_BIN" "$HOME_DIR"
+        fi
       fi
       if [ "$LEAN4_WILL_REGISTER" = 1 ] && { [ -x "$LEAN_BEAM_BIN" ] || [ "$DRY" = 1 ]; }; then
         register_harness "$_h" lean4 lean4 "$LEAN_BEAM_BIN" ""

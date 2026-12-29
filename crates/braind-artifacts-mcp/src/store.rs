@@ -138,7 +138,7 @@ impl Store {
         file.lock()?;
         Ok(file)
     }
-    fn path(&self, key: &Key) -> PathBuf {
+    pub(crate) fn path(&self, key: &Key) -> PathBuf {
         self.root.join("days").join(&key.day).join(&key.id)
     }
     fn receipt(&self, key: &Key) -> PathBuf {
@@ -198,9 +198,18 @@ impl Store {
             parent.symlink_metadata()?.is_dir() && p.symlink_metadata()?.is_file(),
             "not a managed file"
         );
+        // Feedback belongs to this entire ID, including earlier revisions.
+        // Remove it first so a partial failure still leaves a sweep target.
+        let notes = self.comments_path(key);
+        if notes.try_exists()? {
+            fs::remove_file(&notes)?;
+        }
         fs::remove_file(&p)?;
         File::open(parent)?.sync_all()?;
-        ensure!(!p.try_exists()?, "file still present");
+        ensure!(
+            !p.try_exists()? && !notes.try_exists()?,
+            "file or feedback still present"
+        );
         let receipt = json!({
             "id_sha256": key.digest(),
             "reason": reason,

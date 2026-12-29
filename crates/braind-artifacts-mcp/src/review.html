@@ -1,0 +1,161 @@
+<style>
+:root{color-scheme:dark;--mint:#8ae6d2;--edge:#344454;--muted:#a8b7c7}
+[hidden]{display:none!important}
+body{overflow:hidden}
+header{gap:15px;padding:8px 16px}
+header b{font-size:12px}
+header span{color:#c4d0dd;font:12px system-ui}
+header a{font-size:13px}
+button,textarea{font:inherit}
+button{display:flex;align-items:center;justify-content:center;gap:8px;padding:9px 13px;cursor:pointer;color:#e7eff9;background:#21303e;border:1px solid #425263;border-radius:7px;font-weight:600}
+button:hover{border-color:var(--mint)}
+button:focus-visible,textarea:focus-visible{outline:2px solid var(--mint);outline-offset:2px}
+button:disabled{opacity:.55;cursor:default}
+button svg{width:17px;height:17px}
+#toggle{padding:7px 12px;font-size:13px}
+#toggle[aria-expanded=true]{background:#28433f;border-color:#55867f;color:var(--mint)}
+section{flex:1;min-height:0;display:flex;position:relative}
+iframe{min-width:0}
+aside{background:#111c27;display:flex;flex-direction:column;width:clamp(280px,25vw,364px);border-left:1px solid var(--edge);overflow:auto}
+.title{display:flex;gap:8px;align-items:center;padding:18px 16px 12px}
+.title #total{color:var(--muted);font-size:13px;font-weight:600}
+h2{margin:0;font-size:17px}
+#close{margin-left:auto;border:0;background:transparent;color:var(--muted);font-size:22px;padding:0 4px}
+.primary{background:var(--mint);color:#0a1e21;border-color:var(--mint);font-weight:650}
+.primary:hover{background:#aaf4e2}
+#add{margin:4px 16px 16px}
+#add[aria-pressed=true]{background:#382e1e;color:#ffd998;border-color:#dba354}
+#list{border-top:1px solid var(--edge)}
+#blank{margin:1.2rem;font-size:14px;line-height:1.55;color:var(--muted)}
+#blank strong{font-size:14px;color:#e5ebf2;display:block;margin-bottom:6px}
+#compose{margin:0 16px 16px}
+textarea{margin:10px 0;padding:12px;resize:vertical;min-height:100px;width:100%;background:#0b131b;color:#f2f6ff;border:1px solid #556777;border-radius:7px}
+.actions{display:flex;gap:10px;justify-content:flex-end}
+.note{overflow-wrap:anywhere;display:block;text-align:left;width:100%;border-radius:0;background:transparent;border:0;border-bottom:1px solid var(--edge);padding:15px 16px;font-weight:400;line-height:1.45}
+.note:hover,.note.active{background:#1c2b38}
+.note.active{box-shadow:inset 3px 0 var(--mint)}
+.note .meta,#context{color:#f1cb89;font-size:12px;font-weight:600;overflow-wrap:anywhere;line-height:1.6}
+.note .message{color:#eef3f8;margin:7px 0;white-space:pre-wrap}
+.note .summary{color:var(--muted);font-size:12px;border-left:2px solid #405062;padding-left:9px;margin:8px 0}
+.note time{font-size:11px;color:var(--muted)}
+#notice{margin:0 16px 15px;color:#ffdc9c;font-size:13px;line-height:1.5}
+#pickHint{position:absolute;bottom:22px;left:50%;transform:translateX(-50%);white-space:nowrap;background:#ffe2a7;color:#241b0b;padding:11px 16px;font-weight:600;border-radius:8px;box-shadow:0 4px 20px #0005;pointer-events:none}
+#legal{margin:auto 16px 0;padding:14px 0;color:var(--muted);font-size:12px;line-height:1.5}
+@media(max-width:780px){aside{position:absolute;inset:0 0 0 auto;width:min(344px,94vw);box-shadow:-16px 0 50px #02080c88}header{padding:6px 10px;gap:3px 9px}header span{order:3;width:100%;font-size:11px}#toggle{padding:6px 8px}header a{font-size:12px}}
+@media(max-width:380px){header b{font-size:11px}#toggle svg{display:none}}
+</style>
+<header><b>Temporary · 30 days</b><span>Expires @@expiry@@ UTC</span>
+<a href="/save/@@id@@" download="@@name@@">Save file ↓</a>
+<button id="toggle" aria-controls="sidebar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10l-6 4v-4H3V6a2 2 0 0 1 2-2Z"/><path d="M7 9h10M7 13h6"/></svg>Comments</button></header>
+<section>
+<iframe id="preview" sandbox="allow-scripts" title="@@name@@" data-frame="/a/@@id@@/frame/@@rev@@"></iframe>
+<div id="pickHint" hidden>Click a spot to comment</div>
+<aside id="sidebar" aria-label="Comments" hidden>
+<div class="title"><h2>Comments</h2><span id="total"></span><button id="close" aria-label="Close comments">×</button></div>
+<button id="add" class="primary" aria-pressed="false" disabled>＋ Add comment</button>
+<form id="compose" hidden>
+<div id="context"></div>
+<textarea id="message" maxlength="2000" placeholder="What should change here?" aria-label="Comment" required></textarea>
+<div class="actions"><button id="cancel" type="button">Cancel</button><button class="primary" id="submit">Post comment</button></div>
+</form>
+<div id="notice" role="status" hidden></div>
+<div id="list"></div>
+<div id="blank" hidden><strong>No comments yet</strong>Choose Add comment, then click a paragraph, image, video frame or point in the viewer.</div>
+<div id="legal">Anyone with access to this link can read and post feedback. Comments expire with the file.</div>
+</aside></section>
+<script>
+(() => {
+  const el=id=>document.getElementById(id);
+  const frame=el('preview'), side=el('sidebar'),add=el('add'),form=el('compose'),msg=el('message');
+  const mobile=matchMedia('(max-width:780px)');
+  const revision="@@rev@@", endpoint="/a/@@id@@/comments";
+  let picking=false,anchor=null,notes=[],current=0,ready=false,stale=false;
+  const send=(type,extra={})=>frame.contentWindow.postMessage({channel:'artifact',type,...extra},'*');
+  const panel=show=>{side.hidden=!show;el('toggle').setAttribute('aria-expanded',String(show))};
+  const notice=t=>{el('notice').textContent=t;el('notice').hidden=!t};
+  const setHash=n=>history.replaceState(null,'',location.pathname+(n?'#comment-'+n:''));
+  document.title="@@name@@ · Artifacts";
+  function where(a){
+    const pos=Math.round(a.x*100)+'%, '+Math.round(a.y*100)+'%';
+    const time=a.seconds==null?'':' · '+Math.floor(a.seconds/60)+':'+(a.seconds%60).toFixed(2).padStart(5,'0');
+    const name={image:'Image',video:'Video',paragraph:'Text',element:'Element',canvas:'Canvas',audio:'Audio'}[a.kind]||'Location';
+    const view=typeof a.view?.view==='string'?' · '+a.view.view.slice(0,48):'';
+    return name+view+time+' · '+pos;
+  }
+  function reset(){
+    picking=false;anchor=null;form.hidden=true;add.hidden=false;msg.value='';
+    el('pickHint').hidden=true;add.setAttribute('aria-pressed','false');add.textContent='＋ Add comment';
+    send('clear');notice('');
+  }
+  function focus(n){
+    const note=notes.find(note=>note.number===n);
+    if(!note||!ready||!form.hidden)return;
+    reset();current=n;setHash(n);panel(!mobile.matches);
+    for(const b of el('list').children)b.classList.toggle('active',+b.dataset.number===n);
+    if(note.revision===revision)send('focus',{number:n,anchor:note.anchor});
+    else{panel(true);notice('This comment belongs to an earlier version. Its original context is shown below.')}
+    el('note-'+n)?.scrollIntoView({block:'nearest'});
+  }
+  function render(){
+    el('total').textContent=notes.length;
+    el('list').replaceChildren();
+    el('blank').hidden=notes.length>0||!form.hidden;
+    for(const n of notes.slice().reverse()){
+      const b=document.createElement('button');b.className='note';b.dataset.number=n.number;b.id='note-'+n.number;
+      const line=(cls,text,tag='div')=>{const l=document.createElement(tag);l.className=cls;l.textContent=text;b.append(l)};
+      line('meta','#'+n.number+' · '+where(n.anchor));
+      if(n.revision!==revision)line('summary','Earlier version');
+      if(n.anchor.quote)line('summary',n.anchor.quote.slice(0,170));
+      line('message',n.body);line('',new Date(n.at).toLocaleString(),'time');
+      b.onclick=()=>focus(n.number);b.classList.toggle('active',current===n.number);el('list').append(b);
+    }
+  }
+  function init(){
+    const match=location.hash.match(/^#comment-(\d+)$/);
+    if(match&&ready&&notes.length)focus(+match[1]);
+  }
+  async function load(){
+    try{
+      const r=await fetch(endpoint,{cache:'no-store'});if(!r.ok)throw Error();
+      const data=await r.json();
+      if(data.revision!==revision){stale=true;add.disabled=true;notice('The artifact changed. Reload to review the new version.');return}
+      notes=data.comments;render();init();
+    }catch{notice('Comments could not be loaded. Reload to try again.')}
+  }
+  function pick(){
+    reset();picking=true;current=0;setHash(0);send('pick');
+    add.setAttribute('aria-pressed','true');add.textContent='Cancel placement';
+    el('pickHint').hidden=false;if(mobile.matches)panel(false);
+  }
+  el('toggle').onclick=()=>{if(picking){reset();panel(true)}else panel(side.hidden)};
+  el('close').onclick=()=>{panel(false);if(picking)reset()};
+  add.onclick=()=>picking?reset():pick();
+  el('cancel').onclick=()=>{reset();render()};
+  document.addEventListener('keydown',e=>{if(e.key==='Escape'&&picking)reset()});
+  window.addEventListener('message',e=>{
+    if(e.source!==frame.contentWindow||e.origin!=='null'||e.data?.channel!=='artifact')return;
+    const m=e.data;
+    if(m.type==='ready'){ready=true;add.disabled=stale;init()}
+    if(m.type==='cancel'&&picking){reset();panel(true)}
+    if(m.type==='unavailable'){reset();panel(true);notice('That spot is outside the content. Choose another location.')}
+    if(m.type!=='picked'||!picking||!m.anchor)return;
+    picking=false;anchor=m.anchor;panel(true);add.hidden=true;form.hidden=false;el('blank').hidden=true;
+    el('pickHint').hidden=true;
+    el('context').textContent=where(anchor)+(anchor.quote?' · '+String(anchor.quote).slice(0,130):'');
+    msg.focus();
+  });
+  form.onsubmit=async e=>{
+    e.preventDefault();if(!anchor||!msg.value.trim())return;
+    el('submit').disabled=true;
+    try{
+      const r=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json','X-Artifact-Review':'1'},body:JSON.stringify({anchor,revision,body:msg.value.trim()})});
+      if(!r.ok){notice(r.status===409?'The file changed. Copy your draft and reload.':r.status===404?'This link expired or was withdrawn.':'Could not post this comment. Your draft is still here.');return}
+      notes=(await r.json()).comments;reset();render();focus(notes.at(-1).number);
+    }catch{notice('Unable to reach the server. Your draft is still here.')}
+    finally{el('submit').disabled=false}
+  };
+  msg.onkeydown=e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey))form.requestSubmit()};
+  addEventListener('hashchange',init);
+  panel(!mobile.matches);frame.src=frame.dataset.frame;load();
+})();
+</script>

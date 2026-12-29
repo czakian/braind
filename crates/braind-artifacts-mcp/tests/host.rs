@@ -64,6 +64,8 @@ fn unattended_cleanup_without_an_http_request() {
     fs::create_dir_all(&folder).unwrap();
     let id = format!("{}-timer.txt", Ulid::from_parts(created, 111));
     let file = folder.join(&id);
+    let notes = folder.join(format!(".comments-{id}"));
+    fs::write(&notes, "[]").unwrap();
     fs::write(&file, "sample").unwrap();
     let _server = Service(
         Command::new(BIN)
@@ -82,6 +84,7 @@ fn unattended_cleanup_without_an_http_request() {
         sleep(Duration::from_millis(200));
     }
     assert!(!file.exists());
+    assert!(!notes.exists());
     assert_eq!(
         fs::read_dir(home.join("artifacts/receipts"))
             .unwrap()

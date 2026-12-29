@@ -1,3 +1,4 @@
+mod feedback;
 mod mcp;
 mod store;
 #[cfg(test)]

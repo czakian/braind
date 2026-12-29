@@ -66,14 +66,19 @@ fn sweep_keeps_younger_files_in_same_day_and_leaves_sources_untouched() {
     let t = 1_798_532_162_000;
     let (a, p) = file_at(&s, t, 1);
     let (b, q) = file_at(&s, t + 1, 2);
+    let (old_notes, new_notes) = (s.comments_path(&a), s.comments_path(&b));
+    fs::write(&old_notes, "[]").unwrap();
+    fs::write(&new_notes, "[]").unwrap();
     assert_eq!(a.day, b.day);
     let other = d.path().join("source");
     fs::write(&other, "original").unwrap();
     let link = p.with_file_name(format!("{}-link.txt", Ulid::from_parts(t, 3)));
     symlink(&other, &link).unwrap();
     assert_eq!(s.sweep(t + LIFE - 1).unwrap(), 0);
+    assert!(old_notes.exists() && new_notes.exists());
     assert_eq!(s.sweep(t + LIFE).unwrap(), 1);
     assert!(!p.exists() && q.exists());
+    assert!(!old_notes.exists() && new_notes.exists());
     let status = s.read(&a, t + LIFE, false).unwrap();
     assert_eq!(status["receipt"]["reason"], "expired");
     assert_eq!(status["receipt"]["absent"], true);
@@ -81,8 +86,22 @@ fn sweep_keeps_younger_files_in_same_day_and_leaves_sources_untouched() {
     assert!(!status.to_string().contains("payload"));
     assert_eq!(s.sweep(t + LIFE).unwrap(), 0);
     assert_eq!(s.sweep(t + LIFE + 1).unwrap(), 1);
+    assert!(!new_notes.exists());
     assert!(link.is_symlink());
     assert_eq!(fs::read_to_string(other).unwrap(), "original");
+}
+
+#[test]
+fn media_ranges_include_the_final_byte_and_handle_empty_files() {
+    let (_d, s) = fixture();
+    let (key, path) = file_at(&s, clock().unwrap(), 3);
+    let request = |range| web::serve(&s, "file", &key.id, Some(range), None).unwrap();
+    let last = request("bytes=-2");
+    assert_eq!(last.status(), 206);
+    assert_eq!(last.headers()["content-range"], "bytes 5-6/7");
+    assert_eq!(request("bytes=7-").status(), 416);
+    fs::write(path, []).unwrap();
+    assert_eq!(request("bytes=0-").status(), 200);
 }
 
 #[test]
@@ -91,7 +110,7 @@ fn startup_and_requests_purge_expired_files_even_after_outage() {
     for (n, route) in ["a", "file", "save"].iter().enumerate() {
         let (k, p) = file_at(&s, clock().unwrap() - LIFE, n as u128);
         assert_eq!(
-            web::serve(&s, route, &k.id).unwrap().status(),
+            web::serve(&s, route, &k.id, None, None).unwrap().status(),
             StatusCode::NOT_FOUND
         );
         assert!(!p.exists());
@@ -115,7 +134,7 @@ fn four_tools_preserve_deadline_and_remove_only_the_copy() {
     .unwrap();
     let id = a["id"].as_str().unwrap();
     assert_eq!(a["url"], format!("https://preview.example.org/a/{id}"));
-    let r = web::serve(&s, "file", id).unwrap();
+    let r = web::serve(&s, "file", id, None, None).unwrap();
     assert_eq!(r.status(), 200);
     assert!(r.headers()["content-security-policy"]
         .to_str()
@@ -134,7 +153,7 @@ fn four_tools_preserve_deadline_and_remove_only_the_copy() {
         result,
         mcp::call(&s, "artifacts_read", &json!({"id":id})).unwrap()
     );
-    assert_eq!(web::serve(&s, "a", id).unwrap().status(), 404);
+    assert_eq!(web::serve(&s, "a", id, None, None).unwrap().status(), 404);
 }
 
 #[test]

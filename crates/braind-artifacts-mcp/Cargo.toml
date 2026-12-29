@@ -1,6 +1,6 @@
 [package]
 name = "braind-artifacts-mcp"
-description = "Local MCP file publishing and read-only temporary previews"
+description = "Local MCP file publishing and contextual review of temporary previews"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,6 +14,7 @@ path = "src/main.rs"
 anyhow = "1"
 axum.workspace = true
 chrono.workspace = true
+http-range-header = "0.4"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

@@ -66,6 +66,19 @@ pub struct RustExtractSpec {
     pub crate_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<String>,
+    /// Stable generated imports for proofs with a narrow dependency graph.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lean_partitions: Vec<LeanPartition>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeanPartition {
+    pub module: String,
+    /// Last emitted function in this group, relative to the crate namespace.
+    /// The first group is the shared prelude and omits this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -575,6 +588,47 @@ impl VerifyManifest {
         }
 
         let mut seen_modules = BTreeSet::new();
+        if let Some(extract) = self
+            .rust_extract
+            .as_ref()
+            .filter(|e| !e.lean_partitions.is_empty())
+        {
+            if self.audit.is_none()
+                || self.comparator.is_some()
+                || self.lean_modules.is_empty()
+                || self
+                    .lean_modules
+                    .iter()
+                    .any(|m| !m.emit_olean || m.name.contains('.'))
+                || self
+                    .negatives
+                    .iter()
+                    .any(|n| n.file.extension().and_then(|e| e.to_str()) != Some("rs"))
+            {
+                return Err(VerifyError::InvalidManifest("lean_partitions requires audited flat modules with emit_olean, Rust-only controls and no comparator".into()));
+            }
+            for (i, group) in extract.lean_partitions.iter().enumerate() {
+                let name = &group.module;
+                validate_lean_ident(name, "lean_partitions.module")?;
+                if name.contains('.')
+                    || !name.starts_with(|c: char| c.is_ascii_uppercase())
+                    || matches!(name.as_str(), "Init" | "Lean" | "Aeneas" | "ProofIndex")
+                    || !seen_modules.insert(name.clone())
+                    || self
+                        .copy_sources
+                        .iter()
+                        .any(|p| p.file_stem().is_some_and(|s| s == name.as_str()))
+                    || (i == 0) != group.through.is_none()
+                {
+                    return Err(VerifyError::InvalidManifest(format!(
+                        "invalid or conflicting lean_partitions entry {i}: {name}"
+                    )));
+                }
+                if let Some(symbol) = &group.through {
+                    validate_lean_ident(symbol, "lean_partitions.through")?;
+                }
+            }
+        }
         for (idx, module) in self.lean_modules.iter().enumerate() {
             let label = format!("lean_modules[{idx}]");
             validate_module_name(&module.name, &label)?;

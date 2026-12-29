@@ -38,11 +38,14 @@ pub struct ModuleTiming {
     pub source_lines: Option<usize>,
     pub positive_ms: u64,
     pub negative_runs: AtomicUsize,
-    /// Byte-identical generated modules with identical transitive inputs.
+    /// Private copies with byte-identical sources and unchanged imports.
     pub negative_reuses: AtomicUsize,
     /// Direct generated dependencies, present only for a partitioned extraction.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generated_imports: Option<Vec<String>>,
+    /// Direct local imports resolved by Lean for isolated proof builds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proof_imports: Option<Vec<String>>,
     pub negative_rejections: AtomicUsize,
     /// Sum of process wall times. Parallel intervals overlap.
     pub negative_ms: AtomicUsize,
@@ -252,6 +255,9 @@ fn installation(
         // partitioned receipt, even if all source bytes still match.
         if !opts.partition_generated {
             digest.update(b"whole-extraction");
+        }
+        if !opts.reuse_proofs {
+            digest.update(b"rebuild-proofs");
         }
         let pin = data.join(DEFAULT_AENEAS_PIN);
         for file in ["charon", "charon-driver", "aeneas", "rust-toolchain"] {

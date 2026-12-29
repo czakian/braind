@@ -40,6 +40,7 @@ mod imports;
 mod local;
 mod memo;
 mod partition;
+mod proofs;
 mod workers;
 pub use local::{LocalReplay, ModuleTiming, ReplayProfile};
 pub use workers::ReplayWorkers;
@@ -104,6 +105,8 @@ pub struct ReplayOptions {
     pub run_negatives: bool,
     /// Compile eligible Aeneas output as replay-local generated modules.
     pub partition_generated: bool,
+    /// Allow private copies of audited, unchanged handwritten prerequisites.
+    pub reuse_proofs: bool,
     /// Per-subprocess wall-clock timeout in seconds (enforced via `timeout -k 2`
     /// on process groups across replay, probes, and `lake env`).
     pub timeout_secs: u64,
@@ -118,6 +121,7 @@ impl Default for ReplayOptions {
         Self {
             run_negatives: true,
             partition_generated: true,
+            reuse_proofs: true,
             timeout_secs: 120,
             memory_mib: 4200,
             data_dir: None,
@@ -1823,6 +1827,7 @@ struct PositiveBuild {
     audit: Option<AuditResult>,
     imports: Option<imports::Imports>,
     partition: Option<partition::Partition>,
+    proofs: Option<proofs::Proofs>,
 }
 
 fn run_lean_and_audit(
@@ -1842,6 +1847,20 @@ fn run_lean_and_audit(
         opts,
         profile,
     )?;
+    let mut proofs = partition
+        .as_ref()
+        .filter(|p| p.named())
+        .map(proofs::Proofs::new);
+    if proofs.is_none()
+        && manifest
+            .rust_extract
+            .as_ref()
+            .is_some_and(|e| !e.lean_partitions.is_empty())
+    {
+        return Err(VerifyError::Toolchain(
+            "cannot build declared lean_partitions from this extraction".into(),
+        ));
+    }
     for module in &manifest.lean_modules {
         // A prepared partition has already compiled and installed the root
         // and every generated prerequisite before any handwritten proofs.
@@ -1849,6 +1868,20 @@ fn run_lean_and_audit(
             continue;
         }
         let start = Instant::now();
+        if let Some(graph) = &mut proofs {
+            let timing = profile.modules.get_mut(&module.name).unwrap();
+            graph.positive(
+                &module.name,
+                &proofs::Context {
+                    work: work_dir,
+                    lp: lean_path_val,
+                    opts,
+                },
+                timing,
+            )?;
+            timing.positive(start.elapsed());
+            continue;
+        }
         require_success(
             run_lean_module(
                 &module.name,
@@ -1907,12 +1940,14 @@ fn run_lean_and_audit(
             audit: Some(parsed),
             imports,
             partition,
+            proofs,
         });
     }
     Ok(PositiveBuild {
         audit: None,
         imports: None,
         partition,
+        proofs,
     })
 }
 
@@ -2677,6 +2712,7 @@ fn replay_profiled(
         audit: audit_result,
         imports,
         partition,
+        proofs,
     } = run_lean_and_audit(
         &manifest,
         &work_dir,
@@ -2687,6 +2723,12 @@ fn replay_profiled(
         profile,
     )?;
     profile.mark("positive_lean_and_audit", &mut phase);
+    let reuse_proofs = opts.reuse_proofs
+        && opts.partition_generated
+        && proofs
+            .as_ref()
+            .zip(imports.as_ref())
+            .is_some_and(|(p, g)| p.agrees(g));
     let (audit_lean_ver, claims, claim_axioms_union) = match audit_result {
         Some(res) => {
             if let Some(ref want) = expected_lean_ver {
@@ -2781,6 +2823,11 @@ fn replay_profiled(
             let mut shared = manifest.clone();
             shared.negatives.clear();
             let policy = match &partition {
+                Some(p) if p.named() => format!(
+                    "{REPLAY_POLICY_VERSION}/{}/proof-imports@1/{}/{reuse_proofs}",
+                    partition::VERSION,
+                    opts.partition_generated
+                ),
                 Some(_) => format!("{REPLAY_POLICY_VERSION}/{}", partition::VERSION),
                 None => REPLAY_POLICY_VERSION.to_string(),
             };
@@ -2973,6 +3020,8 @@ fn replay_profiled(
             };
             let mut rejection = None;
             let mut partition_origins = None;
+            let mut clean = BTreeSet::new();
+            let target_owner = imports.as_ref().and_then(|g| g.owner(neg));
             let mut_lp = format!("{}:{backend}", mut_work.display());
             let mut caught_output: Option<(Vec<String>, String)> = None;
 
@@ -2991,7 +3040,7 @@ fn replay_profiled(
                 let idx = plan.as_ref().map_or(step, |p| p.order[step]);
                 let module = &manifest.lean_modules[idx];
                 if let Some(p) = partition.as_ref().filter(|p| p.root() == module.name) {
-                    p.mutant(&mut_work, &mut_lp, opts, profile).map_err(|e| {
+                    clean = p.mutant(&mut_work, &mut_lp, opts, profile).map_err(|e| {
                         VerifyError::NegativeMismatch {
                             name: neg.name.clone(),
                             detail: format!("generated module failed before proof checking: {e}"),
@@ -3001,15 +3050,35 @@ fn replay_profiled(
                     continue;
                 }
                 let start = Instant::now();
-                let out = run_lean_module(
-                    &module.name,
-                    module.emit_olean,
-                    &mut_work,
-                    &mut_lp,
-                    opts.timeout_secs,
-                    opts.memory_mib,
-                    true,
-                )?;
+                let out = if let Some(graph) = &proofs {
+                    let allow = reuse_proofs && target_owner.is_some_and(|owner| idx != owner);
+                    let ctx = proofs::Context {
+                        work: &mut_work,
+                        lp: &mut_lp,
+                        opts,
+                    };
+                    let Some(out) = graph.mutant(
+                        &module.name,
+                        &ctx,
+                        &mut clean,
+                        allow,
+                        &profile.modules[&module.name],
+                    )?
+                    else {
+                        continue;
+                    };
+                    out
+                } else {
+                    run_lean_module(
+                        &module.name,
+                        module.emit_olean,
+                        &mut_work,
+                        &mut_lp,
+                        opts.timeout_secs,
+                        opts.memory_mib,
+                        true,
+                    )?
+                };
                 if let Some(timing) = profile.modules.get(&module.name) {
                     timing.negative(start.elapsed(), !out.success);
                 }

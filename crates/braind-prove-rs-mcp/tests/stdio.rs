@@ -229,6 +229,7 @@ fn stdio_lifecycle_untrusted_refusal_and_fixture_triage() {
     assert_eq!(replay["memoize"]["type"], "boolean");
     assert_eq!(replay["partition_generated"]["type"], "boolean");
     assert_eq!(replay["partition_generated"]["default"], true);
+    assert_eq!(replay["reuse_proofs"]["default"], true);
     assert_eq!(replay["refresh"]["type"], "boolean");
     assert!(replay.get("timings").is_none());
     assert!(instr.contains("profile.refactor_hint"));

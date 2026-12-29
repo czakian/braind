@@ -66,9 +66,7 @@ fn two_fn_repo() -> tempfile::TempDir {
     dir
 }
 
-#[test]
-fn partitioned_extraction_preserves_whole_replay_and_detects_survivors() {
-    use std::sync::atomic::Ordering::Relaxed;
+fn partition_repo() -> tempfile::TempDir {
     let repo = two_fn_repo();
     let root = repo.path();
     // Put the audited target in an independent group. Changing its body
@@ -90,6 +88,14 @@ fn partitioned_extraction_preserves_whole_replay_and_detects_survivors() {
     }
     rust.push_str("}\n");
     write_file(&root.join("pair.rs"), &rust);
+    repo
+}
+
+#[test]
+fn partitioned_extraction_preserves_whole_replay_and_detects_survivors() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let repo = partition_repo();
+    let root = repo.path();
     write_file(
         &root.join("PairProof.lean"),
         r#"import Pair
@@ -159,6 +165,128 @@ replace = "x <= 9"
     assert!(whole.modules["Pair"].generated_imports.is_none());
     assert_eq!(receipt, reference);
 
+    write_file(
+        &path,
+        &manifest
+            .replace("x <= 10", "x < 20")
+            .replace("x <= 9", "x < 19"),
+    );
+    assert!(matches!(
+        run(true),
+        Err(VerifyError::NegativeSurvived { .. })
+    ));
+}
+
+#[test]
+fn named_imports_reuse_only_isolated_unchanged_proof_prerequisites() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let repo = partition_repo();
+    let root = repo.path();
+    write_file(
+        &root.join("Support.lean"),
+        r#"import PairTypes
+run_cmd do
+  for other in ["pair.rs", "Pair.lean", "Pair.olean", "PairProof.lean", "Logic.olean"] do
+    if ← System.FilePath.pathExists other then throwError "unrelated file visible"
+theorem supported : True := trivial
+"#,
+    );
+    write_file(
+        &root.join("Helper.lean"),
+        "import Support\ntheorem also_supported : True := supported\n",
+    );
+    write_file(
+        &root.join("Definition.lean"),
+        r#"import Helper
+import Logic
+open Aeneas Aeneas.Std
+abbrev a_prop : Prop := ∀ (x : U32), pair.k.fn_a x = Result.ok true ↔ x.val ≤ 10
+"#,
+    );
+    write_file(
+        &root.join("PairProof.lean"),
+        r#"import Definition
+import Pair
+theorem a_thm : a_prop := by intro x; simp [pair.k.fn_a]
+open Lean in
+run_cmd Elab.Command.liftTermElabM do
+  for ax in ← collectAxioms `a_thm do
+    unless #[`propext, `Classical.choice, `Quot.sound].contains ax do
+      logError m!"unapproved axiom {ax} in a_thm"
+"#,
+    );
+    let manifest = r#"
+schema = "brain-verify/manifest@2"
+name = "named"
+copy_sources = ["pair.rs", "Support.lean", "Helper.lean", "Definition.lean", "PairProof.lean", "Audit.lean"]
+proof_index_helper = true
+[rust_extract]
+entry = "pair.rs"
+edition = "2021"
+lean_partitions = [{module="PairTypes"}, {module="Logic", through="k.fn_a"}]
+[[lean_modules]]
+name = "Pair"
+[[lean_modules]]
+name = "Support"
+[[lean_modules]]
+name = "Helper"
+[[lean_modules]]
+name = "Definition"
+[[lean_modules]]
+name = "PairProof"
+[audit]
+module = "Audit"
+expected_index = "index.json"
+[[obligations]]
+id = "bound"
+obligation_kind = "rust_impl"
+target_symbol = "pair.k.fn_a"
+expected_prop_module = "Definition"
+expected_prop_name = "a_prop"
+submitted_theorem = "a_thm"
+[[negatives]]
+name = "wrong-bound"
+file = "pair.rs"
+find = "x <= 10"
+replace = "x <= 9"
+expect_substring = "unapproved axiom sorryAx in a_thm"
+"#;
+    let path = root.join("verify.toml");
+    let coord = tempfile::tempdir().unwrap();
+    let cfg = trusted_cfg(root);
+    let local = brain_verify::LocalReplay {
+        config: &cfg,
+        config_path: &path,
+        coord: coord.path(),
+        jobs: None,
+        memoize: false,
+        refresh: false,
+    };
+    let run = |reuse_proofs| {
+        local.run(
+            &path,
+            root,
+            &ReplayOptions {
+                reuse_proofs,
+                ..Default::default()
+            },
+            false,
+        )
+    };
+    write_file(&path, manifest);
+    let (receipt, profile) = run(true).unwrap();
+    assert_eq!(receipt.negatives_passed, 1);
+    for name in ["Support", "Helper"] {
+        assert_eq!(profile.modules[name].negative_reuses.load(Relaxed), 1);
+        assert_eq!(profile.modules[name].negative_runs.load(Relaxed), 0);
+    }
+    for name in ["Definition", "PairProof"] {
+        assert_eq!(profile.modules[name].negative_runs.load(Relaxed), 1);
+        assert_eq!(profile.modules[name].negative_reuses.load(Relaxed), 0);
+    }
+    let (other, rebuilt) = run(false).unwrap();
+    assert_eq!(receipt, other);
+    assert_eq!(rebuilt.modules["Helper"].negative_runs.load(Relaxed), 1);
     write_file(
         &path,
         &manifest

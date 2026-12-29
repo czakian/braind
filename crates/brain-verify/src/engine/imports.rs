@@ -55,6 +55,7 @@ fn requested(neg: &NegativeMutationSpec) -> Option<&str> {
 pub(super) struct Imports {
     dependencies: Vec<Vec<usize>>,
     owners: BTreeMap<String, usize>,
+    direct: BTreeMap<String, Vec<String>>,
 }
 
 pub(super) fn split<'a>(stdout: &'a str, modules: &[LeanModuleSpec]) -> (&'a str, Option<Imports>) {
@@ -79,8 +80,8 @@ impl Imports {
             .map(|(i, m)| (m.name.as_str(), i))
             .collect();
         let mut dependencies = Vec::new();
-        for (i, (name, deps)) in edges.into_iter().enumerate() {
-            if modules[i].name != name || !modules[i].emit_olean {
+        for (i, (name, deps)) in edges.iter().enumerate() {
+            if modules[i].name != *name || !modules[i].emit_olean {
                 return None;
             }
             // External libraries come from the same pinned LEAN_PATH.
@@ -105,7 +106,27 @@ impl Imports {
         Some(Self {
             dependencies,
             owners: unique,
+            direct: edges.into_iter().collect(),
         })
+    }
+
+    pub(super) fn matches(
+        &self,
+        module: &str,
+        local: &BTreeSet<String>,
+        names: &BTreeSet<String>,
+    ) -> bool {
+        self.direct.get(module).is_some_and(|deps| {
+            deps.iter()
+                .filter(|d| names.contains(*d))
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                == *local
+        })
+    }
+
+    pub(super) fn owner(&self, neg: &NegativeMutationSpec) -> Option<usize> {
+        self.owners.get(requested(neg)?).copied()
     }
 
     pub(super) fn plan(

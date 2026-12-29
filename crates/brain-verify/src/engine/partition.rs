@@ -10,7 +10,7 @@ const MIN_COMMON: usize = 64 * 1024;
 // A process per function loses to Lean startup. Keep large independent
 // batches, and coalesce composition functions into the importing root.
 const GROUP_BYTES: usize = 15 * 1024;
-const ARTIFACTS: [&str; 5] = ["olean", "olean.private", "olean.server", "ir", "ir.sig"];
+pub(super) const ARTIFACTS: [&str; 5] = ["olean", "olean.private", "olean.server", "ir", "ir.sig"];
 pub(super) const VERSION: &str = "generated-units@1";
 const MAX_GROUPS: usize = 16;
 
@@ -139,7 +139,10 @@ impl<'a> Source<'a> {
         (anchors.len() + 2 <= MAX_GROUPS).then_some(anchors)
     }
 
-    fn units(&self, root: &str, anchors: &[String]) -> Option<Vec<Unit>> {
+    fn units(&self, root: &str, anchors: &[String], names: &[String]) -> Option<Vec<Unit>> {
+        if !names.is_empty() && names.len() != anchors.len() + 1 {
+            return None;
+        }
         let functions = self.functions()?;
         let mut cuts = vec![0, functions.first()?.0];
         for anchor in anchors {
@@ -157,6 +160,8 @@ impl<'a> Source<'a> {
             let last = range[1] == self.body.len();
             let name = if last {
                 root.to_owned()
+            } else if !names.is_empty() {
+                names[i].clone()
             } else {
                 format!("{PREFIX}{i}")
             };
@@ -194,6 +199,7 @@ pub(super) struct Partition {
     krate: String,
     root: String,
     anchors: Vec<String>,
+    names: Vec<String>,
     units: Vec<Unit>,
     artifacts: Vec<Artifacts>,
 }
@@ -215,6 +221,26 @@ fn reusable(positive: &[Unit], current: &[Unit]) -> Vec<bool> {
 }
 
 impl Partition {
+    pub(super) fn named(&self) -> bool {
+        !self.names.is_empty()
+    }
+
+    // For the unpartitioned reference, keep proof sources untouched by
+    // making every declared import re-export the original whole extraction.
+    fn whole(root: &str, raw: &str, names: &[String]) -> Vec<Unit> {
+        let mut units = vec![Unit {
+            name: root.to_owned(),
+            imports: vec![],
+            source: raw.to_owned(),
+        }];
+        units.extend(names.iter().map(|name| Unit {
+            name: name.clone(),
+            imports: vec![0],
+            source: format!("module\npublic import {root}\n"),
+        }));
+        units
+    }
+
     pub(super) fn root(&self) -> &str {
         &self.root
     }
@@ -231,9 +257,12 @@ impl Partition {
         let Some(module) = manifest.lean_modules.first() else {
             return Ok(None);
         };
-        if !opts.partition_generated
-            || !opts.run_negatives
-            || manifest.negatives.is_empty()
+        let groups = manifest
+            .rust_extract
+            .as_ref()
+            .map_or(&[][..], |e| e.lean_partitions.as_slice());
+        if (groups.is_empty()
+            && (!opts.partition_generated || !opts.run_negatives || manifest.negatives.is_empty()))
             || manifest.audit.is_none()
             || manifest.comparator.is_some()
             || !module.emit_olean
@@ -272,16 +301,34 @@ impl Partition {
                     .strip_prefix(&format!("{krate}."))
             })
             .collect();
-        let Some(anchors) = source.layout(&targets) else {
-            return Ok(None);
+        let names: Vec<_> = groups.iter().map(|g| g.module.clone()).collect();
+        if names.len() >= MAX_GROUPS {
+            return Err(VerifyError::InvalidManifest(format!(
+                "at most {} named lean_partitions are supported",
+                MAX_GROUPS - 1
+            )));
+        }
+        let anchors = if groups.is_empty() {
+            let Some(a) = source.layout(&targets) else {
+                return Ok(None);
+            };
+            a
+        } else {
+            groups.iter().filter_map(|g| g.through.clone()).collect()
         };
-        let Some(units) = source.units(&module.name, &anchors) else {
-            return Ok(None);
+        let units = if !opts.partition_generated {
+            Self::whole(&module.name, std::str::from_utf8(&bytes).unwrap(), &names)
+        } else {
+            let Some(units) = source.units(&module.name, &anchors, &names) else {
+                return Ok(None);
+            };
+            units
         };
         let mut baseline = Self {
             krate,
             root: module.name.clone(),
             anchors,
+            names,
             units,
             artifacts: vec![],
         };
@@ -294,8 +341,9 @@ impl Partition {
                     .collect(),
             );
         }
-        let Compilation { artifacts, times } =
-            compile(&baseline.units, None, work, lp, opts, profile)?;
+        let Compilation {
+            artifacts, times, ..
+        } = compile(&baseline.units, None, work, lp, opts, profile)?;
         for (name, duration) in times {
             profile.modules.get_mut(&name).unwrap().positive(duration);
         }
@@ -310,32 +358,49 @@ impl Partition {
             .collect()
     }
 
+    pub(super) fn inputs(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut graph = BTreeMap::<String, BTreeSet<String>>::new();
+        for u in &self.units {
+            let mut closure = BTreeSet::new();
+            for &i in &u.imports {
+                let name = &self.units[i].name;
+                closure.insert(name.clone());
+                closure.extend(graph[name].iter().cloned());
+            }
+            graph.insert(u.name.clone(), closure);
+        }
+        graph
+    }
+
     pub(super) fn mutant(
         &self,
         work: &Path,
         lp: &str,
         opts: &ReplayOptions,
         profile: &ReplayProfile,
-    ) -> Result<()> {
+    ) -> Result<BTreeSet<String>> {
         let raw = read_bounded_file(
             &work.join(format!("{}.lean", self.root)),
             MAX_ARTIFACT_BYTES,
         )?;
-        let units = std::str::from_utf8(&raw)
-            .ok()
-            .and_then(|s| Source::parse(s, &self.krate))
-            .and_then(|source| source.units(&self.root, &self.anchors));
+        let units = std::str::from_utf8(&raw).ok().and_then(|s| {
+            if opts.partition_generated {
+                Source::parse(s, &self.krate)?.units(&self.root, &self.anchors, &self.names)
+            } else {
+                Some(Self::whole(&self.root, s, &self.names))
+            }
+        });
         let units = units.ok_or_else(|| {
             VerifyError::Toolchain(
                 "mutant could not reproduce the audited generated module layout".into(),
             )
         })?;
-        compile(&units, Some(self), work, lp, opts, profile)?;
-        Ok(())
+        Ok(compile(&units, Some(self), work, lp, opts, profile)?.reused)
     }
 }
 
 struct Compilation {
+    reused: BTreeSet<String>,
     artifacts: Vec<Artifacts>,
     times: Vec<(String, Duration)>,
 }
@@ -357,7 +422,10 @@ fn compile(
     let isolated = format!("{}:{backend}", dir.display());
     let mut saved = Vec::new();
     let mut times = Vec::new();
-    let clean = baseline.map(|p| reusable(&p.units, units));
+    let mut reused = BTreeSet::new();
+    let clean = baseline
+        .filter(|_| opts.partition_generated)
+        .map(|p| reusable(&p.units, units));
     for (i, u) in units.iter().enumerate() {
         let timing = &profile.modules[&u.name];
         let source = format!("{}.lean", u.name);
@@ -367,6 +435,7 @@ fn compile(
                 fs::write(dir.join(filename), bytes)?;
             }
             timing.negative_reuses.fetch_add(1, Ordering::Relaxed);
+            reused.insert(u.name.clone());
             continue;
         }
         let start = Instant::now();
@@ -403,6 +472,7 @@ fn compile(
         }
     }
     Ok(Compilation {
+        reused,
         artifacts: saved,
         times,
     })
@@ -442,7 +512,7 @@ mod tests {
             .layout(&BTreeSet::from(["k.a", "k.b", "k.c", "k.d"]))
             .unwrap();
         assert_eq!(anchors, ["k.a", "k.b"]);
-        let units = source.units("Kit", &anchors).unwrap();
+        let units = source.units("Kit", &anchors, &[]).unwrap();
         assert_eq!(units.len(), 4);
         assert_eq!(units[1].imports, [0]);
         assert_eq!(units[2].imports, [0]);
@@ -461,7 +531,7 @@ mod tests {
         let units = |s: &str| {
             Source::parse(s, "kit")
                 .unwrap()
-                .units("Kit", &["k.a".into(), "k.b".into()])
+                .units("Kit", &["k.a".into(), "k.b".into()], &[])
                 .unwrap()
         };
         let positive = units(&raw);
@@ -507,8 +577,10 @@ mod tests {
         .is_none());
         assert!(Source::parse(&raw, "other").is_none());
         let source = Source::parse(&raw, "kit").unwrap();
-        assert!(source.units("Kit", &["k.unknown".into()]).is_none());
-        assert!(source.units("Kit", &["k.c".into(), "k.a".into()]).is_none());
+        assert!(source.units("Kit", &["k.unknown".into()], &[]).is_none());
+        assert!(source
+            .units("Kit", &["k.c".into(), "k.a".into()], &[])
+            .is_none());
         let changed = raw.replace("def k.c", "private def k.c");
         assert!(Source::parse(&changed, "kit")
             .unwrap()

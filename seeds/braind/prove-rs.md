@@ -54,9 +54,15 @@ Spec-driven Rust verification via standalone daemon-free `braind-prove-rs`
     helpers beside their theorems, register files and proposition origins,
     preserve all controls and the full audit, and compare complete
     `--no-memoize` runs at the same worker limit.
-11. For large Aeneas outputs, check `profile.modules` for `generated_imports`
-    and `negative_reuses`. Braind privately copies a generated module only
-    when its bytes and every imported input match this replay's positive
-    build. Cold replay still extracts each mutant. Compare against whole
-    modules with `--no-memoize --no-partition` or MCP `memoize: false` and
-    `partition_generated: false`. Require identical receipts.
+11. If the shared base imports the full generated root, every downstream
+    proof becomes dirty when that root changes. For flat Aeneas output,
+    declare named `rust_extract.lean_partitions`, import just the common
+    prelude in the base, and import narrow groups in proof families. Keep
+    the full import for composition. Check `proof_imports`, `generated_imports`
+    and `negative_reuses` in `profile.modules`. Braind can privately copy an
+    isolated prerequisite with identical source and unchanged transitive
+    imports within one replay. The targeted proof always runs on a cold
+    control. Compare with `--no-memoize --no-proof-reuse` or MCP
+    `memoize: false` and `reuse_proofs: false`. Add `--no-partition`
+    (`partition_generated: false`) to compile the original extraction as
+    one module. Require identical complete receipts for the same inputs.

@@ -58,11 +58,17 @@ Declare handwritten files in `copy_sources`, order `[[lean_modules]]` by
 imports and bind each `expected_prop_module` to its defining file. Keep the
 full audit, exact statements, axiom policy, reviewed index and all mutants.
 Compare cold elapsed time at the same worker limit. Require one complete
-fresh receipt. Never share handwritten proof objects across mutants.
+fresh receipt. Never copy proof artifacts manually or between replays.
 
-For large Aeneas outputs, check `profile.modules` for `generated_imports`
-and `negative_reuses`. Braind privately copies a generated module only
-when its bytes and every imported input match this replay's positive
-build. Cold replay still extracts each mutant. Compare against whole
-modules with `--no-memoize --no-partition` or MCP `memoize: false` and
-`partition_generated: false`. Require identical receipts.
+If the shared base imports the full generated root, every downstream
+proof becomes dirty when that root changes. For flat Aeneas output,
+declare named `rust_extract.lean_partitions`, import just the common
+prelude in the base, and import narrow groups in proof families. Keep
+the full import for composition. Check `proof_imports`, `generated_imports`
+and `negative_reuses` in `profile.modules`. Braind can privately copy an
+isolated prerequisite with identical source and unchanged transitive
+imports within one replay. The targeted proof always runs on a cold
+control. Compare with `--no-memoize --no-proof-reuse` or MCP
+`memoize: false` and `reuse_proofs: false`. Add `--no-partition`
+(`partition_generated: false`) to compile the original extraction as
+one module. Require identical complete receipts for the same inputs.

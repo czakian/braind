@@ -41,7 +41,7 @@ pub use freshness_kernel::check_receipt_freshness;
 pub use integrity_kernel::contains_token;
 pub use manifest::{
     resolve_contained_file, resolve_contained_manifest, validate_comparator_config_bytes,
-    validate_rel_path, AuditSpec, ComparatorSpec, LeanModuleSpec, NegativeMutationSpec,
+    validate_rel_path, AuditSpec, ComparatorSpec, LeanModuleSpec, LeanPartition, NegativeMutationSpec,
     ObligationKind, ObligationSpec, RustExtractSpec, VerifyManifest, MANIFEST_SCHEMA,
     PROOF_RECEIPT_SCHEMA, STANDARD_AXIOMS,
 };

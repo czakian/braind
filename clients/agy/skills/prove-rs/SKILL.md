@@ -66,6 +66,10 @@ proof becomes dirty when that root changes. For flat Aeneas output,
 declare named `rust_extract.lean_partitions`, import just the common
 prelude in the base, and import narrow groups in proof families.
 For a generated group that calls earlier groups, list them in `imports`.
+The root re-exports every group by default. If the final definitions
+need fewer imports, set `rust_extract.lean_root_imports` to the groups
+they need (`[]` for the prelude alone). Import other groups directly
+in consuming proofs. Count all generated builds, including new groups.
 The prelude is implicit. Keep helpers that can fail on a control with its
 target theorem. Measure extra Lean starts as well as saved proof builds.
 Check `proof_imports`, `generated_imports`

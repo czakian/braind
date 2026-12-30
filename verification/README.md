@@ -256,8 +256,8 @@ For audited Rust-only controls, [the partitioner](../crates/brain-verify/src/eng
 recognizes a single flat Aeneas module with at least 64 KiB before
 the first loop. It keeps declarations in order and groups independent
 functions at audited entry points, targeting at least 15 KiB per group.
-The original module name re-exports
-the groups and contains the downstream definitions. Each group must
+The original module name contains the final range and by default re-exports
+the other groups. Each group must
 compile with its declared imports alone. An unrecognized positive layout
 uses whole modules. Once partitioned, a missing boundary, changed file set
 or failed generated build stops replay without awarding rejection credit.
@@ -297,7 +297,7 @@ For a flat, audited Rust kit with Rust-only mutants, add a list like this
 inside `[rust_extract]`. The first entry names the shared prelude. Each
 `through` marks the last emitted definition in a contiguous group,
 relative to the Rust crate namespace. The original module comes first
-in `[[lean_modules]]`, re-exports every group and retains the final range.
+in `[[lean_modules]]` and retains the final range.
 
 ```toml
 lean_partitions = [
@@ -315,6 +315,25 @@ Lean checks the generated source with exactly those imports. A missing
 dependency that prevents compilation fails replay before a control can
 earn credit. A changed axis invalidates the case group and the root,
 while the independent witness group remains reusable if its bytes match.
+
+### Narrow the last generated range
+
+By default the root imports every group. A change anywhere invalidates
+it, even if its final definitions use only common types. To narrow the
+root explicitly, set `lean_root_imports` inside `[rust_extract]` alongside
+`lean_partitions`. For example, use `lean_root_imports = ["KernelCases"]`
+if the remaining definitions call only that group. Use
+`lean_root_imports = []` when the prelude suffices. List each named group
+once and omit the implicit prelude. Update proofs that previously relied
+on the root to re-export their inputs. Import those groups directly.
+
+This setting changes the compiler's actual imports. It cannot exempt a
+module from verification. A missing dependency fails the build. Every
+generated range must compile or match a private positive artifact before
+any proof failure counts. Root reuse requires identical bytes and clean
+transitive imports, even when the failing proof never imports the root.
+The engine's audit imports all named groups explicitly for these kits.
+With `--no-partition` the original whole extraction supplies every name.
 
 Check which helper the mutant actually breaks before moving it. In CAD,
 mutants change both directions of the reciprocity check. Keep the two
@@ -513,6 +532,17 @@ seconds and CPU time fell 6.0%. The host was shared. Compare each pair
 against its own baseline. Replaying all controls with `--no-partition`
 and `--no-proof-reuse` reproduced the complete 32-claim receipt
 (`4c2146a4ba42`) byte for byte.
+
+The CAD root originally combined join and aggregate evaluation and imported
+every group. Moving joins to `KernelJoins` and giving the aggregate root
+only the prelude reduced root builds from 46 to four. Count the new module
+too. The four join controls and 20 changes to its case dependencies required
+24 builds. Across all controls, total generated builds fell from 108 to 90
+and cumulative generated time from 278.1 to 210.7 seconds. In this paired
+four-worker cold comparison, elapsed time fell from 388.2 to 378.2 seconds,
+and CPU time fell 3.7%. All 46 mutants and all proof bodies were unchanged.
+The updated manifest and one handwritten import changed the receipt to
+`44a6db90f9fa`.
 
 In this repository, [FoldVerify](FoldVerify.lean) and
 [ClassifyVerify](ClassifyVerify.lean) cover nine controls between them.

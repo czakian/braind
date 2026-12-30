@@ -69,6 +69,10 @@ pub struct RustExtractSpec {
     /// Stable generated imports for proofs with a narrow dependency graph.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lean_partitions: Vec<LeanPartition>,
+    /// Imports for the final generated range. Omit to re-export every
+    /// group. An explicit list adds to the implicit shared prelude.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lean_root_imports: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -83,6 +87,23 @@ pub struct LeanPartition {
     /// Each must have been declared earlier in this extraction.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub imports: Vec<String>,
+}
+
+fn validate_partition_imports(
+    name: &str,
+    imports: &[String],
+    prelude: &str,
+    earlier: &BTreeSet<String>,
+) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for dep in imports {
+        if !earlier.contains(dep) || dep == prelude || !seen.insert(dep) {
+            return Err(VerifyError::InvalidManifest(format!(
+                "invalid lean_partitions import {name} -> {dep}: list earlier groups once and omit the implicit prelude"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -595,8 +616,13 @@ impl VerifyManifest {
         if let Some(extract) = self
             .rust_extract
             .as_ref()
-            .filter(|e| !e.lean_partitions.is_empty())
+            .filter(|e| !e.lean_partitions.is_empty() || e.lean_root_imports.is_some())
         {
+            let Some(prelude) = extract.lean_partitions.first() else {
+                return Err(VerifyError::InvalidManifest(
+                    "lean_root_imports requires named lean_partitions".into(),
+                ));
+            };
             if self.audit.is_none()
                 || self.comparator.is_some()
                 || self.lean_modules.is_empty()
@@ -614,17 +640,7 @@ impl VerifyManifest {
             for (i, group) in extract.lean_partitions.iter().enumerate() {
                 let name = &group.module;
                 validate_lean_ident(name, "lean_partitions.module")?;
-                let mut imports = BTreeSet::new();
-                for dep in &group.imports {
-                    if !seen_modules.contains(dep)
-                        || dep == &extract.lean_partitions[0].module
-                        || !imports.insert(dep)
-                    {
-                        return Err(VerifyError::InvalidManifest(format!(
-                            "invalid lean_partitions import {name} -> {dep}: list earlier groups once and omit the implicit prelude"
-                        )));
-                    }
-                }
+                validate_partition_imports(name, &group.imports, &prelude.module, &seen_modules)?;
                 if name.contains('.')
                     || !name.starts_with(|c: char| c.is_ascii_uppercase())
                     || matches!(name.as_str(), "Init" | "Lean" | "Aeneas" | "ProofIndex")
@@ -642,6 +658,14 @@ impl VerifyManifest {
                 if let Some(symbol) = &group.through {
                     validate_lean_ident(symbol, "lean_partitions.through")?;
                 }
+            }
+            if let Some(imports) = &extract.lean_root_imports {
+                validate_partition_imports(
+                    &self.lean_modules[0].name,
+                    imports,
+                    &prelude.module,
+                    &seen_modules,
+                )?;
             }
         }
         for (idx, module) in self.lean_modules.iter().enumerate() {

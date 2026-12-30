@@ -140,11 +140,25 @@ impl<'a> Source<'a> {
         (anchors.len() + 2 <= MAX_GROUPS).then_some(anchors)
     }
 
-    fn units(&self, root: &str, anchors: &[String], groups: &[LeanPartition]) -> Option<Vec<Unit>> {
+    fn units(
+        &self,
+        root: &str,
+        anchors: &[String],
+        groups: &[LeanPartition],
+        root_imports: Option<&[String]>,
+    ) -> Option<Vec<Unit>> {
         if !groups.is_empty() && groups.len() != anchors.len() + 1 {
             return None;
         }
         let functions = self.functions()?;
+        if root_imports.is_some() {
+            // Siblings no longer necessarily meet in a single generated
+            // module. Never let two isolated ranges define the same name.
+            let mut names = BTreeSet::new();
+            if groups.is_empty() || functions.iter().any(|(_, name)| !names.insert(*name)) {
+                return None;
+            }
+        }
         let mut cuts = vec![0, functions.first()?.0];
         for anchor in anchors {
             let idx = functions.iter().position(|(_, n)| n == anchor)?;
@@ -166,7 +180,12 @@ impl<'a> Source<'a> {
             } else {
                 format!("{PREFIX}{i}")
             };
-            let mut imports: Vec<_> = if last {
+            let declared = if last {
+                root_imports
+            } else {
+                groups.get(i).map(|g| g.imports.as_slice())
+            };
+            let mut imports: Vec<_> = if last && declared.is_none() {
                 (0..i).collect()
             } else if i == 0 {
                 vec![]
@@ -175,8 +194,8 @@ impl<'a> Source<'a> {
             };
             // Resolve only already emitted groups. These exact edges drive
             // Lean's public imports, invalidation and proof staging alike.
-            if let Some(group) = groups.get(i) {
-                for dep in &group.imports {
+            if let Some(deps) = declared {
+                for dep in deps {
                     imports.push(units.iter().position(|u| &u.name == dep)?);
                 }
             }
@@ -208,6 +227,7 @@ pub(super) struct Partition {
     root: String,
     anchors: Vec<String>,
     groups: Vec<LeanPartition>,
+    root_imports: Option<Vec<String>>,
     units: Vec<Unit>,
     artifacts: Vec<Artifacts>,
 }
@@ -269,6 +289,10 @@ impl Partition {
             .rust_extract
             .as_ref()
             .map_or(&[][..], |e| e.lean_partitions.as_slice());
+        let root_imports = manifest
+            .rust_extract
+            .as_ref()
+            .and_then(|e| e.lean_root_imports.as_deref());
         if (groups.is_empty()
             && (!opts.partition_generated || !opts.run_negatives || manifest.negatives.is_empty()))
             || manifest.audit.is_none()
@@ -326,7 +350,7 @@ impl Partition {
         let units = if !opts.partition_generated {
             Self::whole(&module.name, std::str::from_utf8(&bytes).unwrap(), groups)
         } else {
-            let Some(units) = source.units(&module.name, &anchors, groups) else {
+            let Some(units) = source.units(&module.name, &anchors, groups, root_imports) else {
                 return Ok(None);
             };
             units
@@ -336,6 +360,7 @@ impl Partition {
             root: module.name.clone(),
             anchors,
             groups: groups.to_vec(),
+            root_imports: root_imports.map(<[String]>::to_vec),
             units,
             artifacts: vec![],
         };
@@ -392,7 +417,12 @@ impl Partition {
         )?;
         let units = std::str::from_utf8(&raw).ok().and_then(|s| {
             if opts.partition_generated {
-                Source::parse(s, &self.krate)?.units(&self.root, &self.anchors, &self.groups)
+                Source::parse(s, &self.krate)?.units(
+                    &self.root,
+                    &self.anchors,
+                    &self.groups,
+                    self.root_imports.as_deref(),
+                )
             } else {
                 Some(Self::whole(&self.root, s, &self.groups))
             }
@@ -519,7 +549,7 @@ mod tests {
             .layout(&BTreeSet::from(["k.a", "k.b", "k.c", "k.d"]))
             .unwrap();
         assert_eq!(anchors, ["k.a", "k.b"]);
-        let units = source.units("Kit", &anchors, &[]).unwrap();
+        let units = source.units("Kit", &anchors, &[], None).unwrap();
         assert_eq!(units.len(), 4);
         assert_eq!(units[1].imports, [0]);
         assert_eq!(units[2].imports, [0]);
@@ -551,7 +581,7 @@ mod tests {
             .collect::<Vec<_>>();
         let raw = fixture();
         let source = Source::parse(&raw, "kit").unwrap();
-        let units = source.units("Kit", &anchors, &groups).unwrap();
+        let units = source.units("Kit", &anchors, &groups, None).unwrap();
         assert_eq!(units[3].imports, [0, 1]);
         assert!(units[3]
             .source
@@ -561,7 +591,7 @@ mod tests {
         let dirty = |s: String| {
             let changed = Source::parse(&s, "kit")
                 .unwrap()
-                .units("Kit", &anchors, &groups)
+                .units("Kit", &anchors, &groups, None)
                 .unwrap();
             reusable(&units, &changed)
         };
@@ -573,8 +603,34 @@ mod tests {
             dirty(raw.replace("k.b := k.shared", "k.b := 0")),
             [true, true, false, true, false]
         );
+        let deps = ["Compose".to_string()];
+        let narrow = |s: &str| {
+            Source::parse(s, "kit")
+                .unwrap()
+                .units("Kit", &anchors, &groups, Some(&deps))
+        };
+        let positive = narrow(&raw).unwrap();
+        assert_eq!(positive[4].imports, [0, 3]);
+        assert!(positive[4].source.contains("public import Compose\n"));
+        assert!(!positive[4].source.contains("public import Right\n"));
+        let reuse =
+            |from: &str, to: &str| reusable(&positive, &narrow(&raw.replace(from, to)).unwrap());
+        assert_eq!(
+            reuse("k.b := k.shared", "k.b := 0"),
+            [true, true, false, true, true]
+        );
+        assert_eq!(
+            reuse("k.a := k.shared", "k.a := 0"),
+            [true, false, true, false, false]
+        );
+        assert_eq!(
+            reuse("k.d := k.c", "k.d := 0"),
+            [true, true, true, true, false]
+        );
+        assert_eq!(reuse("k.shared := 0", "k.shared := 1"), [false; 5]);
+        assert!(narrow(&raw.replace("k.d := k.c", "k.b := k.c")).is_none());
         groups[1].imports.push("Compose".into());
-        assert!(source.units("Kit", &anchors, &groups).is_none());
+        assert!(source.units("Kit", &anchors, &groups, None).is_none());
     }
 
     #[test]
@@ -583,7 +639,7 @@ mod tests {
         let units = |s: &str| {
             Source::parse(s, "kit")
                 .unwrap()
-                .units("Kit", &["k.a".into(), "k.b".into()], &[])
+                .units("Kit", &["k.a".into(), "k.b".into()], &[], None)
                 .unwrap()
         };
         let positive = units(&raw);
@@ -629,9 +685,11 @@ mod tests {
         .is_none());
         assert!(Source::parse(&raw, "other").is_none());
         let source = Source::parse(&raw, "kit").unwrap();
-        assert!(source.units("Kit", &["k.unknown".into()], &[]).is_none());
         assert!(source
-            .units("Kit", &["k.c".into(), "k.a".into()], &[])
+            .units("Kit", &["k.unknown".into()], &[], None)
+            .is_none());
+        assert!(source
+            .units("Kit", &["k.c".into(), "k.a".into()], &[], None)
             .is_none());
         let changed = raw.replace("def k.c", "private def k.c");
         assert!(Source::parse(&changed, "kit")

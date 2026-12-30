@@ -133,6 +133,14 @@ find = "x <= 10"
 replace = "x <= 9"
 "#;
     let path = root.join("verify.toml");
+    let unnamed = manifest.replace(
+        "entry = \"pair.rs\"",
+        "entry = \"pair.rs\"\nlean_root_imports = []",
+    );
+    assert!(matches!(
+        VerifyManifest::parse_and_validate(&unnamed, root),
+        Err(VerifyError::InvalidManifest(msg)) if msg.contains("requires named lean_partitions")
+    ));
     write_file(&path, manifest);
     let config = trusted_cfg(root);
     let coord = tempfile::tempdir().unwrap();
@@ -315,11 +323,21 @@ expect_substring = "unapproved axiom sorryAx in a_thm"
             VerifyManifest::parse_and_validate(&bad, root),
             Err(VerifyError::InvalidManifest(msg)) if msg.contains("lean_partitions import")
         ));
+        let bad_root = manifest.replace(
+            "lean_partitions = [",
+            &format!("lean_root_imports = [{invalid}]\nlean_partitions = ["),
+        );
+        // Bridge is a valid earlier group for the root, unlike a self edge.
+        assert_eq!(
+            VerifyManifest::parse_and_validate(&bad_root, root).is_ok(),
+            invalid == r#""Bridge""#
+        );
     }
     write_file(&path, manifest);
     let (receipt, profile) = run(true).unwrap();
     assert_eq!(receipt.negatives_passed, 1);
     let bridge = &profile.modules["Bridge"];
+    assert_eq!(profile.modules["Pair"].negative_runs.load(Relaxed), 1);
     assert_eq!(
         bridge.generated_imports.as_ref().unwrap(),
         &["PairTypes", "Logic"]
@@ -346,6 +364,118 @@ expect_substring = "unapproved axiom sorryAx in a_thm"
     assert!(matches!(
         run(true),
         Err(VerifyError::NegativeSurvived { .. })
+    ));
+}
+
+#[test]
+fn narrow_root_reuses_only_checked_artifacts_and_rejects_broken_extraction() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let repo = partition_repo();
+    let root = repo.path();
+    // PairProof depends on Logic. Only fn_b and independent identities
+    // remain in Pair. The unpartitioned reference uses Pair via Logic.
+    write_file(
+        &root.join("PairProof.lean"),
+        r#"import Logic
+open Aeneas Aeneas.Std
+abbrev a_prop : Prop := ∀ (x : U32), pair.k.fn_a x = Result.ok true ↔ x.val ≤ 10
+theorem a_thm : a_prop := by intro x; simp [pair.k.fn_a]
+open Lean in
+run_cmd Elab.Command.liftTermElabM do
+  for ax in ← collectAxioms `a_thm do
+    unless #[`propext, `Classical.choice, `Quot.sound].contains ax do
+      logError m!"unapproved axiom {ax} in a_thm"
+"#,
+    );
+    let narrow = r#"
+schema = "brain-verify/manifest@2"
+name = "narrow"
+copy_sources = ["pair.rs", "PairProof.lean", "Audit.lean"]
+proof_index_helper = true
+[rust_extract]
+entry = "pair.rs"
+lean_partitions = [{module="PairTypes"}, {module="Logic", through="k.fn_a"}]
+lean_root_imports = []
+[[lean_modules]]
+name = "Pair"
+[[lean_modules]]
+name = "PairProof"
+[audit]
+module = "Audit"
+expected_index = "index.json"
+[[obligations]]
+id = "bound"
+obligation_kind = "rust_impl"
+target_symbol = "pair.k.fn_a"
+expected_prop_module = "PairProof"
+expected_prop_name = "a_prop"
+submitted_theorem = "a_thm"
+[[negatives]]
+name = "wrong-bound"
+file = "pair.rs"
+find = "x <= 10"
+replace = "x <= 9"
+expect_substring = "unapproved axiom sorryAx in a_thm"
+"#;
+    let path = root.join("verify.toml");
+    let coord = tempfile::tempdir().unwrap();
+    let cfg = trusted_cfg(root);
+    let local = brain_verify::LocalReplay {
+        config: &cfg,
+        config_path: &path,
+        coord: coord.path(),
+        jobs: None,
+        memoize: false,
+        refresh: false,
+    };
+    let run = |partition_generated| {
+        local.run(
+            &path,
+            root,
+            &ReplayOptions {
+                partition_generated,
+                reuse_proofs: partition_generated,
+                ..Default::default()
+            },
+            false,
+        )
+    };
+    write_file(&path, narrow);
+    let (receipt, profile) = run(true).unwrap();
+    let tail = &profile.modules["Pair"];
+    assert_eq!(tail.generated_imports.as_ref().unwrap(), &["PairTypes"]);
+    assert_eq!(tail.negative_runs.load(Relaxed), 0);
+    assert_eq!(tail.negative_reuses.load(Relaxed), 1);
+    assert_eq!(profile.modules["Logic"].negative_runs.load(Relaxed), 1);
+    assert_eq!(
+        profile.modules["PairProof"]
+            .negative_rejections
+            .load(Relaxed),
+        1
+    );
+    let (whole, _) = run(false).unwrap();
+    assert_eq!(receipt, whole);
+
+    // The same wrong bound also introduces an undeclared root dependency.
+    // A proof-only shortcut would erroneously count this as a rejection.
+    let rust = fs::read_to_string(root.join("pair.rs")).unwrap();
+    let start = rust.find("x <= 10").unwrap();
+    let fragment = &rust[start..rust.find("x < 20").unwrap() + "x < 20".len()];
+    let replacement = fragment
+        .replace("x <= 10", "x <= 9")
+        .replace("x < 20", "fn_a(x)");
+    let invalid = narrow
+        .replace(r#"find = "x <= 10""#, &format!("find = {fragment:?}"))
+        .replace(
+            r#"replace = "x <= 9""#,
+            &format!("replace = {replacement:?}"),
+        );
+    write_file(&path, &invalid);
+    assert!(matches!(
+        run(true),
+        Err(VerifyError::NegativeMismatch { detail, .. })
+            if detail.contains("generated module failed before proof checking")
+                && detail.contains("generated Pair")
     ));
 }
 

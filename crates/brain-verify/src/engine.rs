@@ -1636,6 +1636,13 @@ fn run_engine_audit_driver(
     )?;
 
     let mut driver = String::from("import __brain_verify_proof_index\n");
+    // A narrow generated root need not import every sibling. Still link the
+    // entire extraction in the authoritative positive and survivor audits.
+    if let Some(extract) = manifest.rust_extract.as_ref().filter(|e| e.lean_root_imports.is_some()) {
+        for group in &extract.lean_partitions {
+            driver.push_str(&format!("import {}\n", group.module));
+        }
+    }
     for module in &manifest.lean_modules {
         if module.emit_olean && module.name != "ProofIndex" {
             driver.push_str(&format!("import {}\n", module.name));

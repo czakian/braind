@@ -324,14 +324,35 @@ their own proof. For cases, keep the extra-axis and witness loops with
 the theorem that reports their failure. A join-only change should leave
 the whole case proof reusable.
 
-Measure generated rebuilds too. The CAD `admit-empty-required-axes-in-case`
-control removes a Rust line before the first case loop. Comparing the
-two extractions showed that the only differences in `KernelCaseInputs`
-were two source locations. The loop shifted from lines 1216–1230 to
-1215–1229. Braind correctly recompiles that group and its proof because
-the bytes differ. Keep those locations in the cache comparison. When
-designing new controls, prefer a local edit that pinpoints the fault and
-avoids unrelated line shifts when both edits test the same behavior.
+### Choose generated boundaries from cold runs
+
+1. Check for incidental changes first. Aeneas records Rust spans in
+   declaration comments. In CAD, deleting a guard shifted a later case
+   loop from lines 1216–1230 to 1215–1229. Two comments forced both
+   `KernelCaseInputs` and its proof to rebuild. When authoring a deletion,
+   leaving the removed line blank can preserve the later spans. For an
+   existing control compare the old and new extracted programs, including
+   all definitions, and require the same independent theorem-specific
+   failure. Line-sensitive Rust can change behavior. Keep every byte,
+   including locations, in the verifier's equality checks.
+2. Compare each cold mutant's raw Aeneas output with the positive output
+   in disposable directories. Record the **set of controls** that change
+   each contiguous declaration range. Include the sets for every imported
+   group, in emission order. Equal `negative_runs` counts can describe
+   completely disjoint sets. Cross-check the predicted counts against the
+   actual profile. Use this analysis only to choose manifest boundaries.
+3. Combine adjacent ranges when they repeatedly rebuild together and have
+   similar consumers. Two ranges rebuilt by the same four controls can
+   save four compiler starts. Recompute the union of imports and the cost
+   of each downstream proof first. A stable lookup between two changing
+   ranges may justify a separate module even when it is tiny.
+4. Run paired cold replays with the same pinned tools, worker budget and
+   controls. Count generated and handwritten compilations separately. Sum
+   `negative_ms` within each family, then check elapsed and CPU time. Keep
+   the full generated root, positive audit and every target rejection.
+   The original extraction and the obligation statements must still agree.
+
+### Keep handwritten imports narrow
 
 For example, `CoverageBase` imports only `KernelShared`. The execution
 witness family imports `CoverageBase` and `KernelWitness`. The integral
@@ -470,6 +491,28 @@ The 7.5% elapsed saving came from the positive phase. CPU time rose
 a regression check and repeat the timings locally before splitting
 other families. Review generated groups that often rebuild together
 before adding more boundaries.
+
+CAD then tested those boundaries against the controls' exact generated
+bytes. Four of the five controls rebuilding the reciprocal checks also
+rebuilt revision checks. The apparent overlap included line shifts. A
+first regrouping with identical replacements reduced 148 generated
+builds to 134 and 414.6 seconds to 399.1. After preserving the Rust line
+count in seven replacements, the best boundaries changed. The final
+layout keeps reciprocal and revision checks together, isolates stable
+axis bounds and witness helpers, and separates the discrete, box and
+coupled paths. All seven reflowed mutants had identical unoptimized MIR
+and changed only source positions in Aeneas comments.
+
+In the final paired run, four workers per replay with persistent caching
+disabled rebuilt 108 generated modules across 46 controls, down from
+148. Cumulative generated time in the controls fell from 259.5 to
+194.3 seconds. The 15 generated units cost 7.0 additional seconds on the
+positive pass compared with 12. All 46 controls rebuilt just their own
+handwritten rejection target. Elapsed time fell from 359.8 to 344.5
+seconds and CPU time fell 6.0%. The host was shared. Compare each pair
+against its own baseline. Replaying all controls with `--no-partition`
+and `--no-proof-reuse` reproduced the complete 32-claim receipt
+(`4c2146a4ba42`) byte for byte.
 
 In this repository, [FoldVerify](FoldVerify.lean) and
 [ClassifyVerify](ClassifyVerify.lean) cover nine controls between them.

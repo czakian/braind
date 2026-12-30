@@ -65,7 +65,7 @@ USAGE:
                                       check prior audited evidence or replay on a miss
   braind verify replay <manifest.toml> [--repo-root <dir>] [--no-negatives] [--timeout-secs <n>] [--timings]
                        [--jobs <n>] [--refresh | --no-memoize] [--no-partition] [--no-proof-reuse]
-                                      use up to n host slots for mutants (default all idle)
+                                      use up to n host slots for independent proof modules and mutants (default all idle)
                                       --refresh invalidates and rebuilds matching local results
                                       --no-memoize bypasses persistent caches
                                       --no-partition compiles whole generated Lean modules

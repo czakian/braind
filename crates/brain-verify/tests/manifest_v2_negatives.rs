@@ -182,23 +182,39 @@ fn named_imports_reuse_only_isolated_unchanged_proof_prerequisites() {
     use std::sync::atomic::Ordering::Relaxed;
     let repo = partition_repo();
     let root = repo.path();
+    let rust = fs::read_to_string(root.join("pair.rs")).unwrap();
+    write_file(
+        &root.join("pair.rs"),
+        &rust.replace(
+            "pub fn fn_b",
+            "pub fn compose(x: u32) -> bool { fn_a(x) }\npub fn fn_b",
+        ),
+    );
     write_file(
         &root.join("Support.lean"),
         r#"import PairTypes
 run_cmd do
-  for other in ["pair.rs", "Pair.lean", "Pair.olean", "PairProof.lean", "Logic.olean"] do
+  for other in ["pair.rs", "Pair.lean", "Pair.olean", "PairProof.lean", "Logic.olean", "Sibling.olean"] do
     if ← System.FilePath.pathExists other then throwError "unrelated file visible"
 theorem supported : True := trivial
 "#,
     );
     write_file(
+        &root.join("Sibling.lean"),
+        r#"import PairTypes
+run_cmd do
+  if ← System.FilePath.pathExists "Support.olean" then throwError "sibling visible"
+theorem sibling : True := trivial
+"#,
+    );
+    write_file(
         &root.join("Helper.lean"),
-        "import Support\ntheorem also_supported : True := supported\n",
+        "import Support\nimport Sibling\ntheorem also_supported : True ∧ True := ⟨supported, sibling⟩\n",
     );
     write_file(
         &root.join("Definition.lean"),
         r#"import Helper
-import Logic
+import Bridge
 open Aeneas Aeneas.Std
 abbrev a_prop : Prop := ∀ (x : U32), pair.k.fn_a x = Result.ok true ↔ x.val ≤ 10
 "#,
@@ -218,16 +234,22 @@ run_cmd Elab.Command.liftTermElabM do
     let manifest = r#"
 schema = "brain-verify/manifest@2"
 name = "named"
-copy_sources = ["pair.rs", "Support.lean", "Helper.lean", "Definition.lean", "PairProof.lean", "Audit.lean"]
+copy_sources = ["pair.rs", "Support.lean", "Sibling.lean", "Helper.lean", "Definition.lean", "PairProof.lean", "Audit.lean"]
 proof_index_helper = true
 [rust_extract]
 entry = "pair.rs"
 edition = "2021"
-lean_partitions = [{module="PairTypes"}, {module="Logic", through="k.fn_a"}]
+lean_partitions = [
+    {module="PairTypes"},
+    {module="Logic", through="k.fn_a"},
+    {module="Bridge", through="k.compose", imports=["Logic"]},
+]
 [[lean_modules]]
 name = "Pair"
 [[lean_modules]]
 name = "Support"
+[[lean_modules]]
+name = "Sibling"
 [[lean_modules]]
 name = "Helper"
 [[lean_modules]]
@@ -262,8 +284,16 @@ expect_substring = "unapproved axiom sorryAx in a_thm"
         memoize: false,
         refresh: false,
     };
-    let run = |reuse_proofs| {
-        local.run(
+    write_file(
+        &coord.path().join("coord.toml"),
+        "max_concurrent_replays = 2\n",
+    );
+    let run = |reuse_proofs: bool| {
+        let runner = brain_verify::LocalReplay {
+            jobs: std::num::NonZeroUsize::new(if reuse_proofs { 2 } else { 1 }),
+            ..local
+        };
+        runner.run(
             &path,
             root,
             &ReplayOptions {
@@ -273,10 +303,30 @@ expect_substring = "unapproved axiom sorryAx in a_thm"
             false,
         )
     };
+    for invalid in [
+        r#""PairTypes""#,
+        r#""Logic","Logic""#,
+        r#""Bridge""#,
+        r#""Pair""#,
+        r#""Missing""#,
+    ] {
+        let bad = manifest.replace(r#"imports=["Logic"]"#, &format!("imports=[{invalid}]"));
+        assert!(matches!(
+            VerifyManifest::parse_and_validate(&bad, root),
+            Err(VerifyError::InvalidManifest(msg)) if msg.contains("lean_partitions import")
+        ));
+    }
     write_file(&path, manifest);
     let (receipt, profile) = run(true).unwrap();
     assert_eq!(receipt.negatives_passed, 1);
-    for name in ["Support", "Helper"] {
+    let bridge = &profile.modules["Bridge"];
+    assert_eq!(
+        bridge.generated_imports.as_ref().unwrap(),
+        &["PairTypes", "Logic"]
+    );
+    assert_eq!(bridge.negative_runs.load(Relaxed), 1);
+    assert_eq!(bridge.negative_reuses.load(Relaxed), 0);
+    for name in ["Support", "Sibling", "Helper"] {
         assert_eq!(profile.modules[name].negative_reuses.load(Relaxed), 1);
         assert_eq!(profile.modules[name].negative_runs.load(Relaxed), 0);
     }

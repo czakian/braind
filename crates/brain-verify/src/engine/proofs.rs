@@ -2,7 +2,7 @@
 //! sees its own source, the pin, and private copies of the compiled import
 //! closure. The mutable Rust snapshot is outside the proof's build directory.
 use super::*;
-use std::sync::atomic::Ordering;
+use std::sync::{atomic::Ordering, OnceLock};
 
 type Names = BTreeSet<String>;
 
@@ -27,7 +27,8 @@ pub(super) struct Context<'a> {
 impl Context<'_> {
     // Ask the pinned Lean frontend. Only local artifacts named by Lean
     // are staged. The rest must resolve from the fixed toolchain/backend.
-    fn direct(&self, name: &str) -> Result<Names> {
+    fn direct(&self, name: &str, prefixes: Option<&Path>) -> Result<Names> {
+        let lookup = prefixes.map(|p| format!("{}:{}", p.display(), self.lp));
         let out = require_success(
             run_bounded_command(
                 self.opts.timeout_secs,
@@ -36,7 +37,7 @@ impl Context<'_> {
                 self.work,
                 &[
                     ("TMPDIR", &self.work.to_string_lossy()),
-                    ("LEAN_PATH", self.lp),
+                    ("LEAN_PATH", lookup.as_deref().unwrap_or(self.lp)),
                 ],
                 MAX_OUTPUT_BYTES,
                 "lean --deps",
@@ -51,7 +52,11 @@ impl Context<'_> {
                     "unexpected Lean dependency {line:?}"
                 )));
             }
-            if let Ok(local) = file.strip_prefix(self.work) {
+            if let Some(local) = file
+                .strip_prefix(self.work)
+                .ok()
+                .or_else(|| prefixes.and_then(|p| file.strip_prefix(p).ok()))
+            {
                 let module = local
                     .to_str()
                     .and_then(|s| s.strip_suffix(".olean"))
@@ -130,11 +135,56 @@ impl Proofs {
 
     pub(super) fn positive(
         &mut self,
-        name: &str,
+        modules: &[crate::manifest::LeanModuleSpec],
         ctx: &Context,
-        timing: &mut ModuleTiming,
+        workers: Option<&ReplayWorkers<'_>>,
+        profile: &mut ReplayProfile,
     ) -> Result<()> {
-        let direct = ctx.direct(name)?;
+        // --deps can resolve a not-yet-built flat module by its directory
+        // prefix. This lookup path is used only for scheduling, never by a
+        // compiler. No placeholder .olean files are created or trusted.
+        let prefixes = tempfile::tempdir()?;
+        for module in modules {
+            fs::create_dir(prefixes.path().join(&module.name))?;
+        }
+        let mut dag = Vec::new();
+        for module in modules {
+            let direct = ctx.direct(&module.name, Some(prefixes.path()))?;
+            dag.push((module.name.as_str(), direct));
+        }
+        drop(prefixes);
+        let generated = self.inputs.keys().map(String::as_str).collect();
+        for layer in layers(&dag, &generated)? {
+            let finished: Vec<_> = layer.iter().map(|_| OnceLock::new()).collect();
+            workers::run(workers, layer.len(), |i| {
+                let (name, planned) = &dag[layer[i]];
+                let start = Instant::now();
+                let direct = ctx.direct(name, None)?;
+                if &direct != planned {
+                    return Err(VerifyError::Toolchain(format!(
+                        "Lean imports changed during proof scheduling: {name}"
+                    )));
+                }
+                let (inputs, build) = self.compile_positive(name, ctx, direct)?;
+                finished[i].get_or_init(|| (inputs, build, start.elapsed()));
+                Ok(())
+            })?;
+            for (idx, result) in layer.into_iter().zip(finished) {
+                let name = dag[idx].0;
+                let (inputs, build, elapsed) = result.into_inner().ok_or_else(|| {
+                    VerifyError::Toolchain(format!("missing positive proof build: {name}"))
+                })?;
+                let timing = profile.modules.get_mut(name).unwrap();
+                timing.proof_imports = Some(build.direct.iter().cloned().collect());
+                timing.positive(elapsed);
+                self.inputs.insert(name.into(), inputs);
+                self.builds.insert(name.into(), build);
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_positive(&self, name: &str, ctx: &Context, direct: Names) -> Result<(Names, Build)> {
         let mut inputs = direct.clone();
         for dep in &direct {
             let ancestors = self.inputs.get(dep).ok_or_else(|| {
@@ -160,17 +210,14 @@ impl Proofs {
                 objects.push((filename, read_bounded_file(&path, MAX_ARTIFACT_BYTES)?));
             }
         }
-        timing.proof_imports = Some(direct.iter().cloned().collect());
-        self.inputs.insert(name.into(), inputs);
-        self.builds.insert(
-            name.into(),
+        Ok((
+            inputs,
             Build {
                 source,
                 direct,
                 objects,
             },
-        );
-        Ok(())
+        ))
     }
 
     // Cross-check --deps with Lean's actual module headers in the
@@ -218,10 +265,56 @@ impl Proofs {
     }
 }
 
+// All generated inputs have succeeded before layer zero. Reject any
+// undeclared or forward local edge, just as in the serial compiler.
+fn layers(dag: &[(&str, Names)], generated: &BTreeSet<&str>) -> Result<Vec<Vec<usize>>> {
+    let mut depth = BTreeMap::<&str, usize>::new();
+    let mut layers: Vec<Vec<usize>> = Vec::new();
+    for (index, (name, imports)) in dag.iter().enumerate() {
+        let mut level = 0;
+        for dep in imports {
+            if !generated.contains(dep.as_str()) {
+                let previous = depth.get(dep.as_str()).ok_or_else(|| {
+                    VerifyError::Toolchain(format!(
+                        "unexpected or unordered proof import {name} -> {dep}"
+                    ))
+                })?;
+                level = level.max(previous + 1);
+            }
+        }
+        if layers.len() == level {
+            layers.push(Vec::new());
+        }
+        layers[level].push(index);
+        depth.insert(name, level);
+    }
+    Ok(layers)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::manifest::LeanModuleSpec;
+
+    #[test]
+    fn positive_layers_wait_for_every_import_and_reject_forward_edges() {
+        let generated = BTreeSet::from(["Kernel"]);
+        let mut dag = [
+            ("Base", Names::from(["Kernel".into()])),
+            ("Lookup", Names::from(["Base".into()])),
+            ("Cases", Names::from(["Base".into(), "Kernel".into()])),
+            ("Join", Names::from(["Cases".into(), "Lookup".into()])),
+            ("Revisions", Names::from(["Kernel".into()])),
+        ];
+        assert_eq!(
+            layers(&dag, &generated).unwrap(),
+            [vec![0, 4], vec![1, 2], vec![3]]
+        );
+        dag[1].1.insert("Join".into());
+        assert!(layers(&dag, &generated).is_err());
+        dag[1].1 = Names::from(["Missing".into()]);
+        assert!(layers(&dag, &generated).is_err());
+    }
 
     fn graph() -> Proofs {
         Proofs {

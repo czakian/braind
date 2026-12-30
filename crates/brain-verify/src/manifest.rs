@@ -79,6 +79,10 @@ pub struct LeanPartition {
     /// The first group is the shared prelude and omits this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through: Option<String>,
+    /// Extra generated modules to import, in addition to the shared prelude.
+    /// Each must have been declared earlier in this extraction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imports: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -610,6 +614,17 @@ impl VerifyManifest {
             for (i, group) in extract.lean_partitions.iter().enumerate() {
                 let name = &group.module;
                 validate_lean_ident(name, "lean_partitions.module")?;
+                let mut imports = BTreeSet::new();
+                for dep in &group.imports {
+                    if !seen_modules.contains(dep)
+                        || dep == &extract.lean_partitions[0].module
+                        || !imports.insert(dep)
+                    {
+                        return Err(VerifyError::InvalidManifest(format!(
+                            "invalid lean_partitions import {name} -> {dep}: list earlier groups once and omit the implicit prelude"
+                        )));
+                    }
+                }
                 if name.contains('.')
                     || !name.starts_with(|c: char| c.is_ascii_uppercase())
                     || matches!(name.as_str(), "Init" | "Lean" | "Aeneas" | "ProofIndex")

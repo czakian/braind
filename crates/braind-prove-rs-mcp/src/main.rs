@@ -193,7 +193,7 @@ struct ReplayArgs {
     /// Reuse isolated, unchanged handwritten prerequisites within this replay. Set false to rebuild all visited proofs.
     #[serde(default = "default_true")]
     reuse_proofs: bool,
-    /// Maximum concurrent mutants including the primary slot (default all idle host slots).
+    /// Host slots for independent proof modules and mutants, including the primary (default all idle).
     #[serde(default)]
     jobs: Option<std::num::NonZeroUsize>,
     /// Reuse matching local negative-control diagnostics (default true).

@@ -57,8 +57,11 @@ Spec-driven Rust verification via standalone daemon-free `braind-prove-rs`
 11. If the shared base imports the full generated root, every downstream
     proof becomes dirty when that root changes. For flat Aeneas output,
     declare named `rust_extract.lean_partitions`, import just the common
-    prelude in the base, and import narrow groups in proof families. Keep
-    the full import for composition. Check `proof_imports`, `generated_imports`
+    prelude in the base, and import narrow groups in proof families.
+    For a generated group that calls earlier groups, list them in `imports`.
+    The prelude is implicit. Keep helpers that can fail on a control with its
+    target theorem. Measure extra Lean starts as well as saved proof builds.
+    Check `proof_imports`, `generated_imports`
     and `negative_reuses` in `profile.modules`. Braind can privately copy an
     isolated prerequisite with identical source and unchanged transitive
     imports within one replay. The targeted proof always runs on a cold

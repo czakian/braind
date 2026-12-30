@@ -3,6 +3,7 @@
 //! Only the pinned module envelope is repeated. Every declaration belongs
 //! to exactly one contiguous range, in the order Aeneas emitted it.
 use super::*;
+use crate::manifest::LeanPartition;
 use std::sync::atomic::Ordering;
 
 const PREFIX: &str = "__BVGenerated";
@@ -139,8 +140,8 @@ impl<'a> Source<'a> {
         (anchors.len() + 2 <= MAX_GROUPS).then_some(anchors)
     }
 
-    fn units(&self, root: &str, anchors: &[String], names: &[String]) -> Option<Vec<Unit>> {
-        if !names.is_empty() && names.len() != anchors.len() + 1 {
+    fn units(&self, root: &str, anchors: &[String], groups: &[LeanPartition]) -> Option<Vec<Unit>> {
+        if !groups.is_empty() && groups.len() != anchors.len() + 1 {
             return None;
         }
         let functions = self.functions()?;
@@ -160,18 +161,25 @@ impl<'a> Source<'a> {
             let last = range[1] == self.body.len();
             let name = if last {
                 root.to_owned()
-            } else if !names.is_empty() {
-                names[i].clone()
+            } else if !groups.is_empty() {
+                groups[i].module.clone()
             } else {
                 format!("{PREFIX}{i}")
             };
-            let imports: Vec<_> = if last {
+            let mut imports: Vec<_> = if last {
                 (0..i).collect()
             } else if i == 0 {
                 vec![]
             } else {
                 vec![0]
             };
+            // Resolve only already emitted groups. These exact edges drive
+            // Lean's public imports, invalidation and proof staging alike.
+            if let Some(group) = groups.get(i) {
+                for dep in &group.imports {
+                    imports.push(units.iter().position(|u| &u.name == dep)?);
+                }
+            }
             let mut extra = String::new();
             for &j in &imports {
                 extra.push_str(&format!("public import {}\n", units[j].name));
@@ -199,7 +207,7 @@ pub(super) struct Partition {
     krate: String,
     root: String,
     anchors: Vec<String>,
-    names: Vec<String>,
+    groups: Vec<LeanPartition>,
     units: Vec<Unit>,
     artifacts: Vec<Artifacts>,
 }
@@ -222,19 +230,19 @@ fn reusable(positive: &[Unit], current: &[Unit]) -> Vec<bool> {
 
 impl Partition {
     pub(super) fn named(&self) -> bool {
-        !self.names.is_empty()
+        !self.groups.is_empty()
     }
 
     // For the unpartitioned reference, keep proof sources untouched by
     // making every declared import re-export the original whole extraction.
-    fn whole(root: &str, raw: &str, names: &[String]) -> Vec<Unit> {
+    fn whole(root: &str, raw: &str, groups: &[LeanPartition]) -> Vec<Unit> {
         let mut units = vec![Unit {
             name: root.to_owned(),
             imports: vec![],
             source: raw.to_owned(),
         }];
-        units.extend(names.iter().map(|name| Unit {
-            name: name.clone(),
+        units.extend(groups.iter().map(|group| Unit {
+            name: group.module.clone(),
             imports: vec![0],
             source: format!("module\npublic import {root}\n"),
         }));
@@ -301,8 +309,7 @@ impl Partition {
                     .strip_prefix(&format!("{krate}."))
             })
             .collect();
-        let names: Vec<_> = groups.iter().map(|g| g.module.clone()).collect();
-        if names.len() >= MAX_GROUPS {
+        if groups.len() >= MAX_GROUPS {
             return Err(VerifyError::InvalidManifest(format!(
                 "at most {} named lean_partitions are supported",
                 MAX_GROUPS - 1
@@ -317,9 +324,9 @@ impl Partition {
             groups.iter().filter_map(|g| g.through.clone()).collect()
         };
         let units = if !opts.partition_generated {
-            Self::whole(&module.name, std::str::from_utf8(&bytes).unwrap(), &names)
+            Self::whole(&module.name, std::str::from_utf8(&bytes).unwrap(), groups)
         } else {
-            let Some(units) = source.units(&module.name, &anchors, &names) else {
+            let Some(units) = source.units(&module.name, &anchors, groups) else {
                 return Ok(None);
             };
             units
@@ -328,7 +335,7 @@ impl Partition {
             krate,
             root: module.name.clone(),
             anchors,
-            names,
+            groups: groups.to_vec(),
             units,
             artifacts: vec![],
         };
@@ -385,9 +392,9 @@ impl Partition {
         )?;
         let units = std::str::from_utf8(&raw).ok().and_then(|s| {
             if opts.partition_generated {
-                Source::parse(s, &self.krate)?.units(&self.root, &self.anchors, &self.names)
+                Source::parse(s, &self.krate)?.units(&self.root, &self.anchors, &self.groups)
             } else {
-                Some(Self::whole(&self.root, s, &self.names))
+                Some(Self::whole(&self.root, s, &self.groups))
             }
         });
         let units = units.ok_or_else(|| {
@@ -523,6 +530,51 @@ mod tests {
             joined.push_str(body.strip_suffix("\nend kit\n").unwrap());
         }
         assert_eq!(joined, source.body);
+    }
+
+    #[test]
+    fn named_composition_uses_only_declared_earlier_groups() {
+        let group = |module: &str, through: Option<&str>, deps: &[&str]| LeanPartition {
+            module: module.into(),
+            through: through.map(str::to_owned),
+            imports: deps.iter().map(|d| d.to_string()).collect(),
+        };
+        let mut groups = [
+            group("Types", None, &[]),
+            group("Left", Some("k.a"), &[]),
+            group("Right", Some("k.b"), &[]),
+            group("Compose", Some("k.c"), &["Left"]),
+        ];
+        let anchors = groups
+            .iter()
+            .filter_map(|g| g.through.clone())
+            .collect::<Vec<_>>();
+        let raw = fixture();
+        let source = Source::parse(&raw, "kit").unwrap();
+        let units = source.units("Kit", &anchors, &groups).unwrap();
+        assert_eq!(units[3].imports, [0, 1]);
+        assert!(units[3]
+            .source
+            .contains("public import Types\npublic import Left\n"));
+        assert!(!units[3].source.contains("public import Right"));
+        assert_eq!(units[4].imports, [0, 1, 2, 3]);
+        let dirty = |s: String| {
+            let changed = Source::parse(&s, "kit")
+                .unwrap()
+                .units("Kit", &anchors, &groups)
+                .unwrap();
+            reusable(&units, &changed)
+        };
+        assert_eq!(
+            dirty(raw.replace("k.a := k.shared", "k.a := 0")),
+            [true, false, true, false, false]
+        );
+        assert_eq!(
+            dirty(raw.replace("k.b := k.shared", "k.b := 0")),
+            [true, true, false, true, false]
+        );
+        groups[1].imports.push("Compose".into());
+        assert!(source.units("Kit", &anchors, &groups).is_none());
     }
 
     #[test]

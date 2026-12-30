@@ -120,7 +120,11 @@ fingerprints. Use `--no-memoize` for independent verification or any code
 that can read undeclared inputs. A local cache trusts the user and cannot
 establish the origin of a third party's proof.
 
-A replay on CLI or MCP first runs the baseline and audit once. Independent negative controls can then overlap. Each has
+A replay on CLI or MCP first runs the baseline and audit once. For kits
+with named generated groups, independent handwritten proofs in the same
+dependency layer can compile together. A layer starts only after all its
+prerequisites have succeeded. The full audit waits for every layer.
+Independent negative controls can then overlap. Each has
 its own scratch directory, extraction, and ordered Lean modules. The embedded
 ProofIndex helper is compiled once and copied privately within this replay.
 On a shared pool Aeneas uses `-sequential` inside each worker. Each Lean process uses `-j1` and the configured per-process memory
@@ -129,7 +133,7 @@ fail, the first failure in manifest order is reported.
 
 `--jobs` sets a positive upper bound including the primary slot. By default
 the runner uses spare slots from the same pool as other CLI and MCP replays.
-Extra workers release their slots between mutants and yield to queued
+Extra workers release their slots between jobs and yield to queued
 primary requests. Set `max_concurrent_replays`
 in `${XDG_STATE_HOME:-$HOME/.local/state}/braind-coord/coord.toml` (or the
 configured coordination directory). The default is one, the maximum is 64,
@@ -291,18 +295,43 @@ function groups stable names, then import only what each family needs.
 
 For a flat, audited Rust kit with Rust-only mutants, add a list like this
 inside `[rust_extract]`. The first entry names the shared prelude. Each
-`through` marks the last emitted definition of an independent group,
-relative to the Rust crate namespace. Remaining composition functions
-stay in the original module, which must be first in `[[lean_modules]]`.
+`through` marks the last emitted definition in a contiguous group,
+relative to the Rust crate namespace. The original module comes first
+in `[[lean_modules]]`, re-exports every group and retains the final range.
 
 ```toml
 lean_partitions = [
   { module = "KernelShared" },
-  { module = "KernelAxes", through = "functional_coverage_kernel.check_discrete_compatibility" },
-  { module = "KernelWitness", through = "functional_coverage_kernel.check_join_graph_reciprocity" },
-  { module = "KernelCoupled", through = "functional_coverage_kernel.check_coupled_witness_point" },
+  { module = "KernelAxes", through = "kernel.check_axis" },
+  { module = "KernelWitness", through = "kernel.check_witness" },
+  { module = "KernelCases", through = "kernel.evaluate_case", imports = ["KernelAxes", "KernelWitness"] },
 ]
 ```
+
+Use the definition names and order emitted for your own crate. Every
+group after the prelude imports it implicitly. List each additional
+prerequisite once in `imports`. Only previously declared groups are valid.
+Lean checks the generated source with exactly those imports. A missing
+dependency that prevents compilation fails replay before a control can
+earn credit. A changed axis invalidates the case group and the root,
+while the independent witness group remains reusable if its bytes match.
+
+Check which helper the mutant actually breaks before moving it. In CAD,
+mutants change both directions of the reciprocity check. Keep the two
+affected loops with the exactness theorem so its local axiom check runs.
+Move stable lookups to a prerequisite and give installation revisions
+their own proof. For cases, keep the extra-axis and witness loops with
+the theorem that reports their failure. A join-only change should leave
+the whole case proof reusable.
+
+Measure generated rebuilds too. The CAD `admit-empty-required-axes-in-case`
+control removes a Rust line before the first case loop. Comparing the
+two extractions showed that the only differences in `KernelCaseInputs`
+were two source locations. The loop shifted from lines 1216–1230 to
+1215–1229. Braind correctly recompiles that group and its proof because
+the bytes differ. Keep those locations in the cache comparison. When
+designing new controls, prefer a local edit that pinpoints the fault and
+avoids unrelated line shifts when both edits test the same behavior.
 
 For example, `CoverageBase` imports only `KernelShared`. The execution
 witness family imports `CoverageBase` and `KernelWitness`. The integral
@@ -315,7 +344,11 @@ the shared base import the downstream families.
 Declaring these names opts into isolated proof compilation. Use flat
 modules with `emit_olean` enabled, no comparator and no reads of other
 files from proof code. Braind asks Lean for the direct imports using
-`lean --deps`, stages each proof in a fresh directory with just its source,
+`lean --deps`. For scheduling only, empty directories let Lean locate
+module names before any handwritten object exists. Braind removes those
+directories and resolves the imports again against the real objects
+before compiling each proof. A mismatch stops replay.
+It stages each proof in a fresh directory with just its source,
 pin and compiled local import closure, and uses the fixed backend path.
 It compares the local edges with the actual headers in the positive
 audit. Unknown edges disable reuse or stop the build. This assumes trusted
@@ -407,6 +440,36 @@ proof rebuilt 5 of 18 times and the coupled proof 4 of 8. The graph
 explains the savings. All 46 targets still failed in freshly compiled
 modules. Cumulative module times overlap across workers. Use wall time
 to measure elapsed cost and the counts to check invalidation.
+
+The next split isolated case inputs, join lookups and installation
+revisions. Four join-only controls could reuse the entire case proof.
+In a first pair with serial positive builds, cumulative handwritten
+compilation fell by 19.9%, but the full replay rose from 471.9 to
+497.8 seconds. Generating smaller modules added compiler starts.
+
+With independent positive proofs scheduled together, a second pair
+compared the published release (`1c26ec2`, old layout) with the new
+release and layout. Both used four workers per replay, Lean 4.36.0,
+the same machine and no persistent caching. Each layout reproduced
+its own complete receipt byte for byte across the two experiments.
+The new receipt is `e7d301edeba0`. The original extraction, spec,
+claims, dependencies, axioms and all 46 controls matched.
+
+| CAD cold replay, 46 controls | Published | New release |
+| --- | ---: | ---: |
+| Positive Lean and audit | 129.5 s | 86.2 s |
+| Cumulative handwritten compilation across controls | 561.9 s | 445.1 s |
+| Cumulative generated compilation across controls | 289.8 s | 405.2 s |
+| Generated builds across controls | 75 | 148 |
+| Negative controls | 356.2 s | 361.7 s |
+| Total CPU time | 1,405.9 s | 1,425.1 s |
+| Wall time | 497.4 s | 460.3 s |
+
+The 7.5% elapsed saving came from the positive phase. CPU time rose
+1.4%. The runs overlapped on a busy host. Retain the build counts as
+a regression check and repeat the timings locally before splitting
+other families. Review generated groups that often rebuild together
+before adding more boundaries.
 
 In this repository, [FoldVerify](FoldVerify.lean) and
 [ClassifyVerify](ClassifyVerify.lean) cover nine controls between them.

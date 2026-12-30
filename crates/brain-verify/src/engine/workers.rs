@@ -1,5 +1,5 @@
 //! A replay owns one slot through the baseline, audit and negative phase.
-//! Extra workers borrow a separate host slot for one mutant at a time.
+//! Extra workers borrow a separate host slot for one proof or mutant at a time.
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -85,7 +85,7 @@ pub(super) fn run(
         for handle in handles {
             let error = handle
                 .join()
-                .map_err(|_| VerifyError::Toolchain("negative-control worker panicked".into()))?;
+                .map_err(|_| VerifyError::Toolchain("replay worker panicked".into()))?;
             first = first.into_iter().chain(error).min_by_key(|(i, _)| *i);
         }
         first.map_or(Ok(()), |(_, error)| Err(error))

@@ -1832,13 +1832,13 @@ struct PositiveBuild {
 
 fn run_lean_and_audit(
     manifest: &VerifyManifest,
-    work_dir: &Path,
-    lean_path_val: &str,
-    opts: &ReplayOptions,
+    ctx: &proofs::Context<'_>,
+    workers: Option<&ReplayWorkers<'_>>,
     expected_index_bytes: Option<&[u8]>,
     generated_lean_files: &[String],
     profile: &mut ReplayProfile,
 ) -> Result<PositiveBuild> {
+    let (work_dir, lean_path_val, opts) = (ctx.work, ctx.lp, ctx.opts);
     let partition = partition::Partition::prepare(
         manifest,
         generated_lean_files,
@@ -1861,27 +1861,17 @@ fn run_lean_and_audit(
             "cannot build declared lean_partitions from this extraction".into(),
         ));
     }
-    for module in &manifest.lean_modules {
-        // A prepared partition has already compiled and installed the root
-        // and every generated prerequisite before any handwritten proofs.
-        if partition.as_ref().is_some_and(|p| p.root() == module.name) {
-            continue;
-        }
+    // A prepared partition has already installed the first module (the
+    // generated root) and every generated prerequisite.
+    let remaining = &manifest.lean_modules[usize::from(partition.is_some())..];
+    let serial = if let Some(graph) = &mut proofs {
+        graph.positive(remaining, ctx, workers, profile)?;
+        &[][..]
+    } else {
+        remaining
+    };
+    for module in serial {
         let start = Instant::now();
-        if let Some(graph) = &mut proofs {
-            let timing = profile.modules.get_mut(&module.name).unwrap();
-            graph.positive(
-                &module.name,
-                &proofs::Context {
-                    work: work_dir,
-                    lp: lean_path_val,
-                    opts,
-                },
-                timing,
-            )?;
-            timing.positive(start.elapsed());
-            continue;
-        }
         require_success(
             run_lean_module(
                 &module.name,
@@ -2715,9 +2705,12 @@ fn replay_profiled(
         proofs,
     } = run_lean_and_audit(
         &manifest,
-        &work_dir,
-        &lp,
-        opts,
+        &proofs::Context {
+            work: &work_dir,
+            lp: &lp,
+            opts,
+        },
+        workers.as_ref(),
         snapshot.expected_index_bytes.as_deref(),
         &generated_lean_files,
         profile,

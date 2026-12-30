@@ -183,7 +183,8 @@ An unchanged check can reuse the complete audited result. Use
 `verify freshness --require-fresh --receipt <file>` as an exit gate.
 Add `--symbol <target>` for direct claims and selected downstream proofs.
 
-Replay uses idle host slots for independent mutants and reuses matching
+Replay uses idle host slots for independent mutants and for independent
+handwritten modules in kits with named generated groups. It reuses matching
 negative diagnostics by default. Limit parallelism with `--jobs 2`, rebuild
 cached checks with `--refresh`, or run independently with `--no-memoize`.
 The standalone MCP replay tool exposes `jobs`, `refresh`, and `memoize`.

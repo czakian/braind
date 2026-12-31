@@ -20,14 +20,15 @@ pub mod schema;
 use std::path::{Path, PathBuf};
 
 pub use bus::{
-    closeout_event_id, durable_checkpoint_holds, encode_outbox_body, live_window_floor_seq,
-    matches, matches_on_host, merge_pages, merge_pages_for_delivery, parse_outbox_data,
-    recover_group_settlement, resolve_ack_target, retention_overrun, AckState, ArchiveGap, Bus,
-    BusCaps, BusCloseout, BusPin, Cursor, DeliveryIdentity, DeliveryMode, Durability, Event,
-    EventClass, GroupAssignment, GroupJoin, GroupRecovery, GroupRegistry, GroupScope,
-    GroupSettlement, GroupSnapshot, NewEvent, OutboxEmit, OutboxRow, PendingGroupSettlement,
-    RetentionOverrun, SentIds, SettlementTarget, SkipSlots, SourcedEvent, SubscriptionSpec,
-    ValidatedAck, EVENT_BODY_MAX, EVENT_CLASSES, OUTBOX_DATA_MARKER,
+    closeout_event_id, durable_checkpoint_holds, encode_outbox_body, encode_outbox_body_within,
+    is_retention_notice, live_window_floor_seq, matches, matches_on_host, merge_pages,
+    merge_pages_for_delivery, parse_outbox_data, recover_group_settlement, resolve_ack_target,
+    retention_overrun, AckState, ArchiveGap, Bus, BusCaps, BusCloseout, BusPin, ClearArchive,
+    Cursor, DeliveryIdentity, DeliveryMode, Durability, Event, EventClass, GroupAssignment,
+    GroupJoin, GroupRecovery, GroupRegistry, GroupScope, GroupSettlement, GroupSnapshot, NewEvent,
+    OutboxEmit, OutboxRow, PendingGroupSettlement, RetentionHold, RetentionOverrun, SentIds,
+    SettlementTarget, SkipSlots, SourcedEvent, SubscriptionSpec, SweepReport, ValidatedAck,
+    EVENT_BODY_MAX, EVENT_CLASSES, OUTBOX_DATA_MARKER,
 };
 pub use catalog::{BrainEntry, Catalog, ScanReport};
 pub use collections::{
@@ -36,8 +37,10 @@ pub use collections::{
 };
 pub use error::{Result, StoreError};
 pub use knowledge::{
-    heal, publish, publish_historical, reconcile_pending_writes, unresolved_published_intents,
-    ChunkHit, ChunkRow, ChunkText, Knowledge, RecordRow, SearchSpec, StateHit, StateRow,
+    hard_forget, heal, maintain, maintain_at, publish, publish_historical,
+    reconcile_pending_writes, unresolved_published_intents, ChunkHit, ChunkRow, ChunkText,
+    ChunkVector, Footprint, HardForget, Knowledge, MaintenanceReport, RecordRow, SearchSpec,
+    StateHit, StateRow, TableFootprint, UnembeddedChunk,
 };
 pub use ledger::{Item, ItemDetail, ItemFilter, ItemUpdate, Ledger, LedgerCloseout, NewItem};
 pub use partition::{
@@ -128,9 +131,6 @@ mod tests {
             assert!(BrainName::parse(bad).is_err(), "{bad:?} should be refused");
         }
     }
-
-    #[test]
-    fn brain_names_are_validated_legacy() {}
 
     #[test]
     fn home_paths() {

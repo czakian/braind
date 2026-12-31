@@ -141,20 +141,25 @@ From the workspace root:
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets   # must be clean, not merely passing
-cargo test --workspace                   # full suite; no -k / --skip narrowing
-cargo run -q -p brain-evals -- --fixtures --gate 0.746 --nav-gate 1.0 --route-gate 0.916
+cargo test --workspace                   # the full gate, eval gate included; no -k / --skip narrowing
 ```
 
 Notes on each gate:
 
-- **`cargo test --workspace`** runs the existing unit/integration suite
+- **`cargo test --workspace`** is the full gate. `grpc` is a default feature
+  of `braind`, so it compiles and runs the gRPC, shim and `Session` stream
+  tests; the `candle`/`cuda` model tests and `#[ignore]`d live drills run
+  separately. It runs the existing unit/integration suite
   (~969 `#[test]`/`#[tokio::test]` at time of writing, including the daemon
   suites in `crates/brain-evals/src/suites.rs` that drive the real daemon
-  in-process through `tools::dispatch`). A milestone that breaks an existing
+  in-process through `tools::dispatch`, and the eval gate:
+  `crates/brain-evals/tests/cli_flags.rs` runs the frozen-fixture evaluation
+  with its floors and fails when one is missed). A milestone that breaks an existing
   test treats that test as a contract to satisfy — it does not edit the
   assertion to fit the change without an explicit contract-change note in the
   milestone's PR description.
-- **The eval gate numbers (0.746 / 1.0 / 0.916) are floors, not targets.**
+- **The eval gate numbers (nDCG@10 0.746, navigated 1.0, routed 0.916,
+  decide 0.90) are floors, not targets.**
   They may only move *up* in a milestone that improves the measured metric,
   and the new floor is set to the measured value minus a small, stated jitter
   allowance — never rounded up to an aspirational number.
@@ -312,7 +317,7 @@ mis-pricing unquantified), §5 (no published braind eval), Unresolved section
    (dense vs ColBERT), peak RSS. Runs on `HashEmbedder` for determinism plus
    one recorded candle run.
 5. Freeze current eval baselines: record hash-path recall@5/10, MRR,
-   nDCG@10 (the `evals/README.md` table: 0.731 / 0.909 / 0.872 / 0.820) and the
+   nDCG@10 (the table `evals/README.md` then carried: 0.731 / 0.909 / 0.872 / 0.820) and the
    fixture gates as the M0 baseline in the evidence note (§3.7).
 
 **Scope — out:** any change to `est_tokens`, schemas, retrieval, or storage.
@@ -1022,3 +1027,13 @@ the normative bound. Decision: recalibrate `ENVELOPE_OVERHEAD_TOKENS`
 140 -> 224 (worst measured class + margin) rather than amend the contract
 bound downward; the contract test's 185/envelope + 40/page drift pin stays
 as the regression guard. Recorded here per review gemini-20261211-173626-2c86.
+
+**Correction (2026-12-31):** the measured figures are drift above a charge
+that already included 140, so raising the charge to 224 leaves residuals of
+about +133 (navigation), +97 (routing) and +16 (CJK+JSON) per envelope. The
+M1 bound `real <= budget + ENVELOPE_OVERHEAD_TOKENS` remains the normative
+one and is not met by a multi-envelope page of the routing class. The
+contract test's drift pin is now `325 - ENVELOPE_OVERHEAD_TOKENS` per
+envelope (101 at 224) + 40/page. The figures at 224 are derived, not
+measured: re-run `cargo test -p brain-evals --test real_tokenizer_contract
+-- --ignored --nocapture` with the pinned tokenizer to confirm them.

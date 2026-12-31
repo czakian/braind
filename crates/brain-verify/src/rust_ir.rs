@@ -110,6 +110,11 @@ pub enum IncompleteReason {
     TargetSliceOnly,
     KaniListFailed { detail: String },
     UnresolvedDynamicCall,
+    /// Calls or drops whose panic sites the MIR census does not include.
+    UnanalyzedCallee { callees: Vec<String> },
+    /// The item can have callers the in-crate direct-call count does not see:
+    /// it is visible outside the crate, exported, or taken as a function value.
+    UncountedCallersPossible { lower_bound: u32 },
     AeneasDryRunFailed { detail: String },
 }
 
@@ -152,7 +157,8 @@ pub fn check_count_u64(c: &CheckKindCounts) -> u64 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CheckEvidence {
-    /// Source/MIR safety sites — always preserved even when `opt_elision_complete == false`.
+    /// Source/MIR safety sites of the target and of the local functions it calls
+    /// — always preserved even when `opt_elision_complete == false`.
     pub known_mir_and_attributed: CheckKindCounts,
     /// Positively attributed panic calls surviving `-O2` LLVM-IR (distinct from known MIR sites).
     pub surviving_opt_checks: CheckKindCounts,
@@ -245,6 +251,8 @@ pub struct RustIrReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_impl_digest: Option<String>,
 }
+
+const MAX_REPORTED_CALLEES: usize = 16;
 
 const HAZARD_LINTS: &[&str] = &[
     "clippy::arithmetic_side_effects",
@@ -543,6 +551,7 @@ pub fn inspect_rust_ir(
     let mut fan_in_obs = Obs::Incomplete {
         reason: IncompleteReason::TargetSliceOnly,
     };
+    let mut externally_reachable = true;
 
     let coverage: CoverageState;
 
@@ -615,6 +624,7 @@ pub fn inspect_rust_ir(
         }
         loop_obs = walk.loop_obs;
         fan_in_obs = walk.fan_in_obs;
+        externally_reachable = walk.externally_reachable;
 
         if !walk.ambiguous_candidates.is_empty() {
             coverage = CoverageState::Unknown;
@@ -630,6 +640,9 @@ pub fn inspect_rust_ir(
             coverage_reasons.push(format!("target symbol {symbol:?} not located in LLBC"));
             incomplete_reasons.push(IncompleteReason::SymbolNotFoundInLlbc);
         } else {
+            if walk.unresolved_dispatch {
+                incomplete_reasons.push(IncompleteReason::UnresolvedDynamicCall);
+            }
             let mut blockers = Vec::new();
             if has_unsafe_sig {
                 blockers.push("function signature is unsafe".to_string());
@@ -661,7 +674,6 @@ pub fn inspect_rust_ir(
             } else if walk.unresolved_dispatch {
                 coverage = CoverageState::Unknown;
                 coverage_reasons.push("unresolved indirect or trait-method call edge".to_string());
-                incomplete_reasons.push(IncompleteReason::UnresolvedDynamicCall);
             } else {
                 // Run both `aeneas -borrow-check` AND `aeneas -backend lean` dry-run;
                 // CoverageState::SupportedConfirmed requires the lean backend to succeed!
@@ -784,8 +796,18 @@ pub fn inspect_rust_ir(
             timeout_secs,
             incomplete_reasons,
         );
-        if let Some(fi) = mir_fan_in {
-            fan_in_obs = Obs::Complete(fi);
+        if let Some(callers) = mir_fan_in {
+            let hidden_callers =
+                !llbc_confirmed_target || externally_reachable || callers.taken_as_value;
+            fan_in_obs = if hidden_callers {
+                Obs::Incomplete {
+                    reason: IncompleteReason::UncountedCallersPossible {
+                        lower_bound: callers.direct,
+                    },
+                }
+            } else {
+                Obs::Complete(callers.direct)
+            };
         }
         ev
     } else {
@@ -1872,6 +1894,33 @@ struct LlbcWalkResult {
     unresolved_dispatch: bool,
     loop_obs: Obs<LoopFacts>,
     fan_in_obs: Obs<u32>,
+    /// Whether code outside the crate may call the target.
+    externally_reachable: bool,
+}
+
+/// `false` only for a free function or inherent method that is neither `pub`
+/// nor exported by symbol. Trait methods follow the visibility of their trait
+/// and type, so they are treated as reachable.
+fn is_externally_reachable(fun_decl: &Value) -> bool {
+    let attr_info = &fun_decl["item_meta"]["attr_info"];
+    let private = attr_info["public"].as_bool() == Some(false)
+        && matches!(
+            fun_decl["src"]
+                .as_str()
+                .or_else(|| fun_decl["src"].as_object()?.keys().next().map(String::as_str)),
+            Some("Normal" | "InherentImpl")
+        );
+    let exported = attr_info["attributes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|a| {
+            let builtin = &a["Builtin"];
+            builtin.get("NoMangle").is_some()
+                || builtin.get("ExportName").is_some()
+                || matches!(builtin.as_str(), Some("NoMangle"))
+        });
+    !private || exported
 }
 
 fn extract_span_from_fun_decl(fd: &Value) -> Option<(u64, u32, u32)> {
@@ -2450,6 +2499,50 @@ pub fn compute_llbc_target_provenance(
     })
 }
 
+/// `impl` block functions the pinned Aeneas backend models, keyed by the module
+/// path Charon prints before `<impl>` (its `rust_fun` and `rust_trait_impl`
+/// declarations).
+const MODELED_IMPL_METHODS: &[(&str, &[&str])] = &[
+    (
+        "core::option",
+        &[
+            "expect", "is_none", "is_some", "is_some_and", "map", "ok_or", "take", "unwrap",
+            "unwrap_or",
+        ],
+    ),
+    (
+        "core::result",
+        &["expect", "is_ok", "map", "map_err", "unwrap", "unwrap_or"],
+    ),
+    (
+        "alloc::vec",
+        &[
+            "clone", "deref", "deref_mut", "extend_from_slice", "from", "index", "index_mut",
+            "insert", "into_iter", "is_empty", "len", "new", "push", "resize", "with_capacity",
+        ],
+    ),
+    ("alloc::vec::into_iter", &["next"]),
+    ("alloc::slice", &["into_vec", "to_vec"]),
+    ("alloc::boxed", &["as_mut", "clone", "deref", "deref_mut", "eq"]),
+    (
+        "core::slice",
+        &[
+            "chunks_exact", "contains", "copy_from_slice", "fill", "get", "get_mut", "into_iter",
+            "is_empty", "iter", "iter_mut", "len", "reverse", "split_at", "split_at_mut", "swap",
+        ],
+    ),
+    ("core::slice::iter", &["next"]),
+    (
+        "core::array",
+        &[
+            "as_mut", "as_mut_slice", "as_ref", "as_slice", "clone", "index", "index_mut",
+            "into_iter",
+        ],
+    ),
+    ("core::iter::range", &["next"]),
+    ("core::iter::traits::collect", &["into_iter"]),
+];
+
 fn classify_opaque_symbol(name: &str) -> OpaqueKind {
     // Unsafe / UB-capable std primitives MUST ALWAYS block Aeneas confirmation.
     const UNSAFE_MARKERS: &[&str] = &[
@@ -2491,8 +2584,16 @@ fn classify_opaque_symbol(name: &str) -> OpaqueKind {
         "alloc::vec::Vec",
         "alloc::boxed::Box",
     ];
-    if name == "core::slice::<impl>::len" || MODELED_MARKERS.iter().any(|m| name.contains(m)) {
+    if MODELED_MARKERS.iter().any(|m| name.contains(m)) {
         return OpaqueKind::ModeledPrimitive;
+    }
+    if let Some((module, method)) = name.split_once("::<impl>::") {
+        if MODELED_IMPL_METHODS
+            .iter()
+            .any(|(m, methods)| *m == module && methods.contains(&method))
+        {
+            return OpaqueKind::ModeledPrimitive;
+        }
     }
     OpaqueKind::UnresolvedExternal
 }
@@ -2503,7 +2604,6 @@ fn walk_body_value(
     has_loop: &mut bool,
     has_unsafe: &mut bool,
     has_dyn: &mut bool,
-    has_interior_mut: &mut bool,
     unresolved_dispatch: &mut bool,
 ) {
     match val {
@@ -2519,24 +2619,17 @@ fn walk_body_value(
                     *has_unsafe = true;
                 }
             }
-            if let Some(func) = map.get("func").and_then(Value::as_object) {
-                if let Some(fun_id) = func
-                    .get("Regular")
-                    .and_then(|r| r.pointer("/kind/Fun"))
-                    .and_then(Value::as_u64)
-                {
+            if let Some(func) = map.get("func") {
+                if let Some(fun_id) = func.pointer("/Regular/kind/Fun").and_then(Value::as_u64) {
                     callees.insert(fun_id);
-                } else if func.contains_key("FnOperand") {
-                    *has_dyn = true;
+                } else {
+                    // `Dynamic` calls through a function pointer or trait object.
+                    // `Regular/kind/Trait`, and any shape not known here, name no
+                    // single body either, so the walk cannot follow it.
+                    if func.get("Dynamic").is_some() {
+                        *has_dyn = true;
+                    }
                     *unresolved_dispatch = true;
-                } else if func.get("Regular").and_then(|r| r.pointer("/kind/TraitMethod")).is_some()
-                {
-                    *unresolved_dispatch = true;
-                }
-            }
-            if let Some(s) = map.get("Ident").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str) {
-                if matches!(s, "RefCell" | "Cell" | "UnsafeCell" | "Mutex" | "RwLock" | "AtomicUsize" | "AtomicBool" | "AtomicU64") {
-                    *has_interior_mut = true;
                 }
             }
             for child in map.values() {
@@ -2546,7 +2639,6 @@ fn walk_body_value(
                     has_loop,
                     has_unsafe,
                     has_dyn,
-                    has_interior_mut,
                     unresolved_dispatch,
                 );
             }
@@ -2559,7 +2651,6 @@ fn walk_body_value(
                     has_loop,
                     has_unsafe,
                     has_dyn,
-                    has_interior_mut,
                     unresolved_dispatch,
                 );
             }
@@ -2627,6 +2718,7 @@ fn walk_llbc_reachable(
             fan_in_obs: Obs::Incomplete {
                 reason: IncompleteReason::TargetSliceOnly,
             },
+            externally_reachable: true,
         };
     }
 
@@ -2648,6 +2740,7 @@ fn walk_llbc_reachable(
             fan_in_obs: Obs::Incomplete {
                 reason: IncompleteReason::TargetSliceOnly,
             },
+            externally_reachable: true,
         };
     };
     let root_span = decls.get(&root_id).and_then(|fd| extract_span_from_fun_decl(fd));
@@ -2655,6 +2748,37 @@ fn walk_llbc_reachable(
         .strip_prefix(&format!("{crate_ident}::"))
         .unwrap_or(&matched_name)
         .to_string();
+
+    // Closures, function items and local trait impls handed to a callee run
+    // through that callee, so their methods are reachable too.
+    let mut trait_ref_dedup = BTreeMap::new();
+    collect_trait_ref_dedup(llbc_json, &mut trait_ref_dedup);
+    let local_impl_methods: BTreeMap<u64, Vec<u64>> = translated["trait_impls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|ti| ti["item_meta"]["is_local"].as_bool() == Some(true))
+        .filter_map(|ti| {
+            let methods = ti["methods"]
+                .as_array()?
+                .iter()
+                .filter_map(|m| m.pointer("/skip_binder/id").and_then(Value::as_u64))
+                .collect();
+            Some((ti["def_id"].as_u64()?, methods))
+        })
+        .collect();
+
+    let type_names = collect_item_names(translated).2;
+    let type_decls: BTreeMap<u64, &Value> = translated["type_decls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|td| Some((td["def_id"].as_u64()?, td)))
+        .collect();
+    let mut ty_dedup = BTreeMap::new();
+    collect_ty_dedup(llbc_json, &mut ty_dedup);
+    let mut vis_ty_dedup = BTreeSet::new();
+    let mut type_refs = BTreeSet::new();
 
     // Walk ONLY reachable call edges starting from `root_id` (ignoring uncalled siblings!).
     let mut visited = BTreeSet::new();
@@ -2665,7 +2789,6 @@ fn walk_llbc_reachable(
     let mut has_unsafe_sig = false;
     let mut has_unsafe_body = false;
     let mut has_dyn_dispatch = false;
-    let mut has_interior_mut = false;
     let mut unresolved_dispatch = false;
     let mut has_loops = false;
 
@@ -2693,6 +2816,17 @@ fn walk_llbc_reachable(
             }
         }
 
+        for part in [&fd["signature"], &fd["body"]] {
+            collect_llbc_refs(
+                part,
+                &ty_dedup,
+                &mut vis_ty_dedup,
+                &mut BTreeSet::new(),
+                &mut BTreeSet::new(),
+                &mut type_refs,
+            );
+        }
+
         let body = &fd["body"];
         let opacity = fd["item_meta"]["opacity"].as_str().unwrap_or("Transparent");
         let is_opaque = body.is_null()
@@ -2717,9 +2851,13 @@ fn walk_llbc_reachable(
             &mut has_loops,
             &mut has_unsafe_body,
             &mut has_dyn_dispatch,
-            &mut has_interior_mut,
             &mut unresolved_dispatch,
         );
+        let mut impls = BTreeSet::new();
+        collect_impl_refs(body, &trait_ref_dedup, &mut BTreeSet::new(), &mut impls);
+        for methods in impls.iter().filter_map(|i| local_impl_methods.get(i)) {
+            callees.extend(methods);
+        }
         for c in &callees {
             if !visited.contains(c) {
                 queue.push_back(*c);
@@ -2757,6 +2895,28 @@ fn walk_llbc_reachable(
         }
     }
 
+    // Interior mutability sits in the types: follow every local ADT the walked
+    // signatures and bodies mention down to the `std` cells and locks.
+    let mut has_interior_mut = false;
+    let mut pending: Vec<u64> = type_refs.iter().copied().collect();
+    while let Some(tid) = pending.pop() {
+        let decl = type_decls.get(&tid);
+        if let Some(td) = decl.filter(|td| td["item_meta"]["is_local"].as_bool() == Some(true)) {
+            let mut fields = BTreeSet::new();
+            collect_llbc_refs(
+                &td["kind"],
+                &ty_dedup,
+                &mut BTreeSet::new(),
+                &mut BTreeSet::new(),
+                &mut BTreeSet::new(),
+                &mut fields,
+            );
+            pending.extend(fields.into_iter().filter(|f| type_refs.insert(*f)));
+        } else if type_names.get(&tid).is_some_and(|n| is_interior_mutable_std_type(n)) {
+            has_interior_mut = true;
+        }
+    }
+
     // A target-rooted Pass B slice follows outgoing edges only, so it cannot
     // establish complete crate-level fan-in for nonrecursive helpers.
     LlbcWalkResult {
@@ -2778,6 +2938,83 @@ fn walk_llbc_reachable(
         fan_in_obs: Obs::Incomplete {
             reason: IncompleteReason::TargetSliceOnly,
         },
+        externally_reachable: decls
+            .get(&root_id)
+            .is_none_or(|fd| is_externally_reachable(fd)),
+    }
+}
+
+fn is_interior_mutable_std_type(name: &str) -> bool {
+    let from_std = ["core::", "std::", "alloc::"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix));
+    let last = name.rsplit("::").next().unwrap_or(name);
+    from_std
+        && (last.starts_with("Atomic")
+            || matches!(
+                last,
+                "Cell"
+                    | "RefCell"
+                    | "UnsafeCell"
+                    | "OnceCell"
+                    | "LazyCell"
+                    | "Mutex"
+                    | "RwLock"
+                    | "Once"
+                    | "OnceLock"
+                    | "LazyLock"
+            ))
+}
+
+/// Trait references are deduplicated separately from types; theirs are the
+/// values carrying a `trait_decl_ref`.
+fn collect_trait_ref_dedup<'a>(val: &'a Value, out: &mut BTreeMap<u64, &'a Value>) {
+    if let Some([id, value]) = val.get("Value").and_then(Value::as_array).map(Vec::as_slice) {
+        if let (Some(id), Some(_)) = (id.as_u64(), value.get("trait_decl_ref")) {
+            out.entry(id).or_insert(value);
+        }
+    }
+    match val {
+        Value::Object(map) => map.values().for_each(|v| collect_trait_ref_dedup(v, out)),
+        Value::Array(arr) => arr.iter().for_each(|v| collect_trait_ref_dedup(v, out)),
+        _ => {}
+    }
+}
+
+/// Ids of the trait impls a body refers to, directly or through a trait ref.
+fn collect_impl_refs<'a>(
+    val: &'a Value,
+    trait_refs: &BTreeMap<u64, &'a Value>,
+    expanded: &mut BTreeSet<u64>,
+    impls: &mut BTreeSet<u64>,
+) {
+    match val {
+        Value::Object(map) => {
+            if let Some(id) = val.pointer("/TraitImpl/id").and_then(Value::as_u64) {
+                impls.insert(id);
+            }
+            if let Some(refs) = map.get("trait_refs").and_then(Value::as_array) {
+                for reference in refs {
+                    let resolved = reference
+                        .pointer("/skip_binder/Deduplicated")
+                        .and_then(Value::as_u64)
+                        .filter(|id| expanded.insert(*id))
+                        .and_then(|id| trait_refs.get(&id));
+                    if let Some(resolved) = resolved {
+                        collect_impl_refs(resolved, trait_refs, expanded, impls);
+                    }
+                }
+            }
+            for child in map.values() {
+                collect_impl_refs(child, trait_refs, expanded, impls);
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                collect_impl_refs(child, trait_refs, expanded, impls);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2796,7 +3033,7 @@ fn run_pass_c_checks(
     base_envs: &[(&str, &str)],
     timeout_secs: u64,
     mut incomplete_reasons: Vec<IncompleteReason>,
-) -> (CheckEvidence, Option<u32>) {
+) -> (CheckEvidence, Option<MirCallers>) {
     let run_emit = |opt_level: &str, extra_name: &str| -> Result<()> {
         let mut args = vec![
             "rustc".to_string(),
@@ -2864,20 +3101,37 @@ fn run_pass_c_checks(
         .and_then(|p| read_bounded_file(&p, MAX_ARTIFACT_BYTES).ok())
         .and_then(|b| String::from_utf8(b).ok());
 
-    let (known_mir_and_attributed, matched_bodies, unique_mir_name, mir_fan_in, mir_closed) =
-        match mir_text {
-            Some(text) => {
-                let (counts, matches, unique_name, all_closed) =
-                    parse_mir_checks(&text, target_rel_path, target_exact, llbc_confirmed_target);
-                let fi = unique_name
-                    .as_deref()
-                    .filter(|_| all_closed)
-                    .map(|uname| count_mir_callers(&text, uname));
-                (counts, matches, unique_name, fi, all_closed)
-            }
-            None => (CheckKindCounts::default(), Vec::new(), None, None, false),
-        };
-    let mir_complete = matched_bodies.len() == 1 && mir_closed && !has_dyn_or_unresolved;
+    let (census, mir_fan_in) = match mir_text {
+        Some(text) => {
+            let census =
+                parse_mir_checks(&text, target_rel_path, target_exact, llbc_confirmed_target);
+            let fi = census
+                .unique_name()
+                .filter(|_| census.all_closed)
+                .map(|uname| MirCallers {
+                    direct: count_mir_callers(&text, uname),
+                    taken_as_value: mir_takes_as_value(&text, uname),
+                });
+            (census, fi)
+        }
+        None => (MirCensus::default(), None),
+    };
+    let unique_mir_name = census.unique_name().map(str::to_string);
+    let MirCensus {
+        counts: known_mir_and_attributed,
+        matched_bodies,
+        all_closed: mir_closed,
+        unanalyzed,
+    } = census;
+    let mir_complete = matched_bodies.len() == 1
+        && mir_closed
+        && unanalyzed.is_empty()
+        && !has_dyn_or_unresolved;
+    if !unanalyzed.is_empty() {
+        incomplete_reasons.push(IncompleteReason::UnanalyzedCallee {
+            callees: unanalyzed.into_iter().take(MAX_REPORTED_CALLEES).collect(),
+        });
+    }
     if matched_bodies.is_empty() {
         incomplete_reasons.push(IncompleteReason::MirSymbolNotFound);
     } else if matched_bodies.len() > 1 {
@@ -2979,6 +3233,19 @@ fn find_latest_artifact(debug_dir: &Path, marker: &str, ext: &str) -> Option<Pat
     matches.pop().map(|(_, p)| p)
 }
 
+/// The `core` failure entry points behind range slicing and length checks:
+/// `slice_*_fail` and `len_mismatch_fail`, mangled or not.
+fn calls_bounds_failure(text: &str) -> bool {
+    text.contains("len_mismatch_fail")
+        || text.match_indices("slice_").any(|(start, _)| {
+            let ident_len = text[start..]
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
+            text[start..start + ident_len].contains("_fail")
+        })
+}
+
 fn bump_kind_for_text(counts: &mut CheckKindCounts, text: &str) {
     let lower = text.to_ascii_lowercase();
     if lower.contains("unwrap_failed")
@@ -2992,9 +3259,7 @@ fn bump_kind_for_text(counts: &mut CheckKindCounts, text: &str) {
     } else if lower.contains("panic_bounds_check")
         || lower.contains("index out of bounds")
         || lower.contains("bounds_check")
-        || lower.contains("slice_start_index")
-        || lower.contains("slice_end_index")
-        || lower.contains("slice_index_order")
+        || calls_bounds_failure(&lower)
     {
         counts.bounds = counts.bounds.saturating_add(1);
     } else if lower.contains("divide by zero")
@@ -3087,7 +3352,8 @@ fn strip_generic_args(path: &str) -> String {
     out
 }
 
-fn extract_mir_callee(stripped_trimmed: &str) -> String {
+/// The callee of a MIR call terminator as written, generic arguments included.
+fn mir_callee_path(stripped_trimmed: &str) -> &str {
     let chars: Vec<(usize, char)> = stripped_trimmed.char_indices().collect();
 
     // Pass 1: split off `<destination> = ` only at balanced delimiter depth 0
@@ -3187,17 +3453,239 @@ fn extract_mir_callee(stripped_trimmed: &str) -> String {
     }
 
     let end = call_paren.unwrap_or(rhs.len());
-    strip_generic_args(rhs[..end].trim())
+    rhs[..end].trim()
+}
+
+/// Split `<Self as Trait>::method` into its three parts.
+fn split_qualified_call(path: &str) -> Option<(&str, &str, &str)> {
+    let inner = path.strip_prefix('<')?;
+    let bytes = inner.as_bytes();
+    let mut depth = 0usize;
+    let mut as_at = None;
+    for (i, b) in bytes.iter().enumerate() {
+        match b {
+            b'<' | b'(' | b'[' | b'{' => depth += 1,
+            b'>' if i > 0 && bytes[i - 1] == b'-' => {}
+            b'>' if depth == 0 => {
+                let as_at = as_at?;
+                let method = inner[i + 1..].strip_prefix("::")?;
+                return Some((&inner[..as_at], &inner[as_at + 4..i], method));
+            }
+            b'>' | b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b' ' if depth == 0 && inner[i..].starts_with(" as ") => as_at = Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+const PRIMITIVE_TYPE_WORDS: &[&str] = &[
+    "bool", "char", "str", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64",
+    "i128", "isize", "f32", "f64", "mut", "const",
+];
+
+/// `std` types whose destructors run no caller-supplied code of their own.
+const STD_TYPE_WORDS: &[&str] = &[
+    "std", "core", "alloc", "vec", "string", "boxed", "option", "result", "collections", "array",
+    "slice", "ops", "Vec", "String", "Box", "Option", "Result", "VecDeque", "HashMap", "HashSet",
+    "BTreeMap", "BTreeSet", "Rc", "Arc", "IntoIter", "Iter", "IterMut", "Range",
+    "RangeInclusive", "Global",
+];
+
+/// True when every identifier in the printed type is listed. A generic
+/// parameter, local type, closure or `dyn` object fails the test.
+fn type_words_within(ty: &str, lists: &[&[&str]]) -> bool {
+    let bytes = ty.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i < bytes.len() {
+        if !is_word(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_word(bytes[i]) {
+            i += 1;
+        }
+        let lifetime = start > 0 && bytes[start - 1] == b'\'';
+        let word = &ty[start..i];
+        if !lifetime
+            && !bytes[start].is_ascii_digit()
+            && !lists.iter().any(|list| list.contains(&word))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_primitive_type(ty: &str) -> bool {
+    type_words_within(ty, &[PRIMITIVE_TYPE_WORDS])
+}
+
+/// Std containers whose `Index` implementations fail only on a bad index.
+fn is_std_indexable(self_ty: &str) -> bool {
+    const HEADS: &[&str] = &["[", "str", "String", "Vec<", "std::vec::Vec<", "VecDeque<"];
+    let keyed = self_ty.starts_with("HashMap<") || self_ty.starts_with("BTreeMap<");
+    HEADS.iter().any(|head| self_ty.starts_with(head))
+        || (keyed && type_words_within(self_ty, &[PRIMITIVE_TYPE_WORDS, STD_TYPE_WORDS]))
+}
+
+/// Calls into `std` that cannot panic. The list is deliberately short: any call
+/// not on it leaves the census incomplete.
+fn is_panic_free_std_call(path: &str, callee: &str) -> bool {
+    if let Some((self_ty, trait_path, method)) = split_qualified_call(path) {
+        let trait_name = strip_generic_args(trait_path);
+        let trait_name = trait_name.rsplit("::").next().unwrap_or("");
+        let trait_args = trait_path.find('<').map_or("", |at| &trait_path[at..]);
+        return match (trait_name, method) {
+            ("Iterator", "next") | ("IntoIterator", "into_iter") => [
+                "Range<",
+                "RangeInclusive<",
+                "std::ops::Range<",
+                "std::ops::RangeInclusive<",
+                "std::slice::Iter<",
+                "std::slice::IterMut<",
+                "std::vec::IntoIter<",
+                "std::array::IntoIter<",
+                "Vec<",
+                "&Vec<",
+                "&mut Vec<",
+                "[",
+                "&[",
+                "&mut [",
+            ]
+            .iter()
+            .any(|head| self_ty.starts_with(head)),
+            ("Deref", "deref") | ("DerefMut", "deref_mut") => ["Vec<", "String", "Box<"]
+                .iter()
+                .any(|head| self_ty.starts_with(head)),
+            ("Ord", "cmp" | "min" | "max")
+            | ("PartialOrd", "partial_cmp" | "lt" | "le" | "gt" | "ge")
+            | ("PartialEq", "eq" | "ne")
+            | ("From", "from")
+            | ("Into", "into") => is_primitive_type(self_ty) && is_primitive_type(trait_args),
+            _ => false,
+        };
+    }
+    let (module, name) = callee.rsplit_once("::").unwrap_or(("", callee));
+    match module {
+        "core::num" => {
+            let total_arithmetic = ["wrapping_", "saturating_", "overflowing_"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+                && !name.contains("div")
+                && !name.contains("rem");
+            name.starts_with("checked_")
+                || total_arithmetic
+                || matches!(
+                    name,
+                    "count_ones"
+                        | "count_zeros"
+                        | "leading_zeros"
+                        | "trailing_zeros"
+                        | "rotate_left"
+                        | "rotate_right"
+                        | "swap_bytes"
+                        | "to_le_bytes"
+                        | "to_be_bytes"
+                        | "from_le_bytes"
+                        | "from_be_bytes"
+                        | "is_power_of_two"
+                        | "unsigned_abs"
+                        | "abs_diff"
+                )
+        }
+        "core::slice" => matches!(
+            name,
+            "len"
+                | "is_empty"
+                | "get"
+                | "get_mut"
+                | "first"
+                | "first_mut"
+                | "last"
+                | "last_mut"
+                | "iter"
+                | "iter_mut"
+                | "split_first"
+                | "split_last"
+        ),
+        "core::str" => matches!(name, "len" | "is_empty" | "as_bytes"),
+        "Vec" => matches!(
+            name,
+            "new" | "len" | "is_empty" | "pop" | "capacity" | "as_slice" | "as_mut_slice"
+        ),
+        "String" => matches!(name, "new" | "len" | "is_empty" | "as_str" | "as_bytes"),
+        "Option" => matches!(
+            name,
+            "is_some" | "is_none" | "as_ref" | "as_mut" | "take" | "copied" | "unwrap_or" | "ok_or"
+        ),
+        "Result" => matches!(
+            name,
+            "is_ok" | "is_err" | "ok" | "err" | "as_ref" | "as_mut" | "unwrap_or"
+        ),
+        "Box" => name == "new",
+        "std::cmp" => {
+            matches!(name, "min" | "max")
+                && path.find('<').is_some_and(|at| is_primitive_type(&path[at..]))
+        }
+        "std::mem" => matches!(name, "swap" | "replace"),
+        "std::hint" => name == "black_box",
+        // Building a format message runs no `Display` implementation.
+        "Arguments" => matches!(name, "new" | "new_const" | "from_str"),
+        "core::fmt::rt::Argument" => name.starts_with("new_"),
+        _ => false,
+    }
+}
+
+/// The printed type of a MIR place, from its projection annotation or the
+/// declaration of the local.
+fn mir_place_type<'a>(body: &'a MirBody<'_>, place: &'a str) -> Option<&'a str> {
+    if let Some((_, ty)) = place.rsplit_once(": ") {
+        return Some(ty.trim_end_matches(')'));
+    }
+    let declared = format!("{place}: ");
+    for (_, line) in &body.lines {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("let ") else {
+            continue;
+        };
+        let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+        if let Some(ty) = rest.strip_prefix(&declared) {
+            return Some(ty.trim_end_matches(';'));
+        }
+    }
+    // An argument: read its type up to the next top-level `,` or `)`.
+    let at = body
+        .header
+        .find(&format!("({declared}"))
+        .or_else(|| body.header.find(&format!(" {declared}")))?;
+    let ty = &body.header[at + 1 + declared.len()..];
+    let bytes = ty.as_bytes();
+    let mut depth = 0usize;
+    for (i, b) in bytes.iter().enumerate() {
+        match b {
+            b'<' | b'(' | b'[' | b'{' => depth += 1,
+            b'>' if i > 0 && bytes[i - 1] == b'-' => {}
+            b',' | b')' if depth == 0 => return Some(&ty[..i]),
+            b'>' | b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Classify a MIR terminator structurally by callee identity (excluding
 /// generic type arguments and string literals) before inspecting compiler
-/// assertion messages.
+/// assertion messages. Returns the callee or drop when the counts added here do
+/// not cover every way the terminator can panic.
 fn classify_mir_terminator_check(
+    body: &MirBody<'_>,
     stripped_trimmed: &str,
     orig_trimmed: &str,
     counts: &mut CheckKindCounts,
-) {
+) -> Option<String> {
     if stripped_trimmed.starts_with("assert(") {
         let lower = orig_trimmed.to_ascii_lowercase();
         if lower.contains("divide by zero")
@@ -3217,24 +3705,48 @@ fn classify_mir_terminator_check(
         } else {
             counts.explicit_panic = counts.explicit_panic.saturating_add(1);
         }
-        return;
+        return None;
     }
 
-    let is_call = stripped_trimmed.contains(") -> [")
-        || stripped_trimmed.contains(") -> !")
-        || stripped_trimmed.contains(") -> unwind");
-    if !is_call {
-        return;
+    if !is_mir_call(stripped_trimmed) {
+        return None;
     }
-    let callee = extract_mir_callee(stripped_trimmed);
+    if let Some(rest) = stripped_trimmed.strip_prefix("drop(") {
+        let place = rest.split(") -> ").next().unwrap_or(rest);
+        let ty = mir_place_type(body, place).unwrap_or(place);
+        let std_only = type_words_within(ty, &[PRIMITIVE_TYPE_WORDS, STD_TYPE_WORDS]);
+        return (!std_only).then(|| format!("drop of {ty}"));
+    }
+    let path = mir_callee_path(stripped_trimmed);
+    let callee = strip_generic_args(path);
+    let unanalyzed = || Some(path.to_string());
+    let from_std = callee.starts_with("core::")
+        || callee.starts_with("std::")
+        || !callee.contains("::");
+
+    if let Some((self_ty, trait_path, method)) = split_qualified_call(path) {
+        let trait_name = strip_generic_args(trait_path);
+        let trait_name = trait_name.rsplit("::").next().unwrap_or("");
+        if matches!(
+            (trait_name, method),
+            ("Index", "index") | ("IndexMut", "index_mut")
+        ) {
+            counts.bounds = counts.bounds.saturating_add(1);
+            return (!is_std_indexable(self_ty)).then(|| path.to_string());
+        }
+    }
 
     if callee.ends_with("::unwrap")
         || callee.ends_with("::unwrap_err")
         || callee.ends_with("::expect")
         || callee.ends_with("::expect_err")
-        || callee.ends_with("::unwrap_failed")
-        || callee.ends_with("::expect_failed")
     {
+        counts.unwrap_or_expect = counts.unwrap_or_expect.saturating_add(1);
+        let owner = callee.rsplit("::").nth(1);
+        if !matches!(owner, Some("Option" | "Result")) {
+            return unanalyzed();
+        }
+    } else if callee.ends_with("::unwrap_failed") || callee.ends_with("::expect_failed") {
         counts.unwrap_or_expect = counts.unwrap_or_expect.saturating_add(1);
     } else if callee == "panic_any"
         || callee.ends_with("::panic_any")
@@ -3249,11 +3761,10 @@ fn classify_mir_terminator_check(
         || callee.ends_with("::assert_failed")
     {
         counts.explicit_panic = counts.explicit_panic.saturating_add(1);
-    } else if callee.ends_with("::panic_bounds_check")
-        || callee.ends_with("::slice_start_index_len_fail")
-        || callee.ends_with("::slice_end_index_len_fail")
-        || callee.ends_with("::slice_index_order_fail")
-    {
+        if !from_std {
+            return unanalyzed();
+        }
+    } else if callee.ends_with("::panic_bounds_check") || calls_bounds_failure(&callee) {
         counts.bounds = counts.bounds.saturating_add(1);
     } else if callee.ends_with("::panic_const_div_by_zero")
         || callee.ends_with("::panic_const_rem_by_zero")
@@ -3273,57 +3784,123 @@ fn classify_mir_terminator_check(
         } else {
             counts.explicit_panic = counts.explicit_panic.saturating_add(1);
         }
+    } else if !is_panic_free_std_call(path, &callee) {
+        return unanalyzed();
+    }
+    None
+}
+
+/// One `fn` body of an emitted `.mir` file.
+struct MirBody<'a> {
+    /// Header text between `fn ` and the argument list.
+    name: String,
+    header: String,
+    /// Original and string-stripped text of each line after the header.
+    lines: Vec<(&'a str, String)>,
+    closed: bool,
+}
+
+impl MirBody<'_> {
+    fn base_name(&self) -> &str {
+        self.name.split('<').next().unwrap_or(&self.name).trim()
     }
 }
 
-fn scan_mir_bodies(
-    mir_text: &str,
-    target_rel_path: &str,
-    exact_qualified: bool,
-) -> (CheckKindCounts, Vec<String>, bool) {
-    let mut counts = CheckKindCounts::default();
-    let mut matched_bodies = Vec::new();
-    let mut in_fn = false;
-    let mut all_closed = true;
+fn split_mir_bodies(mir_text: &str) -> Vec<MirBody<'_>> {
+    let mut bodies: Vec<MirBody<'_>> = Vec::new();
     let mut brace_depth: i32 = 0;
-    let suffix = format!("::{target_rel_path}");
-
     for line in mir_text.lines() {
         let stripped = strip_mir_strings_and_comments(line);
-        let stripped_trimmed = stripped.trim_start();
-        let orig_trimmed = line.trim_start();
-        if !in_fn {
-            if let Some(rest) = stripped_trimmed.strip_prefix("fn ") {
-                let fn_name = rest.split('(').next().unwrap_or("").trim();
-                let base_name = fn_name.split('<').next().unwrap_or(fn_name).trim();
-                let hit = if exact_qualified {
-                    base_name == target_rel_path
-                } else {
-                    base_name == target_rel_path || base_name.ends_with(&suffix)
-                };
-                if hit {
-                    matched_bodies.push(fn_name.to_string());
-                    brace_depth = count_braces(&stripped);
-                    if brace_depth > 0 {
-                        in_fn = true;
-                    } else {
-                        all_closed = false;
-                    }
-                }
+        if brace_depth > 0 {
+            brace_depth += count_braces(&stripped);
+            if let Some(body) = bodies.last_mut() {
+                body.lines.push((line, stripped));
+                body.closed = brace_depth <= 0;
             }
+        } else if let Some(rest) = stripped.trim_start().strip_prefix("fn ") {
+            let name = rest.split('(').next().unwrap_or("").trim().to_string();
+            brace_depth = count_braces(&stripped);
+            bodies.push(MirBody {
+                name,
+                header: stripped,
+                lines: Vec::new(),
+                closed: false,
+            });
+        }
+    }
+    bodies
+}
+
+/// Panic sites of the bodies matching one target and of every local free
+/// function they reach.
+#[derive(Default)]
+struct MirCensus {
+    counts: CheckKindCounts,
+    matched_bodies: Vec<String>,
+    all_closed: bool,
+    /// Calls and drops whose panic sites are not in `counts`.
+    unanalyzed: BTreeSet<String>,
+}
+
+impl MirCensus {
+    fn unique_name(&self) -> Option<&str> {
+        match self.matched_bodies.as_slice() {
+            [name] => Some(name),
+            _ => None,
+        }
+    }
+}
+
+fn scan_mir_bodies(mir_text: &str, target_rel_path: &str, exact_qualified: bool) -> MirCensus {
+    let bodies = split_mir_bodies(mir_text);
+    let suffix = format!("::{target_rel_path}");
+    let mut census = MirCensus {
+        all_closed: true,
+        ..Default::default()
+    };
+    let mut queue = VecDeque::new();
+    // Free functions are the callees that the call text names unambiguously;
+    // method headers carry only a source span, so method calls stay unwalked.
+    let mut local_fns: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, body) in bodies.iter().enumerate() {
+        let base = body.base_name();
+        if !base.is_empty() && !base.contains('{') {
+            local_fns.insert(base, idx);
+        }
+        let hit = base == target_rel_path || (!exact_qualified && base.ends_with(&suffix));
+        if hit {
+            census.matched_bodies.push(body.name.clone());
+            queue.push_back(idx);
+        }
+    }
+
+    let mut visited = BTreeSet::new();
+    while let Some(idx) = queue.pop_front() {
+        if !visited.insert(idx) {
             continue;
         }
-        brace_depth += count_braces(&stripped);
-        classify_mir_terminator_check(stripped_trimmed, orig_trimmed, &mut counts);
-        if brace_depth <= 0 {
-            in_fn = false;
-            brace_depth = 0;
+        let body = &bodies[idx];
+        census.all_closed &= body.closed;
+        for (orig, stripped) in &body.lines {
+            let stripped_trimmed = stripped.trim_start();
+            let callee = strip_generic_args(mir_callee_path(stripped_trimmed));
+            if is_mir_call(stripped_trimmed) && stripped_trimmed.contains(" = ") {
+                if let Some(&local) = local_fns.get(callee.as_str()) {
+                    queue.push_back(local);
+                    continue;
+                }
+            }
+            if let Some(what) = classify_mir_terminator_check(
+                body,
+                stripped_trimmed,
+                orig.trim_start(),
+                &mut census.counts,
+            ) {
+                census.unanalyzed.insert(what);
+            }
         }
     }
-    if in_fn {
-        all_closed = false;
-    }
-    (counts, matched_bodies, all_closed)
+    census
 }
 
 fn parse_mir_checks(
@@ -3331,14 +3908,13 @@ fn parse_mir_checks(
     target_rel_path: &str,
     exact_qualified: bool,
     llbc_confirmed_target: bool,
-) -> (CheckKindCounts, Vec<String>, Option<String>, bool) {
-    let (mut counts, mut matched_bodies, mut all_closed) =
-        scan_mir_bodies(mir_text, target_rel_path, exact_qualified);
+) -> MirCensus {
+    let mut census = scan_mir_bodies(mir_text, target_rel_path, exact_qualified);
     // `rustc --emit=mir` uses `trimmed_def_paths`, dropping module prefixes on
     // free-function headers whose short name is unique in the crate. Only fall
     // back to that trimmed short name when Charon LLBC already confirmed the
     // canonical qualified target and no qualified free function shares the suffix.
-    if matched_bodies.is_empty()
+    if census.matched_bodies.is_empty()
         && exact_qualified
         && llbc_confirmed_target
         && target_rel_path.contains("::")
@@ -3359,26 +3935,27 @@ fn parse_mir_checks(
                 && base_name.ends_with(&qual_suffix)
         });
         if !short_fn.is_empty() && !has_qualified_free_fn {
-            (counts, matched_bodies, all_closed) = scan_mir_bodies(mir_text, short_fn, true);
+            census = scan_mir_bodies(mir_text, short_fn, true);
         }
     }
-    let unique_name = if matched_bodies.len() == 1 {
-        Some(matched_bodies[0].clone())
-    } else {
-        None
-    };
-    (counts, matched_bodies, unique_name, all_closed)
+    census
 }
 
 fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b':'
 }
 
+/// Call and drop terminators. A diverging call whose only successor is a
+/// cleanup block prints as `-> bbN`.
+fn is_mir_call(stripped_trimmed: &str) -> bool {
+    !stripped_trimmed.starts_with("switchInt(")
+        && [") -> [", ") -> bb", ") -> !", ") -> unwind"]
+            .iter()
+            .any(|end| stripped_trimmed.contains(end))
+}
+
 fn line_calls_mir_symbol(stripped_trimmed: &str, target_fn_name: &str) -> bool {
-    if !stripped_trimmed.contains(") -> [")
-        && !stripped_trimmed.contains(") -> !")
-        && !stripped_trimmed.contains(") -> unwind")
-    {
+    if !is_mir_call(stripped_trimmed) {
         return false;
     }
     let mut search = 0usize;
@@ -3394,6 +3971,32 @@ fn line_calls_mir_symbol(stripped_trimmed: &str, target_fn_name: &str) -> bool {
         search = start + 1;
     }
     false
+}
+
+/// Direct callers of one function found in the target's MIR.
+struct MirCallers {
+    direct: u32,
+    /// The function is also used as a value, so it has callers that `direct`
+    /// does not include.
+    taken_as_value: bool,
+}
+
+/// Whether `target_fn_name` appears as a function item rather than as a callee:
+/// `{name}` in a type or constant, `name as fn(..)`, or a static's `fn: name`.
+fn mir_takes_as_value(mir_text: &str, target_fn_name: &str) -> bool {
+    mir_text.lines().any(|line| {
+        let stripped = strip_mir_strings_and_comments(line);
+        stripped
+            .match_indices(target_fn_name)
+            .filter(|(at, _)| *at == 0 || !is_ident_char(stripped.as_bytes()[at - 1]))
+            .any(|(at, name)| {
+                let rest = &stripped[at + name.len()..];
+                rest.starts_with('}')
+                    || rest.starts_with(" as ")
+                    || (rest.starts_with("::<") && (rest.contains(">}") || rest.contains("> as ")))
+                    || stripped[..at].ends_with("(fn: ")
+            })
+    })
 }
 
 /// Count distinct non-self MIR `fn` bodies inside the same target `.mir` file
@@ -3516,7 +4119,8 @@ fn parse_llvm_checks(
             || trimmed.starts_with("invoke "))
             && (trimmed.contains("panic")
                 || trimmed.contains("unwrap_failed")
-                || trimmed.contains("expect_failed"));
+                || trimmed.contains("expect_failed")
+                || calls_bounds_failure(trimmed));
         if is_panic_call {
             if in_target {
                 bump_kind_for_text(&mut counts, trimmed);
@@ -3675,22 +4279,20 @@ fn countdown(_1: u32) -> u32 {
     }
 }
 "#;
-        let (mir_counts, matched, _, closed) = parse_mir_checks(mir, "countdown", true, true);
-        assert_eq!(matched.len(), 1);
-        assert!(closed);
-        assert_eq!(mir_counts.overflow, 1);
+        let exact = parse_mir_checks(mir, "countdown", true, true);
+        assert_eq!(exact.matched_bodies.len(), 1);
+        assert!(exact.all_closed);
+        assert_eq!(exact.counts.overflow, 1);
 
         // Trimmed rustc MIR headers match qualified targets only when LLBC confirmed the target.
-        let (trimmed_ok, trimmed_matches, trimmed_name, trimmed_closed) =
-            parse_mir_checks(mir, "sub::countdown", true, true);
-        assert_eq!(trimmed_matches.len(), 1);
-        assert!(trimmed_closed);
-        assert_eq!(trimmed_name.as_deref(), Some("countdown"));
-        assert_eq!(trimmed_ok.overflow, 1);
-        let (_, unconfirmed_matches, unconfirmed_name, _) =
-            parse_mir_checks(mir, "other::countdown", true, false);
-        assert!(unconfirmed_matches.is_empty());
-        assert!(unconfirmed_name.is_none());
+        let trimmed = parse_mir_checks(mir, "sub::countdown", true, true);
+        assert_eq!(trimmed.matched_bodies.len(), 1);
+        assert!(trimmed.all_closed);
+        assert_eq!(trimmed.unique_name(), Some("countdown"));
+        assert_eq!(trimmed.counts.overflow, 1);
+        let unconfirmed = parse_mir_checks(mir, "other::countdown", true, false);
+        assert!(unconfirmed.matched_bodies.is_empty());
+        assert!(unconfirmed.unique_name().is_none());
 
         // Quoted braces and call-like string literals MUST NOT close scopes or fabricate callers.
         let quoted_mir = r#"
@@ -3720,18 +4322,18 @@ fn real_caller(_1: Option<u32>) -> u32 {
     }
 }
 "#;
-        let (qc, qm, qn, qclosed) = parse_mir_checks(quoted_mir, "probe", true, true);
-        assert_eq!(qm.len(), 1);
-        assert!(qclosed);
-        assert_eq!(qn.as_deref(), Some("probe"));
-        assert_eq!(qc.unwrap_or_expect, 1);
+        let quoted = parse_mir_checks(quoted_mir, "probe", true, true);
+        assert_eq!(quoted.matched_bodies.len(), 1);
+        assert!(quoted.all_closed);
+        assert_eq!(quoted.unique_name(), Some("probe"));
+        assert_eq!(quoted.counts.unwrap_or_expect, 1);
         assert_eq!(count_mir_callers(quoted_mir, "probe"), 1);
 
         // Unclosed MIR body MUST report all_closed = false.
         let unclosed_mir = "fn trunc(_1: u32) -> u32 {\n    bb0: {\n        return;\n";
-        let (_, um, _, uclosed) = parse_mir_checks(unclosed_mir, "trunc", true, true);
-        assert_eq!(um.len(), 1);
-        assert!(!uclosed);
+        let unclosed = parse_mir_checks(unclosed_mir, "trunc", true, true);
+        assert_eq!(unclosed.matched_bodies.len(), 1);
+        assert!(!unclosed.all_closed);
 
         let ll = r#"
 define i32 @_RNvCsabc_4demo9countdown(i32 %x) {
@@ -3765,4 +4367,45 @@ start:
         assert!(!has_any_check(&surv));
         assert_eq!(unattr, 1);
     }
+
+    #[test]
+    fn call_shapes_that_are_not_direct_are_unresolved() {
+        for func in [
+            serde_json::json!({"Regular": {"kind": {"Trait": [{}, 0]}}}),
+            serde_json::json!({"Regular": {"kind": {"Fun": {"Unlisted": 1}}}}),
+            serde_json::json!({"Unlisted": 1}),
+            serde_json::json!("Unlisted"),
+        ] {
+            let body = serde_json::json!({"Call": {"call": {"func": func}}});
+            let (mut callees, mut unresolved) = (BTreeSet::new(), false);
+            walk_body_value(
+                &body,
+                &mut callees,
+                &mut false,
+                &mut false,
+                &mut false,
+                &mut unresolved,
+            );
+            assert!(unresolved, "{func}");
+            assert!(callees.is_empty(), "{func}");
+        }
+    }
+
+
+    #[test]
+    fn surviving_core_failure_entry_points_are_bounds_sites() {
+        let ll = r#"
+define void @_RNvCsabc_4demo3mid(i64 %a, i64 %b, i64 %n) {
+start:
+  call void @_RNvNtNtCsabc_4core5slice5index16slice_index_fail(i64 %a, i64 %b, i64 %n)
+  call void @_RNvNvNtCsabc_4core5slice20copy_from_slice_impl17len_mismatch_fail(i64 %a, i64 %b)
+  tail call void @_ZN4core3str16slice_error_fail17h0123456789abcdefE(i64 %a, i64 %b)
+  unreachable
+}
+"#;
+        let (surviving, _, state) = parse_llvm_checks(ll, "demo", "mid");
+        assert_eq!(state, LlvmSymbolState::Emitted);
+        assert_eq!(surviving.bounds, 3, "{surviving:?}");
+    }
+
 }

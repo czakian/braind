@@ -20,23 +20,25 @@ that the person asking understands what "forgotten" actually means here.
    the matched title/body and ask before calling `forget`, unless they've already been
    explicit enough that the match is beyond doubt.
 
-3. **Default to a tombstone.** Call `forget { id }` (or `filter` for a bulk sweep — use
-   this sparingly and only when the filter is narrow and reviewed). The default is soft:
-   the record is excluded from `think` immediately, but the row stays in Lance and the
-   journal for audit. This is almost always the right choice.
+3. **Default to a tombstone.** Call `forget { ref, reason }`, one record at a time. The
+   default is soft: the record leaves search immediately, but its history stays
+   readable in the chain for audit. This is almost always the right choice.
 
-4. **Reach for `hard: true` only when the row itself must not persist** — secrets that
+4. **Reach for `hard: true` only when the content itself must not persist** — secrets that
    leaked into a body, a record written to the wrong brain entirely, or an explicit user
-   request to actually delete. Even then, explain that the *journal entry* (with the
-   full prior record) remains as the audit trail — `hard` removes the live row, not the
-   history. If the user's intent is "I never want this discoverable again," `hard` still
-   isn't erasure from the journal; say so plainly rather than implying otherwise.
+   request to actually delete. It erases every version of the record and cannot be undone;
+   only a content-free marker with your reason remains, so keep the content out of the
+   reason. Say plainly that copies made earlier (exports, other records that quote it)
+   are not reached.
 
 5. **Don't forget load-bearing records reflexively.** If the record is the target of a
    live record's `links` edge or cited as evidence elsewhere, flag that to the user
    before tombstoning — forgetting it will leave a dangling edge to repair
    later, which is fine occasionally but worth surfacing, not doing silently at scale.
+   `think { ref, view: "backlinks" }` lists the records and ledger items that cite it
+   (in its brain and the attached ones; `brains` names others), and `forget` returns them
+   as `cited_by`.
 
-6. Report what was forgotten (id, title), whether it was soft or hard, and remind the
-   user that a soft forget is reversible via `relearn`/journal replay if they change
-   their mind — a hard forget is not.
+6. Report what was forgotten (ref, title) and whether it was soft or hard. A tombstoned
+   record cannot be revised; after a soft forget its content can still be read and
+   learned again, after a hard forget it cannot.

@@ -13,7 +13,7 @@ use std::time::Duration;
 use brain_core::{BrainName, NameSpec};
 use brain_embed::hash_embed::HashEmbedder;
 use brain_store::BraindHome;
-use braind::bus::{BusEvent, EventClass as BusClass, EventPreview};
+use braind::bus::{BusEvent, EventClass as BusClass, EventPreview, EventSource};
 use braind::config::Config;
 use braind::grpc::pb::{client_frame, server_frame};
 use braind::grpc::{
@@ -28,6 +28,13 @@ use tokio::sync::mpsc;
 
 const A: &str = "space/a";
 const B: &str = "space/b";
+
+const TOKEN: &str = "session-stream-token";
+
+/// One request carrying the daemon's bearer token.
+fn authed<T>(message: T) -> Request<T> {
+    braind::grpc::attach_bearer(Request::new(message), Some(TOKEN)).unwrap()
+}
 
 fn test_config(session_buffer_events: usize) -> Config {
     let mut config = Config::default();
@@ -55,6 +62,7 @@ fn open_state(home: &std::path::Path, session_buffer_events: usize) -> Arc<AppSt
 async fn serve(state: Arc<AppState>) -> (Client, std::net::SocketAddr) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    std::fs::write(state.home.token_path(), TOKEN).unwrap();
     tokio::spawn(async move {
         let _ = serve_with(state, listener, 512).await;
     });
@@ -113,9 +121,7 @@ async fn open_stream_first(
     let (tx, rx) = mpsc::channel::<ClientFrame>(32);
     tx.send(first).await.unwrap();
     let resp = client
-        .session(Request::new(tokio_stream::wrappers::ReceiverStream::new(
-            rx,
-        )))
+        .session(authed(tokio_stream::wrappers::ReceiverStream::new(rx)))
         .await?;
     Ok(Stream {
         tx,
@@ -170,9 +176,7 @@ async fn register_stream(
     let (tx, rx) = mpsc::channel::<ClientFrame>(32);
     tx.send(register(session, subs, cursor)).await.unwrap();
     let resp = client
-        .session(Request::new(tokio_stream::wrappers::ReceiverStream::new(
-            rx,
-        )))
+        .session(authed(tokio_stream::wrappers::ReceiverStream::new(rx)))
         .await
         .expect("session RPC opens");
     let mut st = Stream {
@@ -948,6 +952,31 @@ async fn expect_one_resync_then_events(
     }
 }
 
+/// The stream only points at a gap: acking past it refuses until an
+/// inbox pull has named the archived events, and then crosses them.
+async fn ack_once_a_pull_has_named(
+    state: &AppState,
+    st: &mut Stream,
+    session: &str,
+    ids: &[&str],
+    named: &str,
+) {
+    send(st, ack(ids)).await;
+    match next_frame(st).await {
+        server_frame::Frame::Error(e) => {
+            assert_eq!(e.code, WireFrameErrorCode::AckRefused as i32, "{e:?}");
+        }
+        other => panic!("expected ack-refused Error frame, got {other:?}"),
+    }
+    let notice = state
+        .inbox_page(session, 50)
+        .await
+        .expect_err("the pull carries the notice")
+        .to_string();
+    assert!(notice.contains(named), "names the archived ids: {notice}");
+    send(st, ack(ids)).await;
+}
+
 #[tokio::test]
 async fn fresh_subscriber_resyncs_once_over_archive_then_live_event_and_ack() {
     use brain_store::EventClass as StoreClass;
@@ -971,7 +1000,8 @@ async fn fresh_subscriber_resyncs_once_over_archive_then_live_event_and_ack() {
     let live = publish(&state, A, 307, StoreClass::Chat, "live").await;
     assert_eq!(next_event(&mut st).await.event_id, live);
     // And the whole delivered run acks across the archived prefix.
-    send(&st, ack(&[&ids[4], &ids[5], &live])).await;
+    let run = [ids[4].as_str(), &ids[5], &live];
+    ack_once_a_pull_has_named(&state, &mut st, "sess-fresh", &run, &ids[0]).await;
     assert_eq!(settled_position(&state, "sess-fresh", A, 7).await, 7);
     assert_quiet(&mut st, 300).await;
 }
@@ -1011,7 +1041,8 @@ async fn returning_subscriber_resyncs_once_over_archive_then_live_event_and_ack(
     expect_one_resync_then_events(&mut st, 3, &first[2], &[&later[2], &later[3]]).await;
     let live = publish(&state, A, 420, StoreClass::Chat, "live").await;
     assert_eq!(next_event(&mut st).await.event_id, live);
-    send(&st, ack(&[&later[2], &later[3], &live])).await;
+    let run = [later[2].as_str(), &later[3], &live];
+    ack_once_a_pull_has_named(&state, &mut st, "sess-back", &run, &first[2]).await;
     assert_eq!(settled_position(&state, "sess-back", A, 8).await, 8);
     assert_quiet(&mut st, 300).await;
 }
@@ -1078,18 +1109,14 @@ async fn resync_over_an_aged_archived_event_still_delivers_lower_live_rows() {
     create(&state, A).await;
     let low1 = publish(&state, A, 700, StoreClass::Chat, "live one").await;
     let low2 = publish(&state, A, 701, StoreClass::Chat, "live two").await;
-    // The late publish: inside the 90-day window at append (so it
-    // lands live), aged out by the sweep two days on.
+    // Admitted 89 days ago (the historical append form admits at
+    // the source time): inside the window at append, so it lands
+    // live, and aged out by the sweep two days on.
     let aged = {
         let b = state.brain(&BrainName::parse(A).unwrap()).await.unwrap();
         let mut ev = brain_store::NewEvent::new(eid(702), StoreClass::Chat, "late publish");
         ev.created_at = Some((chrono::Utc::now() - chrono::Duration::days(89)).to_rfc3339());
-        let id = b
-            .partition
-            .bus()
-            .append_with_caps(&ev, &state.config.bus.caps(), chrono::Utc::now())
-            .unwrap()
-            .event_id;
+        let id = b.partition.bus().append(&ev).unwrap().event_id;
         b.partition
             .bus()
             .archive_sweep(
@@ -1107,8 +1134,419 @@ async fn resync_over_an_aged_archived_event_still_delivers_lower_live_rows() {
     let live = publish(&state, A, 703, StoreClass::Chat, "live three").await;
     assert_eq!(next_event(&mut st).await.event_id, live);
     // The archived slot sits between low2 (seq 2) and live (seq 4):
-    // the notice covered it, so the ack crosses it.
-    send(&st, ack(&[&low1, &low2, &live])).await;
+    // once a pull has named it, the ack crosses it.
+    let run = [low1.as_str(), &low2, &live];
+    ack_once_a_pull_has_named(&state, &mut st, "sess-hole", &run, &aged).await;
     assert_eq!(settled_position(&state, "sess-hole", A, 4).await, 4);
     assert_quiet(&mut st, 300).await;
+}
+
+// ── the live tail reads only what is new ─────────────────────────────────
+
+/// Publish `count` blockers into `brain`, receive each on `st`.
+async fn deliver(
+    state: &AppState,
+    st: &mut Stream,
+    brain: &str,
+    first: u128,
+    count: u128,
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    for n in first..first + count {
+        let id = publish(state, brain, n, brain_store::EventClass::Blocker, "work").await;
+        assert_eq!(next_event(st).await.event_id, id);
+        ids.push(id);
+    }
+    ids
+}
+
+async fn ack_ids(st: &Stream, ids: &[String]) {
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    send(st, ack(&ids)).await;
+}
+
+#[tokio::test]
+async fn polls_after_delivery_and_ack_read_no_rows() {
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    let (mut client, _) = serve(state.clone()).await;
+    let (mut st, _) = register_stream(&mut client, "sess-scan", &[A], vec![]).await;
+    let ids = deliver(&state, &mut st, A, 11_000, 5).await;
+    ack_ids(&st, &ids).await;
+    assert_eq!(settled_position(&state, "sess-scan", A, 5).await, 5);
+    assert_quiet(&mut st, 400).await;
+
+    let before = state.bus_sessions().stats();
+    assert_quiet(&mut st, 600).await;
+    let after = state.bus_sessions().stats();
+    assert!(after.replays > before.replays, "the stream kept polling");
+    assert_eq!(
+        after.rows_read - before.rows_read,
+        0,
+        "delivered and acked events are not read again"
+    );
+}
+
+#[tokio::test]
+async fn idle_back_off_engages_after_a_delivery() {
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    let (mut client, _) = serve(state.clone()).await;
+    let (mut st, _) = register_stream(&mut client, "sess-idle", &[A], vec![]).await;
+    deliver(&state, &mut st, A, 12_000, 1).await;
+    assert_quiet(&mut st, 500).await;
+
+    let before = state.bus_sessions().stats().replays;
+    assert_quiet(&mut st, 2000).await;
+    let polls = state.bus_sessions().stats().replays - before;
+    // The 200 ms idle stride allows about ten polls in two seconds; the
+    // 50 ms active stride would make about forty.
+    assert!((1..=16).contains(&polls), "{polls} polls in 2 s of quiet");
+}
+
+#[tokio::test]
+async fn acked_events_are_not_reported_as_owed_after_archival() {
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    create(&state, B).await;
+    let (mut client, _) = serve(state.clone()).await;
+    let (mut st, _) = register_stream(&mut client, "sess-owed", &[A], vec![]).await;
+    let ids = deliver(&state, &mut st, A, 13_000, 3).await;
+    ack_ids(&st, &ids).await;
+    assert_eq!(settled_position(&state, "sess-owed", A, 3).await, 3);
+    assert_eq!(archive_all_but(&state, A, 1).await, 2);
+    assert_quiet(&mut st, 600).await;
+
+    // A changed subscription set replays from the checkpoint, not from
+    // the position the stream registered at.
+    send(
+        &st,
+        ClientFrame {
+            frame: Some(client_frame::Frame::Subscribe(SubscribeFrame {
+                prefixes: vec![B.to_string()],
+            })),
+        },
+    )
+    .await;
+    assert_quiet(&mut st, 600).await;
+}
+
+/// Events appended and archived between two polls are surfaced once, and
+/// the resync cursor stays one the stream honors while another source
+/// holds delivered, unacked events.
+#[tokio::test]
+async fn archival_between_polls_resyncs_once_and_the_tail_continues() {
+    use brain_store::EventClass as StoreClass;
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    create(&state, B).await;
+    let (mut client, _) = serve(state.clone()).await;
+    let (mut st, _) = register_stream(&mut client, "sess-gap", &[A, B], vec![]).await;
+    let acked = deliver(&state, &mut st, A, 14_000, 2).await;
+    ack_ids(&st, &acked).await;
+    assert_eq!(settled_position(&state, "sess-gap", A, 2).await, 2);
+    let held = deliver(&state, &mut st, B, 14_100, 1).await;
+    assert_quiet(&mut st, 300).await;
+
+    // No await that yields between the appends and the sweep: the pump
+    // (same single-threaded runtime) cannot poll in the middle.
+    let a = state.brain(&BrainName::parse(A).unwrap()).await.unwrap();
+    let mut later = Vec::new();
+    for n in 14_010..14_014u128 {
+        let ev = brain_store::NewEvent::new(eid(n), StoreClass::Chat, "burst");
+        a.partition
+            .bus()
+            .append_with_caps(&ev, &state.config.bus.caps(), chrono::Utc::now())
+            .unwrap();
+        later.push(eid(n));
+    }
+    let mut caps = state.config.bus.caps();
+    caps.live_max_events = 2;
+    a.partition
+        .bus()
+        .archive_sweep(chrono::Utc::now(), &caps)
+        .unwrap();
+
+    expect_one_resync_then_events(&mut st, 2, &later[0], &[&later[2], &later[3]]).await;
+    let b_live = publish(&state, B, 14_101, StoreClass::Blocker, "b after").await;
+    assert_eq!(next_event(&mut st).await.event_id, b_live);
+    ack_ids(&st, &held).await;
+    // The tail acks across the archived gap once a pull has named it.
+    let tail = [later[2].as_str(), &later[3]];
+    ack_once_a_pull_has_named(&state, &mut st, "sess-gap", &tail, &later[0]).await;
+    assert_eq!(settled_position(&state, "sess-gap", A, 6).await, 6);
+    assert_quiet(&mut st, 400).await;
+}
+
+/// Group work held by another member stays readable: once that
+/// member leaves and its assignment lease lapses, the open stream that
+/// already polled past the append is offered it.
+#[tokio::test]
+async fn group_work_reassigned_after_it_was_read_still_arrives() {
+    use brain_store::EventClass as StoreClass;
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    let group = "group:workers=space/a";
+    let (mut client, _) = serve(state.clone()).await;
+    let (mut st, _) = register_stream(&mut client, "sess-group", &[group], vec![]).await;
+    assert_quiet(&mut st, 200).await;
+
+    // Another member (it sorts first, so it is the pick) takes the work
+    // on a short lease before the next poll sees it.
+    let brain = state.brain(&BrainName::parse(A).unwrap()).await.unwrap();
+    let mut ev = brain_store::NewEvent::new(eid(15_000), StoreClass::Delegation, "one task");
+    ev.agent_id = Some("writer-agent".into());
+    brain
+        .partition
+        .bus()
+        .append_with_caps(&ev, &state.config.bus.caps(), chrono::Utc::now())
+        .unwrap();
+    let task = brain
+        .partition
+        .bus()
+        .sourced(&eid(15_000))
+        .unwrap()
+        .unwrap();
+    {
+        let now = chrono::Utc::now().timestamp();
+        let spec = braind::bus::parse_group_specs(&[group.to_string()]).unwrap();
+        let mut guard = state.groups.lock().unwrap();
+        let reg = guard.as_mut().unwrap();
+        reg.join("!holder", &spec[0], now + 600, &brain_store::Cursor::new())
+            .unwrap();
+        reg.claim_assignment("workers", &task, "!holder", now, now + 2)
+            .unwrap()
+            .expect("the holder takes the assignment");
+    }
+    assert_quiet(&mut st, 600).await;
+
+    state
+        .groups
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .disconnect("workers", "!holder");
+    assert_eq!(next_event(&mut st).await.event_id, eid(15_000));
+}
+
+/// One event can be queued as several deliveries (a group copy and a
+/// broadcast copy). Dropping both is one missed event in the gap note.
+#[test]
+fn gap_digest_counts_a_twice_dropped_event_once() {
+    let mut q = OutboundQueue::new(2);
+    let copy = |target: &str| {
+        let mut ev = bus_ev(&eid(1), BusClass::Chat);
+        ev.settlement_target = Some(target.to_string());
+        ev
+    };
+    assert_eq!(q.push_event(copy("group:g")), PushOutcome::Queued);
+    assert_eq!(q.push_event(copy("broadcast:a")), PushOutcome::Queued);
+    for n in [3, 4] {
+        assert_eq!(
+            q.push_event(bus_ev(&eid(n), BusClass::Chat)),
+            PushOutcome::Queued
+        );
+    }
+    let digest = std::iter::from_fn(|| q.pop_front())
+        .find_map(|item| match item {
+            QueuedFrame::Frame(ServerFrame {
+                frame: Some(server_frame::Frame::Digest(d)),
+            }) => Some(d),
+            _ => None,
+        })
+        .expect("a gap digest is queued");
+    assert_eq!(digest.oldest_unacked_event_ids, [eid(1)]);
+    assert_eq!(digest.counts.len(), 1, "{digest:?}");
+    assert_eq!(digest.counts[0].count, 1, "{digest:?}");
+    assert!(!digest.truncated);
+}
+
+// ── per-frame cost and retained delivery evidence ────────────────────────
+
+#[tokio::test]
+async fn replaying_a_backlog_writes_no_registry_row_per_frame() {
+    use brain_store::EventClass as StoreClass;
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    let mut ids = Vec::new();
+    for n in 0..60u128 {
+        ids.push(publish(&state, A, 16_000 + n, StoreClass::Blocker, "backlog").await);
+    }
+    let (mut client, _) = serve(state.clone()).await;
+    let (mut st, registered) = register_stream(&mut client, "sess-cost", &[A], vec![]).await;
+    let rows = || {
+        state
+            .registry
+            .presence_events(&registered.agent_id)
+            .unwrap()
+            .len()
+    };
+    let before = rows();
+    for want in &ids {
+        assert_eq!(&next_event(&mut st).await.event_id, want);
+    }
+    assert_quiet(&mut st, 300).await;
+    assert!(rows() - before <= 2, "{} rows written", rows() - before);
+    // Every written frame is sent evidence: the whole backlog acks.
+    ack_ids(&st, &ids).await;
+    assert_eq!(settled_position(&state, "sess-cost", A, 60).await, 60);
+}
+
+#[tokio::test]
+async fn marking_one_event_sent_copies_one_entry_and_scans_no_brain() {
+    use brain_store::EventClass as StoreClass;
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    state
+        .update_session("sess-mark", |s| s.subscriptions = vec![A.into()])
+        .unwrap();
+    let mut ids = Vec::new();
+    for n in 0..20u128 {
+        ids.push(publish(&state, A, 17_000 + n, StoreClass::Blocker, "work").await);
+    }
+    assert_eq!(state.inbox_page("sess-mark", 50).await.unwrap().len(), 20);
+
+    let before = state.bus_sessions().stats();
+    EventSource::mark_sent(&*state, "sess-mark", &ids[7..8])
+        .await
+        .unwrap();
+    let after = state.bus_sessions().stats();
+    assert_eq!(after.brain_scans - before.brain_scans, 0);
+    assert_eq!(after.entries_copied - before.entries_copied, 1);
+}
+
+#[tokio::test]
+async fn acked_deliveries_are_released_and_stay_retryable() {
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    let (mut client, _) = serve(state.clone()).await;
+    let (mut st, _) = register_stream(&mut client, "sess-prune", &[A], vec![]).await;
+    let mut all = Vec::new();
+    for round in 0..3u128 {
+        let ids = deliver(&state, &mut st, A, 18_000 + round * 10, 4).await;
+        assert_eq!(state.bus_sessions().delivered_len("sess-prune"), Some(4));
+        ack_ids(&st, &ids).await;
+        let want = 4 * (round as i64 + 1);
+        assert_eq!(settled_position(&state, "sess-prune", A, want).await, want);
+        for _ in 0..100 {
+            if state.bus_sessions().delivered_len("sess-prune") == Some(0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(state.bus_sessions().delivered_len("sess-prune"), Some(0));
+        all.extend(ids);
+    }
+    // A released delivery still answers a repeated ack and a read.
+    EventSource::ack(&*state, "sess-prune", &all[..2])
+        .await
+        .unwrap();
+    EventSource::mark_sent(&*state, "sess-prune", &all[..2])
+        .await
+        .unwrap();
+    state.read_ack("sess-prune", &all[..2]).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_broadcast_ack_keeps_the_delivery_its_group_still_needs() {
+    use brain_store::EventClass as StoreClass;
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    let (mut client, _) = serve(state.clone()).await;
+    let subs = [A, "group:workers=space/a"];
+    let (mut st, _) = register_stream(&mut client, "sess-both", &subs, vec![]).await;
+    let id = publish(&state, A, 19_000, StoreClass::Delegation, "both ways").await;
+    let copies = [next_event(&mut st).await, next_event(&mut st).await];
+    let group = copies
+        .iter()
+        .find(|c| c.settlement_target == "group:workers")
+        .expect("group copy");
+    let broadcast = copies
+        .iter()
+        .find(|c| c.settlement_target.starts_with("broadcast:"))
+        .expect("broadcast copy");
+    let targeted = |copy: &EventFrame| ClientFrame {
+        frame: Some(client_frame::Frame::Ack(AckFrame {
+            event_ids: vec![copy.event_id.clone()],
+            settlement_target: copy.settlement_target.clone(),
+            assignment_generation: copy.assignment_generation,
+        })),
+    };
+    send(&st, targeted(broadcast)).await;
+    assert_eq!(settled_position(&state, "sess-both", A, 1).await, 1);
+    assert_eq!(state.bus_sessions().delivered_len("sess-both"), Some(1));
+    send(&st, targeted(group)).await;
+    assert_quiet(&mut st, 400).await;
+    assert_eq!(state.bus_sessions().delivered_len("sess-both"), Some(0));
+    let canonical = state
+        .brain(&BrainName::parse(A).unwrap())
+        .await
+        .unwrap()
+        .partition
+        .bus()
+        .canonical_source()
+        .unwrap();
+    let checkpoint = state
+        .groups
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .checkpoint("workers")
+        .unwrap();
+    assert_eq!(checkpoint.position(&canonical), 1, "group settled {id}");
+}
+
+#[tokio::test]
+async fn ending_the_agent_drops_its_delivery_state() {
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    let (mut client, _) = serve(state.clone()).await;
+    let (mut st, registered) = register_stream(&mut client, "sess-gone", &[A], vec![]).await;
+    deliver(&state, &mut st, A, 20_000, 2).await;
+    assert_eq!(state.bus_sessions().delivered_len("sess-gone"), Some(2));
+    // The stream's pump exits before the end, so no poll races it.
+    drop(st);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(state.end_agent(&registered.agent_id).await.unwrap());
+    assert_eq!(state.bus_sessions().delivered_len("sess-gone"), None);
+}
+
+#[tokio::test]
+async fn expiry_releases_delivered_events() {
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path(), 16);
+    create(&state, A).await;
+    for session in ["sess-owes", "sess-clean"] {
+        state
+            .update_session(session, |s| s.subscriptions = vec![A.into()])
+            .unwrap();
+    }
+    let id = publish(&state, A, 21_000, brain_store::EventClass::Blocker, "work").await;
+    for session in ["sess-owes", "sess-clean"] {
+        assert_eq!(state.inbox_page(session, 10).await.unwrap().len(), 1);
+    }
+    EventSource::ack(&*state, "sess-clean", std::slice::from_ref(&id))
+        .await
+        .unwrap();
+
+    state.session_at("nobody", chrono::Utc::now() + chrono::Duration::hours(25));
+    // Fully settled: nothing left to hold. Owing: the event bodies go,
+    // and the sent evidence stays so the ack can still land.
+    assert_eq!(state.bus_sessions().delivered_len("sess-clean"), None);
+    assert_eq!(state.bus_sessions().delivered_len("sess-owes"), Some(0));
+    EventSource::ack(&*state, "sess-owes", std::slice::from_ref(&id))
+        .await
+        .unwrap();
 }

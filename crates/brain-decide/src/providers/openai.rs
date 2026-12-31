@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{json, Value};
 
 use crate::budget::{BudgetGuard, BudgetLimits, OwnedBudgetReservation};
@@ -23,18 +24,23 @@ use crate::types::{
 };
 use crate::DecisionProvider;
 
+/// Smallest output-token limit derived for a batch when none is configured.
 pub const DEFAULT_OPENAI_MAX_OUTPUT_TOKENS: u64 = 1024;
 
 #[derive(Debug, Clone)]
 pub struct OpenAiCompatConfig {
     pub profile_name: String,
     pub model: String,
+    /// API base (`http://host:port/v1`) or the full `/chat/completions` URL.
     pub base_url: String,
     pub api_key_file: Option<PathBuf>,
     pub api_key_env: Option<String>,
     pub supports_images: bool,
+    /// Request token logprobs and cap each answer's confidence by the
+    /// probability of the tokens spelling the number that decided it.
     pub use_logprobs: bool,
-    pub max_output_tokens: u64,
+    /// `max_tokens` sent with each request; `None` derives it from the batch.
+    pub max_output_tokens: Option<u64>,
     pub timeout: Duration,
     pub budget: BudgetLimits,
 }
@@ -49,7 +55,7 @@ impl Default for OpenAiCompatConfig {
             api_key_env: None,
             supports_images: false,
             use_logprobs: false,
-            max_output_tokens: DEFAULT_OPENAI_MAX_OUTPUT_TOKENS,
+            max_output_tokens: None,
             timeout: Duration::from_secs(60),
             budget: BudgetLimits::unbounded(),
         }
@@ -58,6 +64,7 @@ impl Default for OpenAiCompatConfig {
 
 pub struct OpenAiCompatProvider {
     cfg: OpenAiCompatConfig,
+    endpoint: String,
     client: reqwest::Client,
     budget: Arc<BudgetGuard>,
 }
@@ -78,10 +85,7 @@ impl OpenAiCompatProvider {
         Self::with_shared_budget(cfg, budget)
     }
 
-    pub fn with_shared_budget(
-        cfg: OpenAiCompatConfig,
-        budget: Arc<BudgetGuard>,
-    ) -> Result<Self> {
+    pub fn with_shared_budget(cfg: OpenAiCompatConfig, budget: Arc<BudgetGuard>) -> Result<Self> {
         if budget.limits() != cfg.budget {
             return Err(DecideError::Config(format!(
                 "provider {:?} budget limits ({:?}) do not match shared guard limits ({:?})",
@@ -95,8 +99,10 @@ impl OpenAiCompatProvider {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| DecideError::Config(format!("failed to build HTTP client: {e}")))?;
+        let endpoint = chat_completions_url(&cfg.base_url);
         Ok(Self {
             cfg,
+            endpoint,
             client,
             budget,
         })
@@ -136,7 +142,7 @@ impl OpenAiCompatProvider {
 
     fn prepare_local(&self, request: &DecisionRequest) -> Result<PreparedCompat> {
         request.validate()?;
-        let endpoint = format!("{}/chat/completions", self.cfg.base_url.trim_end_matches('/'));
+        let endpoint = self.endpoint.clone();
         validate_http_endpoint(&self.cfg.profile_name, &endpoint)?;
         let render_format = request.render_format.unwrap_or_default();
         let parts = render_blocks(&request.blocks, render_format);
@@ -167,7 +173,11 @@ impl OpenAiCompatProvider {
             )?;
         }
         let q_prompt = describe_questions(&request.questions);
-        let max_out = self.cfg.max_output_tokens.max(1);
+        let max_out = self
+            .cfg
+            .max_output_tokens
+            .unwrap_or_else(|| default_max_output_tokens(&request.questions))
+            .max(1);
         let est_tokens = estimate_request_tokens(
             &parts,
             q_prompt.len() + build_system_prompt().len() + 64,
@@ -255,10 +265,13 @@ impl OpenAiCompatProvider {
         }
 
         let started = Instant::now();
-        let resp = req_builder.send().await.map_err(|e| DecideError::ProviderWire {
-            provider: self.cfg.profile_name.clone(),
-            detail: sanitize_error_text(&e.without_url().to_string(), api_key.as_deref()),
-        })?;
+        let resp = req_builder
+            .send()
+            .await
+            .map_err(|e| DecideError::ProviderWire {
+                provider: self.cfg.profile_name.clone(),
+                detail: sanitize_error_text(&e.without_url().to_string(), api_key.as_deref()),
+            })?;
         let latency_ms = started.elapsed().as_millis() as u64;
         let status = resp.status();
         let bytes = resp.bytes().await.map_err(|e| DecideError::ProviderWire {
@@ -267,8 +280,7 @@ impl OpenAiCompatProvider {
         })?;
 
         if !status.is_success() {
-            let text =
-                sanitize_error_text(&String::from_utf8_lossy(&bytes), api_key.as_deref());
+            let text = sanitize_error_text(&String::from_utf8_lossy(&bytes), api_key.as_deref());
             if status.as_u16() == 402 || status.as_u16() == 429 {
                 return Err(DecideError::QuotaOrBilling {
                     provider: self.cfg.profile_name.clone(),
@@ -346,64 +358,37 @@ impl OpenAiCompatProvider {
             provider: self.cfg.profile_name.clone(),
             detail: "chat completion returned zero choices".into(),
         })?;
-        let content = first
-            .message
-            .content
-            .as_deref()
-            .ok_or_else(|| DecideError::ProviderWire {
-                provider: self.cfg.profile_name.clone(),
-                detail: "chat completion returned empty message content".into(),
-            })?;
-
-        let logprob_scale = first.logprobs.as_ref().and_then(|lp| {
-            if lp.content.is_empty() {
-                None
-            } else if lp.content.iter().all(|t| t.logprob.is_finite() && t.logprob <= 0.0) {
-                let mean_lp =
-                    lp.content.iter().map(|t| t.logprob).sum::<f64>() / (lp.content.len() as f64);
-                Some(mean_lp.exp().clamp(0.0, 1.0))
-            } else {
-                None
+        let content = first.message.content.as_deref();
+        let mut answers = decode_reply(
+            &self.cfg.profile_name,
+            &request.questions,
+            content,
+            api_key.as_deref(),
+        )
+        // A cut reply usually fails to parse; name the cause, not the symptom.
+        .map_err(|e| {
+            if first.finish_reason.as_deref() != Some("length") {
+                return e;
             }
-        });
-
-        let payload: Value =
-            serde_json::from_str(strip_code_fences(content)).map_err(|e| {
-                DecideError::ProviderWire {
-                    provider: self.cfg.profile_name.clone(),
-                    detail: format!(
-                        "model did not emit valid JSON: {}",
-                        sanitize_error_text(&e.to_string(), api_key.as_deref())
-                    ),
-                }
-            })?;
-        let root_obj = payload.as_object().ok_or_else(|| DecideError::ProviderWire {
-            provider: self.cfg.profile_name.clone(),
-            detail: "model output must be a JSON object".into(),
+            DecideError::ProviderWire {
+                provider: self.cfg.profile_name.clone(),
+                detail: format!(
+                    "reply truncated at the output-token limit (max_output_tokens = {max_out}, \
+                     finish_reason \"length\"); raise max_output_tokens for this profile or \
+                     send fewer questions"
+                ),
+            }
         })?;
-        let ans_map = match root_obj.get("answers") {
-            Some(Value::Object(map)) => map,
-            Some(_) => {
-                return Err(DecideError::ProviderWire {
-                    provider: self.cfg.profile_name.clone(),
-                    detail: "model output field `answers` must be a JSON object".into(),
-                });
-            }
-            None => root_obj,
-        };
 
-        let mut answers = BTreeMap::new();
-        for (qid, q) in &request.questions {
-            let entry = ans_map.get(qid).ok_or_else(|| DecideError::ProviderWire {
-                provider: self.cfg.profile_name.clone(),
-                detail: format!("model output missing answer for question {qid:?}"),
-            })?;
-            let converted =
-                decode_compat_answer(&self.cfg.profile_name, qid, q, entry, logprob_scale)?;
-            answers.insert(qid.clone(), converted);
-        }
-
-        let calibration = if logprob_scale.is_some() {
+        let tokens = first
+            .logprobs
+            .as_ref()
+            .zip(content)
+            .and_then(|(lp, content)| Some((ReplyTokens::align(content, &lp.content)?, content)));
+        let capped = tokens.is_some_and(|(t, content)| {
+            cap_confidence(&t, strip_code_fences(content), &mut answers)
+        });
+        let calibration = if capped {
             CalibrationKind::OpenAiLogprobs
         } else {
             CalibrationKind::OpenAiStructuredJson
@@ -423,6 +408,74 @@ impl OpenAiCompatProvider {
             },
         })
     }
+}
+
+/// The typed answers in a chat completion's message content.
+fn decode_reply(
+    provider: &str,
+    questions: &BTreeMap<String, DecisionQuestion>,
+    content: Option<&str>,
+    api_key: Option<&str>,
+) -> Result<BTreeMap<String, DecisionAnswer>> {
+    let wire = |detail: String| DecideError::ProviderWire {
+        provider: provider.into(),
+        detail,
+    };
+    let content =
+        content.ok_or_else(|| wire("chat completion returned empty message content".into()))?;
+    let payload: Value = serde_json::from_str(strip_code_fences(content)).map_err(|e| {
+        wire(format!(
+            "model did not emit valid JSON: {}",
+            sanitize_error_text(&e.to_string(), api_key)
+        ))
+    })?;
+    let root_obj = payload
+        .as_object()
+        .ok_or_else(|| wire("model output must be a JSON object".into()))?;
+    let ans_map = match root_obj.get("answers") {
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            return Err(wire(
+                "model output field `answers` must be a JSON object".into(),
+            ));
+        }
+        None => root_obj,
+    };
+
+    let mut answers = BTreeMap::new();
+    for (qid, q) in questions {
+        let entry = ans_map
+            .get(qid)
+            .ok_or_else(|| wire(format!("model output missing answer for question {qid:?}")))?;
+        answers.insert(qid.clone(), decode_compat_answer(provider, qid, q, entry)?);
+    }
+    Ok(answers)
+}
+
+/// Output-token limit for a batch: room for a pretty-printed answer object at
+/// the two bytes per token assumed for input estimates, and never below
+/// [`DEFAULT_OPENAI_MAX_OUTPUT_TOKENS`].
+fn default_max_output_tokens(questions: &BTreeMap<String, DecisionQuestion>) -> u64 {
+    let bytes: usize = questions
+        .iter()
+        .map(|(qid, q)| {
+            let entries: usize = match q {
+                DecisionQuestion::Boolean { .. } => 0,
+                DecisionQuestion::Choice { options, .. } => {
+                    options.keys().map(|key| key.len() + 24).sum()
+                }
+                DecisionQuestion::Rubric { levels, .. } => levels.len() * 24,
+            };
+            qid.len() + 48 + entries
+        })
+        .sum();
+    (bytes.div_ceil(2) as u64).max(DEFAULT_OPENAI_MAX_OUTPUT_TOKENS)
+}
+
+fn chat_completions_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    let base = trimmed.strip_suffix("/chat/completions").unwrap_or(trimmed);
+    format!("{base}/chat/completions")
 }
 
 fn expand_tilde(path: &Path) -> PathBuf {
@@ -446,6 +499,8 @@ struct ChatEnvelope {
 struct ChatChoice {
     message: ChatMessage,
     #[serde(default)]
+    finish_reason: Option<String>,
+    #[serde(default)]
     logprobs: Option<ChatLogprobs>,
 }
 
@@ -462,7 +517,112 @@ struct ChatLogprobs {
 
 #[derive(Debug, Deserialize)]
 struct TokenLogprob {
+    #[serde(default)]
+    token: String,
     logprob: f64,
+    /// UTF-8 bytes of the token, which may split a character.
+    #[serde(default)]
+    bytes: Option<Vec<u8>>,
+}
+
+/// Where each logprob token ends in the message content.
+struct ReplyTokens<'a> {
+    content: &'a str,
+    /// (end offset, logprob) in reply order.
+    spans: Vec<(usize, f64)>,
+}
+
+impl<'a> ReplyTokens<'a> {
+    /// `None` unless every logprob is usable and the tokens spell `content`,
+    /// possibly followed by end-of-sequence tokens.
+    fn align(content: &'a str, tokens: &[TokenLogprob]) -> Option<Self> {
+        let mut spelled = Vec::with_capacity(content.len());
+        let mut spans = Vec::with_capacity(tokens.len());
+        for t in tokens {
+            if !(t.logprob.is_finite() && t.logprob <= 0.0) {
+                return None;
+            }
+            spelled.extend_from_slice(t.bytes.as_deref().unwrap_or(t.token.as_bytes()));
+            spans.push((spelled.len(), t.logprob));
+        }
+        spelled
+            .starts_with(content.as_bytes())
+            .then_some(Self { content, spans })
+    }
+
+    /// Joint probability of the tokens overlapping `part`, a subslice of the
+    /// content.
+    fn probability(&self, part: &str) -> f64 {
+        let start = part.as_ptr() as usize - self.content.as_ptr() as usize;
+        let end = start + part.len();
+        let mut from = 0;
+        let mut logprob_sum = 0.0;
+        for &(to, logprob) in &self.spans {
+            if from < end && to > start {
+                logprob_sum += logprob;
+            }
+            from = to;
+        }
+        logprob_sum.exp()
+    }
+}
+
+fn raw_object(text: &str) -> Option<BTreeMap<String, &RawValue>> {
+    serde_json::from_str(text).ok()
+}
+
+/// The text, within the reply, of the number that decided `answer`.
+fn deciding_number<'a>(entry: &'a RawValue, answer: &DecisionAnswer) -> Option<&'a str> {
+    let option = |key: &str| {
+        let probabilities = raw_object(entry.get())?.get("probabilities")?.get();
+        Some(raw_object(probabilities)?.get(key)?.get())
+    };
+    match answer {
+        DecisionAnswer::Boolean { .. } => match raw_object(entry.get()) {
+            Some(fields) => Some(
+                fields
+                    .get("probability")
+                    .or_else(|| fields.get("noul"))?
+                    .get(),
+            ),
+            None => Some(entry.get()),
+        },
+        DecisionAnswer::Choice { selected, .. } => option(selected),
+        DecisionAnswer::Rubric { top_level, .. } => option(&top_level.to_string()),
+    }
+}
+
+/// Lower each confidence to the probability the model gave the tokens of its
+/// deciding number. Changes nothing and returns false if one cannot be found.
+fn cap_confidence(
+    tokens: &ReplyTokens<'_>,
+    reply: &str,
+    answers: &mut BTreeMap<String, DecisionAnswer>,
+) -> bool {
+    let caps = || -> Option<Vec<f64>> {
+        let root = raw_object(reply)?;
+        let entries = match root.get("answers") {
+            Some(raw) => raw_object(raw.get())?,
+            None => root,
+        };
+        answers
+            .iter()
+            .map(|(qid, answer)| {
+                let number = deciding_number(entries.get(qid)?, answer)?;
+                Some(tokens.probability(number))
+            })
+            .collect()
+    };
+    let Some(caps) = caps() else {
+        return false;
+    };
+    for (answer, cap) in answers.values_mut().zip(caps) {
+        let (DecisionAnswer::Boolean { confidence, .. }
+        | DecisionAnswer::Choice { confidence, .. }
+        | DecisionAnswer::Rubric { confidence, .. }) = answer;
+        *confidence = confidence.min(cap);
+    }
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -591,6 +751,10 @@ impl DecisionProvider for OpenAiCompatProvider {
         &self.cfg.model
     }
 
+    fn endpoint(&self) -> Option<&str> {
+        Some(&self.endpoint)
+    }
+
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             max_questions: MAX_QUESTIONS_PER_BATCH,
@@ -609,12 +773,19 @@ impl DecisionProvider for OpenAiCompatProvider {
         let prep = self.prepare_local(request)?;
         let reservation = self.budget.reserve_owned(prep.est_tokens)?;
         let req = request.clone();
-        Ok(crate::PreparedDecision::new(Some(reservation), move |res| {
-            Box::pin(async move {
-                self.execute_prepared(&req, prep, res.expect("openai_compat prepared reservation"))
+        Ok(crate::PreparedDecision::new(
+            Some(reservation),
+            move |res| {
+                Box::pin(async move {
+                    self.execute_prepared(
+                        &req,
+                        prep,
+                        res.expect("openai_compat prepared reservation"),
+                    )
                     .await
-            })
-        }))
+                })
+            },
+        ))
     }
 
     async fn decide(&self, request: &DecisionRequest) -> Result<DecisionResponse> {
@@ -624,19 +795,11 @@ impl DecisionProvider for OpenAiCompatProvider {
     }
 }
 
-fn adjust_conf(raw_conf: f64, logprob_scale: Option<f64>) -> f64 {
-    match logprob_scale {
-        Some(lp) => (0.7 * raw_conf + 0.3 * lp).clamp(0.0, 1.0),
-        None => raw_conf.clamp(0.0, 1.0),
-    }
-}
-
 fn decode_compat_answer(
     provider: &str,
     qid: &str,
     q: &DecisionQuestion,
     entry: &Value,
-    logprob_scale: Option<f64>,
 ) -> Result<DecisionAnswer> {
     match q {
         DecisionQuestion::Boolean { .. } => {
@@ -652,14 +815,16 @@ fn decode_compat_answer(
             if !p.is_finite() || !(0.0..=1.0).contains(&p) {
                 return Err(DecideError::ProviderWire {
                     provider: provider.into(),
-                    detail: format!("question {qid:?}: probability must be finite in [0, 1], got {p}"),
+                    detail: format!(
+                        "question {qid:?}: probability must be finite in [0, 1], got {p}"
+                    ),
                 });
             }
             let raw_conf = p.max(1.0 - p);
             Ok(DecisionAnswer::Boolean {
                 probability: p,
                 answer: p >= 0.5,
-                confidence: adjust_conf(raw_conf, logprob_scale),
+                confidence: raw_conf,
             })
         }
         DecisionQuestion::Choice { options, .. } => {
@@ -683,10 +848,12 @@ fn decode_compat_answer(
             let keys: Vec<String> = options.keys().cloned().collect();
             let mut weights = Vec::with_capacity(keys.len());
             for k in &keys {
-                let w = raw_probs[k].as_f64().ok_or_else(|| DecideError::ProviderWire {
-                    provider: provider.into(),
-                    detail: format!("question {qid:?}: probabilities[{k}] must be a number"),
-                })?;
+                let w = raw_probs[k]
+                    .as_f64()
+                    .ok_or_else(|| DecideError::ProviderWire {
+                        provider: provider.into(),
+                        detail: format!("question {qid:?}: probabilities[{k}] must be a number"),
+                    })?;
                 weights.push(w);
             }
             let norm = normalize_weights(provider, qid, &weights)?;
@@ -703,7 +870,7 @@ fn decode_compat_answer(
             Ok(DecisionAnswer::Choice {
                 selected,
                 probabilities: probs,
-                confidence: adjust_conf(p_max, logprob_scale),
+                confidence: p_max,
             })
         }
         DecisionQuestion::Rubric { levels, .. } => {
@@ -765,14 +932,16 @@ fn decode_compat_answer(
                 })
                 .sum();
             let max_sd = 0.5 * denom;
-            let spread_conf = (1.0 - (variance.sqrt() / max_sd)).clamp(0.0, 1.0).max(p_max);
+            let spread_conf = (1.0 - (variance.sqrt() / max_sd))
+                .clamp(0.0, 1.0)
+                .max(p_max);
             Ok(DecisionAnswer::Rubric {
                 expected_score: expected,
                 normalized_score: (expected / denom).clamp(0.0, 1.0),
                 top_level,
                 probabilities: probs,
                 legend,
-                confidence: adjust_conf(spread_conf, logprob_scale),
+                confidence: spread_conf,
             })
         }
     }

@@ -39,6 +39,9 @@ use crate::error::{Result, StoreError};
 use crate::partition::Partition;
 
 mod advance;
+mod retention;
+
+pub use retention::{is_retention_notice, RetentionHold, SweepReport};
 
 impl advance::Skips for Option<&BTreeSet<i64>> {
     fn contains_slot(&self, seq: i64) -> bool {
@@ -64,7 +67,9 @@ pub struct BusCaps {
     pub burst: u64,
     /// Live replay window, count half: the newest this many events.
     pub live_max_events: u64,
-    /// Live replay window, age half: events younger than this (days).
+    /// Live replay window, age half: events admitted to this log
+    /// within this many days (a late delivery's source `created_at`
+    /// does not age it).
     pub live_days: u64,
 }
 
@@ -342,6 +347,10 @@ pub struct ArchiveGap {
     pub floor_seq: i64,
     pub resume_seq: i64,
     pub eligible_archived: u64,
+    /// The seq of every eligible archived event, ascending.
+    pub eligible_seqs: Vec<i64>,
+    /// The ids of the oldest of them, at most the caller's cap: the
+    /// id of `eligible_seqs[i]` is `followable_ids[i]`.
     pub followable_ids: Vec<String>,
 }
 
@@ -1671,6 +1680,10 @@ struct GroupState {
     checkpoint: Cursor,
     members: BTreeMap<String, GroupMember>,
     outstanding: Option<GroupAssignment>,
+    /// The member whose assignment last lapsed or was released
+    /// unsettled; the pick starts after it. Volatile, like the
+    /// members it names.
+    passed_over: Option<String>,
     next_generation: u64,
     last_settled: Option<DeliveryIdentity>,
 }
@@ -1697,6 +1710,33 @@ impl GroupRegistry {
             .filter(|(_, m)| m.lease_until > now)
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    /// The one member an assignment is offered to at `now`: the first
+    /// live member by name after the one passed over, wrapping round.
+    /// A stuck or idle assignee so hands the group's work on, and gets
+    /// it back only when no other member is live or the next one
+    /// lapses too. An expired lease not yet freed already passes its
+    /// holder over.
+    fn pick(g: &GroupState, now: i64) -> Option<String> {
+        let passed_over = match &g.outstanding {
+            Some(a) if a.lease_until <= now => Some(&a.assignee),
+            _ => g.passed_over.as_ref(),
+        };
+        let live = Self::live_members(g, now);
+        let next = passed_over.and_then(|passed| live.iter().find(|id| *id > passed));
+        next.or_else(|| live.first()).cloned()
+    }
+
+    /// Free an outstanding assignment whose lease ran out at `now`,
+    /// passing its holder over.
+    fn free_expired(g: &mut GroupState, now: i64) -> Option<GroupAssignment> {
+        if !matches!(&g.outstanding, Some(a) if a.lease_until <= now) {
+            return None;
+        }
+        let freed = g.outstanding.take()?;
+        g.passed_over = Some(freed.assignee.clone());
+        Some(freed)
     }
 
     /// Join `member` to the group named by `spec` (A2/A11).
@@ -1757,6 +1797,7 @@ impl GroupRegistry {
                 checkpoint: checkpoint.clone(),
                 members,
                 outstanding: None,
+                passed_over: None,
                 next_generation: 0,
                 last_settled: None,
             },
@@ -1829,19 +1870,15 @@ impl GroupRegistry {
     /// assignment, never the settlement/checkpoint). Returns the
     /// freed assignments.
     pub fn expire(&mut self, now: i64) -> Vec<GroupAssignment> {
-        let mut freed = Vec::new();
-        for g in self.groups.values_mut() {
-            if let Some(a) = &g.outstanding {
-                if a.lease_until <= now {
-                    freed.push(g.outstanding.take().expect("checked above"));
-                }
-            }
-        }
-        freed
+        self.groups
+            .values_mut()
+            .filter_map(|g| Self::free_expired(g, now))
+            .collect()
     }
 
     /// Release the current assignment (assignee only, current
-    /// generation only); settlement is untouched.
+    /// generation only), passing the releaser over; settlement is
+    /// untouched.
     pub fn release(&mut self, group: &str, member: &str, generation: u64) -> Result<()> {
         let g = self
             .groups
@@ -1850,6 +1887,7 @@ impl GroupRegistry {
         match &g.outstanding {
             Some(a) if a.assignee == member && a.identity.generation == Some(generation) => {
                 g.outstanding = None;
+                g.passed_over = Some(member.to_string());
                 Ok(())
             }
             Some(a) => Err(StoreError::StaleGeneration {
@@ -1867,8 +1905,9 @@ impl GroupRegistry {
     /// iff no live outstanding assignment exists for this
     /// (group, canonical source, incarnation), the event is not
     /// already settled, and `candidate` is the deterministic single
-    /// pick (lexicographically first live member). Exactly one of
-    /// any set of racing candidates wins; the rest get `Ok(None)`.
+    /// pick: the first live member by name, or after a lapse the next
+    /// one after the member that lapsed. Exactly one of any set of
+    /// racing candidates wins; the rest get `Ok(None)`.
     /// A live outstanding assignment for a DIFFERENT source or
     /// incarnation does not block (the A10 key is per source).
     pub fn claim_assignment(
@@ -1884,9 +1923,7 @@ impl GroupRegistry {
             .get_mut(group)
             .ok_or_else(|| StoreError::AckRefused(format!("unknown group {group:?}")))?;
         // An expired lease frees the assignment slot (not settlement).
-        if matches!(&g.outstanding, Some(a) if a.lease_until <= now) {
-            g.outstanding = None;
-        }
+        Self::free_expired(g, now);
         if ev.event.seq >= 1
             && g.checkpoint.position(&ev.source) >= ev.event.seq
             && match g.checkpoint.incarnation(&ev.source) {
@@ -1908,8 +1945,7 @@ impl GroupRegistry {
             // out-of-order completion journal (plan A10 rationale).
             return Ok(None);
         }
-        let live = Self::live_members(g, now);
-        if live.first().map(String::as_str) != Some(candidate) {
+        if Self::pick(g, now).as_deref() != Some(candidate) {
             return Ok(None); // not the single pick, or no live members
         }
         g.next_generation += 1;
@@ -2173,6 +2209,7 @@ impl GroupRegistry {
                 checkpoint: snap.checkpoint,
                 members: BTreeMap::new(),
                 outstanding: None,
+                passed_over: None,
                 next_generation: snap.next_generation,
                 last_settled: snap.last_settled,
             },
@@ -2218,6 +2255,64 @@ impl GroupRegistry {
         true
     }
 
+    /// Advance `group`'s position for `source` to `floor` in log
+    /// `incarnation`, across slots that will never be delivered. The
+    /// caller proves that every group-owed slot up to `floor` is
+    /// archived and has been named to a member. A position never moves
+    /// down.
+    pub fn cross_archived(
+        &mut self,
+        group: &str,
+        source: &BrainName,
+        incarnation: &str,
+        floor: i64,
+    ) {
+        let Some(g) = self.groups.get_mut(group) else {
+            return;
+        };
+        if floor > g.checkpoint.position(source) {
+            g.checkpoint = g
+                .checkpoint
+                .with_recovery_position(source, floor, incarnation);
+        }
+    }
+
+    /// Lower `group`'s position for `source` to `head` when it was
+    /// earned against this `incarnation` and is ahead of the head (the
+    /// log lost its tail): events appended at the reused seqs are owed
+    /// again. Returns the position it was lowered from.
+    pub fn clamp_to_head(
+        &mut self,
+        group: &str,
+        source: &BrainName,
+        incarnation: &str,
+        head: i64,
+    ) -> Option<i64> {
+        let g = self.groups.get_mut(group)?;
+        let from = g.checkpoint.position(source);
+        if g.checkpoint.incarnation(source) != Some(incarnation) || from <= head {
+            return None;
+        }
+        g.checkpoint = g
+            .checkpoint
+            .with_recovery_position(source, head, incarnation);
+        // Proof and assignments of lost slots name events that no
+        // longer exist.
+        if g.last_settled
+            .as_ref()
+            .is_some_and(|s| &s.source == source && s.seq > head)
+        {
+            g.last_settled = None;
+        }
+        if g.outstanding
+            .as_ref()
+            .is_some_and(|a| &a.identity.source == source && a.identity.seq > head)
+        {
+            g.outstanding = None;
+        }
+        Some(from)
+    }
+
     /// Clone only `group`'s entry into a standalone registry for
     /// single-group trial/rollback without copying unrelated groups.
     pub fn isolate_group(&self, group: &str) -> GroupRegistry {
@@ -2248,7 +2343,7 @@ impl GroupRegistry {
     /// no assignment is created, no generation is consumed, and
     /// nothing is settled. A live outstanding assignment for a
     /// DIFFERENT event does not hide this queued event from the
-    /// deterministic first live member: digest counts stay
+    /// deterministic pick: digest counts stay
     /// consistent (N pending before a claim, N after it) instead of
     /// dropping to 1 until the head settles.
     pub fn peek_deliverable(&self, group: &str, ev: &SourcedEvent, member: &str, now: i64) -> bool {
@@ -2270,9 +2365,9 @@ impl GroupRegistry {
                 return a.assignee == member;
             }
             // Live assignment for another event: this event is
-            // queued behind it; fall through to first-member peek.
+            // queued behind it; fall through to the pick.
         }
-        Self::live_members(g, now).first().map(String::as_str) == Some(member)
+        Self::pick(g, now).as_deref() == Some(member)
     }
 }
 
@@ -2864,17 +2959,16 @@ pub(crate) fn validate_emit(emit: &OutboxEmit) -> Result<String> {
             expected: "a non-empty event body",
         });
     }
-    // The publisher appends the ENCODED body (data footer included):
-    // refuse here, before any source state lands, what could never
-    // be appended there. `data` is bounded by construction at
-    // render/encode time (9605 turn-2), so this refuses exactly a
-    // BODY that alone busts the cap — unbounded caller metadata in
-    // `data` (a huge actor label, a wide topic list) can no longer
-    // refuse an otherwise valid source write.
-    let encoded_len = encode_outbox_body(&emit.body, &emit.data).len();
-    if encoded_len > EVENT_BODY_MAX {
+    // Refuse here, before any source state lands, what no configured
+    // cap could accept: a BODY that alone busts the ceiling. A cap
+    // below the ceiling may change after the row is queued, so the
+    // publisher fits it (`encode_outbox_body_within`). `data` is
+    // bounded by construction at render/encode time (9605 turn-2):
+    // unbounded caller metadata (a huge actor label, a wide topic
+    // list) never refuses an otherwise valid source write.
+    if emit.body.len() > EVENT_BODY_MAX {
         return Err(StoreError::EventBodyTooLarge {
-            bytes: encoded_len,
+            bytes: emit.body.len(),
             max: EVENT_BODY_MAX,
         });
     }
@@ -2906,7 +3000,7 @@ fn render_payload(emit: &OutboxEmit, item_id: Option<i64>) -> String {
         // Stored bounded, so the row the publisher drains can
         // always be appended (the identical bound re-applies in
         // `encode_outbox_body` for rows written before it existed).
-        "data": bound_outbox_data(&emit.body, &emit.data),
+        "data": bound_outbox_data(&emit.body, &emit.data, EVENT_BODY_MAX),
     })
     .to_string()
 }
@@ -2927,7 +3021,24 @@ pub const OUTBOX_DATA_MARKER: &str = "braind-outbox-data: ";
 /// JSON value. Deterministic in (body, data), so a re-drain after a
 /// crash re-appends the identical event and dedupes.
 pub fn encode_outbox_body(body: &str, data: &serde_json::Value) -> String {
-    let data = bound_outbox_data(body, data);
+    encode_outbox_body_within(body, data, EVENT_BODY_MAX)
+}
+
+/// [`encode_outbox_body`] fitted to `max` bytes: the publisher's
+/// configured [`BusCaps::max_body_bytes`], which may be lower than
+/// the ceiling the row was queued under. The data footer sheds to
+/// fit; a body that alone is over the limit is cut at a character
+/// boundary, so no queued row becomes undeliverable.
+pub fn encode_outbox_body_within(body: &str, data: &serde_json::Value, max: usize) -> String {
+    if body.len() > max {
+        let marker = if max >= 3 { "..." } else { "" };
+        let end = (0..=max - marker.len())
+            .rev()
+            .find(|i| body.is_char_boundary(*i))
+            .unwrap_or(0);
+        return format!("{}{marker}", &body[..end]);
+    }
+    let data = bound_outbox_data(body, data, max);
     if outbox_data_is_empty(&data) {
         body.to_string()
     } else {
@@ -2970,7 +3081,7 @@ const OUTBOX_REQUIRED_DATA_KEYS: &[&str] = &[
     "title",
 ];
 
-/// Bound `data` so the encoded target body fits [`EVENT_BODY_MAX`]
+/// Bound `data` so the encoded target body fits `max` bytes
 /// whenever `body` alone does (9605 turn-2): generated completion
 /// bodies must never depend on unbounded accepted source data (an
 /// unrestricted registration label in the actor stamp, a thousand
@@ -2981,12 +3092,12 @@ const OUTBOX_REQUIRED_DATA_KEYS: &[&str] = &[
 /// stays in `item_events`, reachable through `item_ref`), and an
 /// over-long title; then generic shrinking of every NON-required
 /// value; then, only if still oversized, every key outside the
-/// required reference/identity set; the last resort is no footer
-/// at all (the body itself already spells the refs).
-/// Deterministic in (body, data), so a healed or re-drained emit
-/// re-derives the identical row.
-fn bound_outbox_data(body: &str, data: &serde_json::Value) -> serde_json::Value {
-    if raw_encoded_len(body, data) <= EVENT_BODY_MAX {
+/// required reference/identity set, then the title and the actor;
+/// the last resort is no footer at all (the body itself already
+/// spells the refs). Deterministic in (body, data, max), so a
+/// healed or re-drained emit re-derives the identical row.
+fn bound_outbox_data(body: &str, data: &serde_json::Value, max: usize) -> serde_json::Value {
+    if raw_encoded_len(body, data) <= max {
         return data.clone();
     }
     let mut bounded = data.clone();
@@ -3000,7 +3111,7 @@ fn bound_outbox_data(body: &str, data: &serde_json::Value) -> serde_json::Value 
             obj.insert("title".into(), serde_json::json!(preview));
         }
     }
-    if raw_encoded_len(body, &bounded) <= EVENT_BODY_MAX {
+    if raw_encoded_len(body, &bounded) <= max {
         return bounded;
     }
     // Generic shrink reaches only optional metadata: required
@@ -3021,18 +3132,24 @@ fn bound_outbox_data(body: &str, data: &serde_json::Value) -> serde_json::Value 
         ),
         other => shrink_json(other),
     };
-    if raw_encoded_len(body, &bounded) <= EVENT_BODY_MAX {
+    if raw_encoded_len(body, &bounded) <= max {
         return bounded;
     }
     if let Some(obj) = bounded.as_object() {
-        let kept: serde_json::Map<String, serde_json::Value> = obj
+        let mut kept: serde_json::Map<String, serde_json::Value> = obj
             .iter()
             .filter(|(k, _)| OUTBOX_REQUIRED_DATA_KEYS.contains(&k.as_str()))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let kept = serde_json::Value::Object(kept);
-        if raw_encoded_len(body, &kept) <= EVENT_BODY_MAX {
-            return kept;
+        // The descriptive fields go before the references do.
+        for shed in [None, Some("title"), Some("actor")] {
+            if let Some(key) = shed {
+                kept.remove(key);
+            }
+            let candidate = serde_json::Value::Object(kept.clone());
+            if raw_encoded_len(body, &candidate) <= max {
+                return candidate;
+            }
         }
     }
     serde_json::json!({})
@@ -3245,17 +3362,30 @@ fn head_in(conn: &Connection) -> Result<i64> {
     )?)
 }
 
+/// A stretch of one log's archive proven to hold nothing a predicate
+/// accepts: every archived seq in `(after, through]`. Archived rows
+/// never change and `through` never passes a live row, so it stays
+/// true for that log lifetime as long as the predicate only narrows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClearArchive {
+    pub after: i64,
+    pub through: i64,
+}
+
+/// Archived rows the eligibility probe reads per statement.
+const PROBE_CHUNK: usize = 250;
+
 /// Does any archived event in `(pos, floor]` satisfy `pred`?
 /// The archived half of the pre-window question
 /// ([`Bus::page_after_matching`]): tags ride along, so the
 /// predicate sees exactly what a live delivery filter sees.
-/// Rows STREAM and the probe stops at the first match (b149
-/// turn-5 F6): the archived range — bodies included — is never
-/// materialized before the first predicate evaluation, so one
-/// subscription's probe cost stops growing with another brain's
-/// permanent archive the moment its answer exists. Proving
-/// "none" still scans the window — the archive is the only
-/// place that answer lives.
+/// Rows are read [`PROBE_CHUNK`] at a time with one tag lookup per
+/// chunk, and the probe stops at the first match (b149 turn-5 F6):
+/// the archived range — bodies included — is never materialized
+/// before the first predicate evaluation, and a row behind the match
+/// is never decoded. Proving "none" still reads the range — the
+/// archive is the only place that answer lives — which is why a
+/// caller remembers it ([`ClearArchive`]).
 fn archived_any_eligible(
     conn: &Connection,
     source: &BrainName,
@@ -3266,22 +3396,48 @@ fn archived_any_eligible(
 ) -> Result<bool> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {EVENT_COLS}, archived_at FROM bus_events_archive \
-         WHERE seq > ?1 AND seq <= ?2 ORDER BY seq ASC"
+         WHERE seq > ?1 AND seq <= ?2 ORDER BY seq ASC LIMIT {PROBE_CHUNK}"
     ))?;
-    let mut rows = stmt.query(params![pos, floor_seq])?;
-    while let Some(row) = rows.next()? {
-        let archived_at = Some(row.get::<_, String>(10)?);
-        let ev = row_to_event(row, archived_at)?;
-        let sourced = SourcedEvent {
-            source: source.clone(),
-            event: with_tags(conn, ev)?,
-            incarnation: incarnation.map(str::to_string),
-        };
-        if pred(&sourced) {
-            return Ok(true);
+    let mut after = pos;
+    loop {
+        let mut chunk = Vec::with_capacity(PROBE_CHUNK);
+        // A row that cannot be decoded refuses only if nothing
+        // before it matches.
+        let mut undecodable = None;
+        let mut rows = stmt.query(params![after, floor_seq])?;
+        while let Some(row) = rows.next()? {
+            let decoded = row
+                .get::<_, String>(10)
+                .and_then(|archived_at| row_to_event(row, Some(archived_at)));
+            match decoded {
+                Ok(ev) => chunk.push(ev),
+                Err(e) => {
+                    undecodable = Some(e);
+                    break;
+                }
+            }
+        }
+        drop(rows);
+        let read = chunk.len();
+        attach_tags(conn, &mut chunk)?;
+        for event in chunk {
+            after = event.seq;
+            let sourced = SourcedEvent {
+                source: source.clone(),
+                event,
+                incarnation: incarnation.map(str::to_string),
+            };
+            if pred(&sourced) {
+                return Ok(true);
+            }
+        }
+        if let Some(e) = undecodable {
+            return Err(e.into());
+        }
+        if read < PROBE_CHUNK {
+            return Ok(false);
         }
     }
-    Ok(false)
 }
 
 /// [`Bus::window_floor_seq`] against a caller-held
@@ -4080,12 +4236,17 @@ impl Bus<'_> {
         {
             let in_window = |since: DateTime<Utc>| -> Result<i64> {
                 Ok(tx.query_row(
-                    "SELECT (SELECT COUNT(*) FROM bus_events \
-                             WHERE COALESCE(admitted_at, created_at) > ?1 \
-                               AND COALESCE(admitted_at, created_at) <= ?2) \
-                          + (SELECT COUNT(*) FROM bus_events_archive \
-                             WHERE COALESCE(admitted_at, created_at) > ?1 \
-                               AND COALESCE(admitted_at, created_at) <= ?2)",
+                    &format!(
+                        "SELECT (SELECT COUNT(*) FROM bus_events \
+                                 WHERE COALESCE(admitted_at, created_at) > ?1 \
+                                   AND COALESCE(admitted_at, created_at) <= ?2 \
+                                   AND {NOT_A_NOTICE_SQL}) \
+                              + (SELECT COUNT(*) FROM bus_events_archive \
+                                 WHERE COALESCE(admitted_at, created_at) > ?1 \
+                                   AND COALESCE(admitted_at, created_at) <= ?2 \
+                                   AND {NOT_A_NOTICE_SQL})",
+                        NOT_A_NOTICE_SQL = retention::NOT_A_NOTICE_SQL
+                    ),
                     params![since.to_rfc3339(), window_anchor.to_rfc3339()],
                     |r| r.get(0),
                 )?)
@@ -4213,46 +4374,6 @@ impl Bus<'_> {
         Ok(n > 0)
     }
 
-    /// Move every event beyond the live window into
-    /// `bus_events_archive` (E4), in ONE transaction: rows older than
-    /// `caps.live_days` at `now`, plus the count overflow beyond the
-    /// newest `caps.live_max_events`. `seq` and every column carry
-    /// over verbatim and `archived_at` stamps the move; tags and acks
-    /// are keyed by `event_id` in their own tables and are NOT
-    /// touched, so `space:events:<ulid>` keeps resolving live-then-
-    /// archive with its full identity. Nothing is ever deleted from
-    /// the archive here — that stays an explicit owner decision.
-    /// Returns how many rows moved.
-    pub fn archive_sweep(&self, now: DateTime<Utc>, caps: &BusCaps) -> Result<usize> {
-        self.p.check_writable()?;
-        let cutoff = (now - chrono::Duration::days(caps.live_days as i64)).to_rfc3339();
-        let mut conn = self.p.conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let moved = tx.execute(
-            "INSERT INTO bus_events_archive \
-             (seq, event_id, source_event_id, class, agent_id, recipient_agent_id, \
-              item_id, reply_to, body, created_at, archived_at, admitted_at) \
-             SELECT seq, event_id, source_event_id, class, agent_id, recipient_agent_id, \
-                    item_id, reply_to, body, created_at, ?2, admitted_at \
-             FROM bus_events \
-             WHERE created_at < ?1 \
-                OR seq IN (SELECT seq FROM bus_events ORDER BY seq DESC \
-                           LIMIT -1 OFFSET ?3)",
-            params![cutoff, now.to_rfc3339(), caps.live_max_events as i64],
-        )?;
-        if moved > 0 {
-            // Every archived id leaves the live table exactly once; an
-            // id already archived by an earlier sweep is not live.
-            tx.execute(
-                "DELETE FROM bus_events \
-                 WHERE event_id IN (SELECT event_id FROM bus_events_archive)",
-                [],
-            )?;
-        }
-        tx.commit()?;
-        Ok(moved)
-    }
-
     /// This partition's canonical source name (§2): the authoritative
     /// local name under its manifest origin — the spelling
     /// [`SourcedEvent::source`] and [`Cursor`] positions use. Fails
@@ -4309,7 +4430,9 @@ impl Bus<'_> {
     /// (no binding — a v1 blob names no log) spends as zero too,
     /// against EVERY incarnation, until an ack re-earns it; a
     /// bound match and an in-memory asserted position spend as
-    /// recorded. Pure read — the caller's checkpoint bytes are
+    /// recorded, but never past the head: a position ahead of it
+    /// (the log lost its tail) spends as the head, so replay resumes
+    /// with the first event the surviving log appends. Pure read — the caller's checkpoint bytes are
     /// never rewritten here.
     /// The spendable position with the receipt keys a legacy
     /// position may prove continuity under: a proven position
@@ -4322,6 +4445,7 @@ impl Bus<'_> {
     ) -> Result<(BrainName, i64)> {
         let source = self.canonical_source()?;
         let recorded = cursor.position(&source);
+        let head = self.head_seq()?;
         let pos = if cursor.legacy.contains(&source) {
             if self.legacy_continuity_proven(recorded, agents)? {
                 recorded
@@ -4334,7 +4458,7 @@ impl Bus<'_> {
                 _ => recorded,
             }
         };
-        Ok((source, pos))
+        Ok((source, pos.min(head)))
     }
 
     /// The position of `cursor` that may be SPENT against this
@@ -4399,11 +4523,16 @@ impl Bus<'_> {
             Some(_) => {
                 next.pos.remove(&source);
                 next.legacy_proof.remove(&source);
-                next.inc.insert(source, current);
+                next.inc.insert(source.clone(), current);
             }
             None => {
-                next.inc.insert(source, current);
+                next.inc.insert(source.clone(), current);
             }
+        }
+        // A position past the head replays from the head.
+        let head = self.head_seq()?;
+        if let Some(pos) = next.pos.get_mut(&source) {
+            *pos = (*pos).min(head);
         }
         Ok(next)
     }
@@ -4432,7 +4561,7 @@ impl Bus<'_> {
     /// the floor replays normally (its next event is the first one
     /// the archive does not hold past it).
     pub fn page_after(&self, cursor: &Cursor, limit: usize) -> Result<Vec<SourcedEvent>> {
-        self.page_after_filtered(cursor, limit, None, &[])
+        self.page_after_filtered(cursor, limit, None, &[], &mut None)
     }
 
     /// [`Bus::page_after`] with the session's receipt keys: a
@@ -4445,7 +4574,7 @@ impl Bus<'_> {
         limit: usize,
         agents: &[String],
     ) -> Result<Vec<SourcedEvent>> {
-        self.page_after_filtered(cursor, limit, None, agents)
+        self.page_after_filtered(cursor, limit, None, agents, &mut None)
     }
 
     /// [`Bus::page_after`] for a subscriber that only ever
@@ -4466,19 +4595,24 @@ impl Bus<'_> {
         limit: usize,
         eligible: &dyn Fn(&SourcedEvent) -> bool,
     ) -> Result<Vec<SourcedEvent>> {
-        self.page_after_filtered(cursor, limit, Some(eligible), &[])
+        self.page_after_filtered(cursor, limit, Some(eligible), &[], &mut None)
     }
 
     /// [`Bus::page_after_matching`] with the session's receipt
-    /// keys (see [`Bus::page_after_for`]).
+    /// keys (see [`Bus::page_after_for`]), reusing what an earlier
+    /// call proved: archived events in `clear` are not read again, and
+    /// a page records how far nothing archived is eligible. The caller
+    /// keeps `clear` only while this log lifetime lasts and
+    /// `eligible` accepts no archived event it rejected before.
     pub fn page_after_matching_for(
         &self,
         cursor: &Cursor,
         limit: usize,
         eligible: &dyn Fn(&SourcedEvent) -> bool,
         agents: &[String],
+        clear: &mut Option<ClearArchive>,
     ) -> Result<Vec<SourcedEvent>> {
-        self.page_after_filtered(cursor, limit, Some(eligible), agents)
+        self.page_after_filtered(cursor, limit, Some(eligible), agents, clear)
     }
 
     fn page_after_filtered(
@@ -4487,6 +4621,7 @@ impl Bus<'_> {
         limit: usize,
         eligible: Option<&dyn Fn(&SourcedEvent) -> bool>,
         agents: &[String],
+        clear: &mut Option<ClearArchive>,
     ) -> Result<Vec<SourcedEvent>> {
         // The spendable position (675e): one bound to a dead
         // incarnation spends as zero here too, so the archived
@@ -4528,14 +4663,33 @@ impl Bus<'_> {
         if pos < floor_seq {
             let blocked = match eligible {
                 None => true,
-                Some(pred) => archived_any_eligible(
-                    &tx,
-                    &source,
-                    incarnation.as_deref(),
-                    pos,
-                    floor_seq,
-                    pred,
-                )?,
+                Some(pred) => {
+                    let known = clear.filter(|c| c.after <= pos && pos <= c.through);
+                    let from = known.map_or(pos, |c| c.through);
+                    let blocked = archived_any_eligible(
+                        &tx,
+                        &source,
+                        incarnation.as_deref(),
+                        from,
+                        floor_seq,
+                        pred,
+                    )?;
+                    if !blocked {
+                        // Never past a live row: a later sweep may
+                        // archive it.
+                        let live: Option<i64> = tx.query_row(
+                            "SELECT MIN(seq) FROM bus_events WHERE seq > ?1",
+                            params![pos],
+                            |r| r.get(0),
+                        )?;
+                        let through = live.map_or(floor_seq, |seq| floor_seq.min(seq - 1));
+                        *clear = Some(ClearArchive {
+                            after: known.map_or(pos, |c| c.after),
+                            through: through.max(from),
+                        });
+                    }
+                    blocked
+                }
             };
             if blocked {
                 return Err(StoreError::ResyncRequired {
@@ -4546,7 +4700,9 @@ impl Bus<'_> {
                 });
             }
         }
-        if pos >= head_in(&tx)? {
+        // `pos` never exceeds the head here: a recorded position past
+        // it was refused above.
+        if pos == head_in(&tx)? {
             return Ok(Vec::new());
         }
         Ok(after_in(&tx, pos, limit)?
@@ -4673,7 +4829,7 @@ impl Bus<'_> {
             }
         }
         attach_tags(&tx, &mut archived_events)?;
-        let mut eligible_archived = 0u64;
+        let mut eligible_seqs = Vec::new();
         let mut followable_ids = Vec::new();
         for ev in archived_events {
             let sourced = SourcedEvent {
@@ -4682,13 +4838,13 @@ impl Bus<'_> {
                 incarnation: Some(incarnation.clone()),
             };
             if eligible(&sourced) {
-                eligible_archived += 1;
+                eligible_seqs.push(sourced.event.seq);
                 if followable_ids.len() < id_cap {
                     followable_ids.push(sourced.event.event_id);
                 }
             }
         }
-        if eligible_archived == 0 {
+        if eligible_seqs.is_empty() {
             return Ok(None);
         }
         // Resume just below the oldest LIVE row under the floor: an
@@ -4708,7 +4864,8 @@ impl Bus<'_> {
             from_seq: pos,
             floor_seq,
             resume_seq,
-            eligible_archived,
+            eligible_archived: eligible_seqs.len() as u64,
+            eligible_seqs,
             followable_ids,
         }))
     }
@@ -5101,6 +5258,25 @@ impl Bus<'_> {
         })?;
         let states: Vec<String> = rows.collect::<rusqlite::Result<_>>()?;
         states.iter().map(|s| AckState::parse(s)).collect()
+    }
+
+    /// Which of `event_ids` `agent_id` has a `read` row for: one query
+    /// however many ids are asked about.
+    pub fn read_among(&self, event_ids: &[&str], agent_id: &str) -> Result<BTreeSet<String>> {
+        if event_ids.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let ids: Vec<String> = event_ids.iter().map(|id| lookup_id(id)).collect();
+        let ids = serde_json::to_string(&ids).expect("a string list always serializes");
+        let conn = self.p.conn();
+        let mut stmt = conn.prepare(
+            "SELECT event_id FROM bus_acks WHERE agent_id = ?1 AND state = ?2 \
+             AND event_id IN (SELECT value FROM json_each(?3))",
+        )?;
+        let rows = stmt.query_map(params![agent_id, AckState::Read.as_str(), ids], |r| {
+            r.get::<_, String>(0)
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The pin row for `event_id`, if a pin ever landed. A row whose
@@ -5558,7 +5734,7 @@ mod tests {
         assert_eq!(a1.identity.generation, Some(1));
         assert_eq!(r.expire(10).len(), 1);
         let a2 = r
-            .claim_assignment("g", &e2, "alice", 10, 100)
+            .claim_assignment("g", &e2, "bob", 10, 100)
             .unwrap()
             .unwrap();
         // No proven skip: e1 is group-owed and unsettled — refuse.
@@ -5881,18 +6057,58 @@ mod tests {
         // Lease expiry frees assignment, not settlement.
         assert_eq!(r.expire(10).len(), 1);
         assert_eq!(r.checkpoint("g").unwrap().position(&n1_source()), 0);
-        // Reassignment can go to the previous holder, new generation.
-        let a2 = r
+        // Reassignment passes to the other member, new generation.
+        assert!(r
             .claim_assignment("g", &e1, "alice", 10, 100)
             .unwrap()
+            .is_none());
+        let a2 = r
+            .claim_assignment("g", &e1, "bob", 10, 100)
+            .unwrap()
             .unwrap();
-        assert_eq!(a2.assignee, "alice");
+        assert_eq!(a2.assignee, "bob");
         assert!(a2.identity.generation > a1.identity.generation);
-        r.settle_ack("g", &e1, &a2.identity, "alice", 10).unwrap();
+        r.settle_ack("g", &e1, &a2.identity, "bob", 10).unwrap();
+        // The member that lapsed does not get the next event back.
         assert!(r
             .claim_assignment("g", &e2, "alice", 10, 100)
             .unwrap()
+            .is_none());
+        assert!(r
+            .claim_assignment("g", &e2, "bob", 10, 100)
+            .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn n1_lapsed_and_released_assignments_rotate_over_live_members() {
+        let mut r = n1_registry();
+        let spec = n1_spec("g", &["space"], Durability::Durable);
+        r.join("carol", &spec, 1000, &Cursor::new()).unwrap();
+        let ev = n1_ev(1, E1);
+        let claim = |r: &mut GroupRegistry, who: &str, now: i64| {
+            r.claim_assignment("g", &ev, who, now, now + 10)
+                .unwrap()
+                .map(|a| a.identity.generation.unwrap())
+        };
+        assert_eq!(claim(&mut r, "alice", 0), Some(1));
+        // The claim itself frees the expired lease and passes over
+        // its holder; exactly one member is the pick.
+        assert!(r.peek_deliverable("g", &ev, "bob", 10));
+        assert!(!r.peek_deliverable("g", &ev, "alice", 10));
+        assert!(!r.peek_deliverable("g", &ev, "carol", 10));
+        assert_eq!(claim(&mut r, "alice", 10), None);
+        assert_eq!(claim(&mut r, "carol", 10), None);
+        assert_eq!(claim(&mut r, "bob", 10), Some(2));
+        assert_eq!(claim(&mut r, "carol", 20), Some(3));
+        // A release passes the event on the same way, wrapping round.
+        r.release("g", "carol", 3).unwrap();
+        assert_eq!(claim(&mut r, "bob", 20), None);
+        assert_eq!(claim(&mut r, "alice", 20), Some(4));
+        // The only live member keeps being offered its own lapse.
+        r.disconnect("g", "bob");
+        r.disconnect("g", "carol");
+        assert_eq!(claim(&mut r, "alice", 30), Some(5));
     }
 
     #[test]
@@ -5999,6 +6215,86 @@ mod tests {
             &caps,
         )
         .is_none());
+    }
+
+    // The sweep applies those helpers: an owed, unpassed event stays
+    // past the age half; the count half forces it out with one notice
+    // per checkpoint position, which spends no publisher budget.
+    #[test]
+    fn n1_sweep_holds_unpassed_events_and_notifies_an_overrun_once() {
+        let (_d, p) = partition();
+        let now = Utc::now();
+        let generous = BusCaps::default();
+        for i in 1..=3u128 {
+            let body = if i == 2 { "unowed" } else { "owed" };
+            let mut ev = NewEvent::new(e4_id(i), EventClass::Chat, body);
+            if i == 2 {
+                ev.recipient_agent_id = Some("someone-else".into());
+            }
+            p.bus().append_with_caps(&ev, &generous, now).unwrap();
+        }
+        let holds = [RetentionHold {
+            target: SettlementTarget::Broadcast {
+                owner: "agent-a".into(),
+            },
+            cursor: Cursor::new(),
+            agents: Vec::new(),
+            owes: Box::new(|ev: &SourcedEvent| {
+                !is_retention_notice(&ev.event) && ev.event.recipient_agent_id.is_none()
+            }),
+        }];
+        let later = now + chrono::Duration::days(91);
+        let report = p
+            .bus()
+            .archive_sweep_held(later, &generous, &holds)
+            .unwrap();
+        assert_eq!((report.moved, report.overruns.len()), (1, 0));
+        assert!(p
+            .bus()
+            .get(&e4_id(1))
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_none());
+        assert!(p
+            .bus()
+            .get(&e4_id(2))
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_some());
+
+        let tight = BusCaps {
+            live_max_events: 1,
+            ..generous
+        };
+        let report = p.bus().archive_sweep_held(later, &tight, &holds).unwrap();
+        assert_eq!(report.moved, 1);
+        assert_eq!(report.overruns.len(), 1);
+        assert_eq!(report.overruns[0].needed_seq, 1);
+        let notice = p.bus().after(3, 10).unwrap().remove(0);
+        assert!(is_retention_notice(&notice));
+        assert_eq!(notice.class, EventClass::Blocker);
+        assert_eq!(notice.recipient_agent_id.as_deref(), Some("agent-a"));
+        assert!(notice.body.contains("seq 1 of space"), "{}", notice.body);
+        assert!(notice.body.contains(&e4_id(1)), "{}", notice.body);
+
+        // The next forced event, from the same stuck checkpoint, adds
+        // no second notice.
+        let report = p.bus().archive_sweep_held(later, &tight, &holds).unwrap();
+        assert_eq!(report.moved, 1, "seq 3 makes way for the notice");
+        assert!(report.overruns.is_empty());
+        assert_eq!(p.bus().count().unwrap(), 1);
+
+        // The notice is not ingest traffic: three appends fit a burst
+        // of four beside it.
+        let burst = BusCaps {
+            burst: 4,
+            ..generous
+        };
+        p.bus()
+            .append_with_caps(&NewEvent::new(e4_id(4), EventClass::Chat, "m"), &burst, now)
+            .unwrap();
     }
 
     // A genuine braind home: its catalog carries the catalog
@@ -10339,6 +10635,23 @@ mod tests {
     // same admission minute; a duplicate retry of the first
     // consumes no budget; sweeping the first into the archive
     // hands no budget back; the second lands once the window slides.
+    // The age half of the live window runs on admission time: an
+    // event delivered late gets the full window from the moment it
+    // lands in this log, whatever its source timestamp says.
+    #[test]
+    fn archive_sweep_ages_by_admission_time_not_source_time() {
+        let (_d, p) = partition();
+        let now = e4_t0();
+        let caps = BusCaps::default();
+        let mut late = NewEvent::new(e4_id(43), EventClass::Completion, "delivered late");
+        late.created_at = Some((now - chrono::Duration::days(91)).to_rfc3339());
+        p.bus().append_with_caps(&late, &caps, now).unwrap();
+        assert_eq!(p.bus().archive_sweep(now, &caps).unwrap(), 0);
+        assert_eq!(p.bus().count().unwrap(), 1);
+        let later = now + chrono::Duration::days(91);
+        assert_eq!(p.bus().archive_sweep(later, &caps).unwrap(), 1);
+    }
+
     #[test]
     fn delayed_deliveries_consume_admission_budget() {
         let caps = BusCaps {
@@ -10375,7 +10688,8 @@ mod tests {
             live_days: 0,
             ..caps
         };
-        assert_eq!(p.bus().archive_sweep(now, &sweep_caps).unwrap(), 1);
+        let just_after = now + chrono::Duration::seconds(1);
+        assert_eq!(p.bus().archive_sweep(just_after, &sweep_caps).unwrap(), 1);
         let err = p.bus().append_with_caps(&second, &caps, now).unwrap_err();
         assert!(
             matches!(err, StoreError::BusRateLimited { .. }),
@@ -11235,6 +11549,41 @@ mod tests {
         assert!(p.bus().page_after(&at(10), 10).unwrap().is_empty());
     }
 
+    // A position past the head is a history discontinuity (the log
+    // lost its tail), not "caught up": it refuses, naming both, and
+    // the reconciled cursor replays from the surviving head, so an
+    // event at a reused seq is delivered.
+    #[test]
+    fn page_after_a_cursor_ahead_of_the_head_resyncs_to_the_head() {
+        let (_d, p) = partition();
+        let t0 = e4_t0();
+        let caps = BusCaps::default();
+        let append = |n: u128| {
+            p.bus()
+                .append_with_caps(&NewEvent::new(e4_id(n), EventClass::Chat, "m"), &caps, t0)
+                .unwrap()
+        };
+        for n in 1..=10u128 {
+            append(n);
+        }
+        let source = p.bus().canonical_source().unwrap();
+        let incarnation = p.bus().source_incarnation().unwrap();
+        let ahead = Cursor::new().with_recovery_position(&source, 20, &incarnation);
+        match p.bus().page_after(&ahead, 10).unwrap_err() {
+            StoreError::ResyncRequired {
+                your_seq, head_seq, ..
+            } => assert_eq!((your_seq, head_seq), (20, 10)),
+            other => panic!("expected ResyncRequired, got {other}"),
+        }
+        assert_eq!(p.bus().effective_position(&ahead, &[]).unwrap(), 10);
+        let recovered = p.bus().reconciled_cursor(&ahead).unwrap();
+        assert_eq!(recovered.position(&source), 10);
+        assert!(p.bus().page_after(&recovered, 10).unwrap().is_empty());
+        append(11);
+        let page = p.bus().page_after(&recovered, 10).unwrap();
+        assert_eq!(page.iter().map(|e| e.event.seq).collect::<Vec<_>>(), [11]);
+    }
+
     // valid_row_ref already accepts the frozen event spelling — pinned so
     // the E4 "check and extend only if it rejects" stays answered.
     #[test]
@@ -11684,6 +12033,134 @@ mod tests {
             matches!(err, StoreError::ResyncRequired { .. }),
             "first archived match resyncs without reading later rows, got {err}"
         );
+    }
+
+    /// A log of `n` events of which all but the newest are archived.
+    fn archived_log(n: u128, tagged: Option<u128>) -> (tempfile::TempDir, Partition) {
+        let (dir, p) = partition();
+        let caps = BusCaps {
+            burst: 1_000_000,
+            rate_per_min: 1_000_000,
+            ..BusCaps::default()
+        };
+        for i in 1..=n {
+            let mut ev = NewEvent::new(e4_id(i), EventClass::Chat, "m");
+            if tagged == Some(i) {
+                ev.tags = vec!["wanted/topic".into()];
+            }
+            p.bus().append_with_caps(&ev, &caps, e4_t0()).unwrap();
+        }
+        let keep_one = BusCaps {
+            live_max_events: 1,
+            ..caps
+        };
+        p.bus().archive_sweep(e4_t0(), &keep_one).unwrap();
+        (dir, p)
+    }
+
+    /// The SELECTs `probe` prepares on the partition's connection:
+    /// every query that is not reused is counted once per run.
+    fn selects(p: &Partition, probe: impl FnOnce()) -> usize {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = seen.clone();
+        p.conn()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if matches!(ctx.action, AuthAction::Select) {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        probe();
+        p.conn()
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .unwrap();
+        seen.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    // What one probe proved is not read again, and it stops short of
+    // a live row: archived later, that row is still examined.
+    #[test]
+    fn archived_probe_resumes_above_what_it_proved() {
+        let (_d, p) = archived_log(2 * PROBE_CHUNK as u128 + 100, None);
+        let head = p.bus().head_seq().unwrap();
+        let mut clear = None;
+        let probe = |clear: &mut Option<ClearArchive>| {
+            selects(&p, || {
+                p.bus()
+                    .page_after_matching_for(&Cursor::new(), 10, &|_| false, &[], clear)
+                    .unwrap();
+            })
+        };
+        let first = probe(&mut clear);
+        assert_eq!(
+            clear,
+            Some(ClearArchive {
+                after: 0,
+                through: head - 1
+            })
+        );
+        assert_eq!(probe(&mut clear), first - 3, "no chunk is read again");
+
+        let (_d, p) = partition();
+        let caps = BusCaps::default();
+        for i in 1..=3u128 {
+            let mut ev = NewEvent::new(e4_id(i), EventClass::Chat, "m");
+            if i == 1 {
+                ev.tags = vec!["wanted/topic".into()];
+            }
+            p.bus().append_with_caps(&ev, &caps, e4_t0()).unwrap();
+        }
+        archive(&p, &e4_id(2));
+        let spec = NameSpec::parse("wanted/").unwrap();
+        let wanted = |ev: &SourcedEvent| ev.matches(&spec);
+        let mut clear = None;
+        p.bus()
+            .page_after_matching_for(&Cursor::new(), 10, &wanted, &[], &mut clear)
+            .unwrap();
+        assert_eq!(clear.map(|c| c.through), Some(0), "seq 1 is live");
+        archive(&p, &e4_id(1));
+        let err = p
+            .bus()
+            .page_after_matching_for(&Cursor::new(), 10, &wanted, &[], &mut clear)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::ResyncRequired { .. }), "{err}");
+    }
+
+    // Proving that nothing archived is eligible reads the archive a
+    // chunk at a time, through one reused statement, with one tag
+    // lookup per chunk: the query count follows the chunks, not the
+    // rows.
+    #[test]
+    fn archived_probe_queries_follow_chunks_not_rows() {
+        let probe = |rows: u128| {
+            let (_d, p) = archived_log(rows + 1, None);
+            selects(&p, || {
+                let page = p
+                    .bus()
+                    .page_after_matching(&Cursor::new(), 10, &|_| false)
+                    .unwrap();
+                assert_eq!(page.len(), 1, "the live event pages");
+            })
+        };
+        let one_chunk = probe(100);
+        assert_eq!(probe(PROBE_CHUNK as u128), one_chunk);
+        // Three chunks cost two more tag lookups.
+        assert_eq!(probe(2 * PROBE_CHUNK as u128 + 100), one_chunk + 2);
+    }
+
+    // A match past the first chunk is found, with its tags.
+    #[test]
+    fn archived_probe_matches_a_tag_in_a_later_chunk() {
+        let deep = 2 * PROBE_CHUNK as u128 + 20;
+        let (_d, p) = archived_log(deep + 30, Some(deep));
+        let spec = NameSpec::parse("wanted/").unwrap();
+        let err = p
+            .bus()
+            .page_after_matching(&Cursor::new(), 10, &|ev| ev.matches(&spec))
+            .unwrap_err();
+        assert!(matches!(err, StoreError::ResyncRequired { .. }), "{err}");
     }
 
     // b149 turn-6 F1 + 675e turn-5 (items 25/20): a legacy v1

@@ -28,12 +28,15 @@ fn test_config() -> Config {
     config
 }
 
+const TOKEN: &str = "wake-n3-token";
+
 async fn daemon(home: &std::path::Path) -> (Arc<AppState>, std::net::SocketAddr) {
     let e = Arc::new(HashEmbedder::new(64));
     let state = AppState::open(BraindHome::new(home), test_config(), e.clone(), e).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let serve_state = state.clone();
+    std::fs::write(serve_state.home.token_path(), TOKEN).unwrap();
     tokio::spawn(async move {
         let _ = serve_with(serve_state, listener, 512).await;
     });
@@ -105,6 +108,8 @@ async fn eager_codex_wake_no_auto_ack_and_outcome_recorded() {
         .unwrap();
     let mut client =
         ShimClient::with_session_id(format!("http://{addr}"), labels(None), SID.into())
+            .with_token(Some(TOKEN.into()))
+            .unwrap()
             .with_wake_mode(WakeMode::On)
             .with_codex_program(prog);
     // Eager: no tool call yet
@@ -149,6 +154,54 @@ async fn eager_codex_wake_no_auto_ack_and_outcome_recorded() {
 }
 
 #[tokio::test]
+async fn failed_blocker_wake_is_retried_on_a_connected_stream() {
+    let home = tempfile::tempdir().unwrap();
+    let fake_dir = tempfile::tempdir().unwrap();
+    let (prog, log) = fake_codex(fake_dir.path());
+    // The first two calls fail; the script counts them in the log.
+    let mut script = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&prog)
+        .unwrap();
+    writeln!(script, "[ $(grep -c '^queue' {}) -gt 2 ]", log.display()).unwrap();
+    drop(script);
+    let (state, addr) = daemon(home.path()).await;
+    state
+        .create_brain(&BrainName::parse(A).unwrap(), "wake retry test")
+        .await
+        .unwrap();
+    let mut client =
+        ShimClient::with_session_id(format!("http://{addr}"), labels(None), SID.into())
+            .with_token(Some(TOKEN.into()))
+            .unwrap()
+            .with_wake_mode(WakeMode::On)
+            .with_codex_program(prog);
+    client.start_eager_wake().await.unwrap();
+    let reply = call(&mut client, 1, "attach", json!({"brains":[A]})).await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let eid = publish(&state, 9002, "retried blocker body").await;
+    let accepted = |state: &AppState| {
+        state
+            .wake_outcomes_for(SID)
+            .iter()
+            .any(|o| o.event_id == eid && o.outcome == braind::wake::WakeOutcomeKind::Accepted)
+    };
+    for _ in 0..400 {
+        if accepted(&state) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(accepted(&state), "{:?}", state.wake_outcomes_for(SID));
+    let failed = state
+        .wake_outcomes_for(SID)
+        .iter()
+        .filter(|o| o.outcome == braind::wake::WakeOutcomeKind::Failed)
+        .count();
+    assert_eq!(failed, 2);
+}
+
+#[tokio::test]
 async fn fenced_role_holder_gets_no_wake_but_gets_digest() {
     let home = tempfile::tempdir().unwrap();
     let fake_dir = tempfile::tempdir().unwrap();
@@ -163,6 +216,8 @@ async fn fenced_role_holder_gets_no_wake_but_gets_digest() {
         labels(Some("dev/reviewer")),
         SID.into(),
     )
+    .with_token(Some(TOKEN.into()))
+    .unwrap()
     .with_wake_mode(WakeMode::On)
     .with_codex_program(prog);
     client.start_eager_wake().await.unwrap();
@@ -218,6 +273,8 @@ async fn self_published_event_is_delivered_but_never_wakes_self() {
         .unwrap();
     let mut client =
         ShimClient::with_session_id(format!("http://{addr}"), labels(None), SID.into())
+            .with_token(Some(TOKEN.into()))
+            .unwrap()
             .with_wake_mode(WakeMode::On)
             .with_codex_program(prog);
     client.start_eager_wake().await.unwrap();

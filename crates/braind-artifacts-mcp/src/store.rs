@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     env,
-    fs::{self, File},
+    fs::{self, DirEntry, File},
     io::{Read, Write},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
@@ -275,58 +275,98 @@ impl Store {
         }
         Ok(meta)
     }
+    /// Removes expired artifacts, orphaned comment files and abandoned uploads.
+    /// A failure is logged and the pass carries on through the remaining files,
+    /// then returns an error.
     pub fn sweep(&self, now: u64) -> Result<usize> {
         let mut count = 0;
         let mut failed = false;
+        let mut report = |e: anyhow::Error| {
+            eprintln!("artifact removal failed: {e:#}");
+            failed = true;
+        };
         for entry in fs::read_dir(self.root.join("days"))? {
-            let dir = entry?;
-            if !dir.file_type()?.is_dir() {
-                continue;
-            }
-            let day = dir.file_name();
-            if chrono::NaiveDate::parse_from_str(&day.to_string_lossy(), "%Y-%m-%d").is_err() {
-                continue;
-            }
-            for entry in fs::read_dir(dir.path())? {
-                let file = entry?;
-                if !file.file_type()?.is_file() {
-                    continue;
-                }
-                let name = file.file_name();
-                let Some(name) = name.to_str() else { continue };
-                // The exclusive lock rules out a concurrent publisher.
-                if name.starts_with(".publishing-") {
-                    fs::remove_file(file.path())?;
-                    continue;
-                }
-                if let Some(id) = name.strip_prefix(".comments-") {
-                    let keep = Key::parse(id).is_ok_and(|k| {
-                        day == k.day.as_str() && !expired(k.created, now) && self.path(&k).is_file()
-                    });
-                    if !keep {
-                        fs::remove_file(file.path())?;
-                    }
-                    continue;
-                }
-                let Ok(key) = Key::parse(name) else { continue };
-                if day != key.day.as_str() || !expired(key.created, now) {
-                    continue;
-                }
-                match self.remove(&key, now, "expired") {
-                    Ok(_) => count += 1,
-                    Err(e) => {
-                        eprintln!("artifact removal failed: {e:#}");
-                        failed = true;
-                    }
-                }
-            }
-            if fs::read_dir(dir.path())?.next().is_none() {
-                fs::remove_dir(dir.path())?
+            if let Err(e) = entry
+                .map_err(Into::into)
+                .and_then(|dir| self.sweep_day(&dir, now, &mut count, &mut report))
+            {
+                report(e);
             }
         }
         if failed {
             bail!("one or more expired files could not be removed")
         }
         Ok(count)
+    }
+    fn sweep_day(
+        &self,
+        dir: &DirEntry,
+        now: u64,
+        count: &mut usize,
+        report: &mut impl FnMut(anyhow::Error),
+    ) -> Result<()> {
+        if !dir.file_type()?.is_dir() {
+            return Ok(());
+        }
+        let day = dir.file_name();
+        let day = day.to_string_lossy();
+        if chrono::NaiveDate::parse_from_str(&day, "%Y-%m-%d").is_err() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(dir.path())? {
+            match entry
+                .map_err(Into::into)
+                .and_then(|file| self.sweep_file(&day, &file, now))
+            {
+                Ok(expired) => *count += usize::from(expired),
+                Err(e) => report(e.context(format!("in {day}"))),
+            }
+        }
+        if fs::read_dir(dir.path())?.next().is_none() {
+            fs::remove_dir(dir.path())?
+        }
+        Ok(())
+    }
+    // True when an expired artifact was removed. Removing an artifact also
+    // removes its comments, so a listed file may already be gone.
+    fn sweep_file(&self, day: &str, file: &DirEntry, now: u64) -> Result<bool> {
+        match file.file_type() {
+            Ok(kind) if kind.is_file() => (),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => return Ok(false),
+        }
+        let name = file.file_name();
+        let Some(name) = name.to_str() else {
+            return Ok(false);
+        };
+        // The exclusive lock rules out a concurrent publisher.
+        if name.starts_with(".publishing-") {
+            discard(&file.path())?;
+            return Ok(false);
+        }
+        if let Some(id) = name.strip_prefix(".comments-") {
+            let keep = Key::parse(id).is_ok_and(|k| {
+                day == k.day.as_str() && !expired(k.created, now) && self.path(&k).is_file()
+            });
+            if !keep {
+                discard(&file.path())?;
+            }
+            return Ok(false);
+        }
+        let Ok(key) = Key::parse(name) else {
+            return Ok(false);
+        };
+        if day != key.day.as_str() || !expired(key.created, now) {
+            return Ok(false);
+        }
+        self.remove(&key, now, "expired")?;
+        Ok(true)
+    }
+}
+
+fn discard(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
     }
 }

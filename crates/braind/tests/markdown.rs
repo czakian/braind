@@ -464,3 +464,57 @@ async fn markdown_extract_cli_is_off_by_default_and_proposes_only() {
         .iter()
         .all(|c| c["needs_evidence"] == true && c["model"] == "local-heuristic"));
 }
+
+/// The import compares whole records: one whose body is larger than a
+/// follow's default budget round-trips as unchanged and updates like any
+/// other.
+#[tokio::test]
+async fn markdown_import_compares_the_whole_body_of_a_large_record() {
+    let home = tempfile::tempdir().unwrap();
+    let s = state(home.path());
+    call(
+        &s,
+        "attach",
+        json!({ "brains": ["big"], "create": true, "write": "big" }),
+    )
+    .await;
+    let body: String = (0..600)
+        .map(|i| format!("Line {i} records what the retention window keeps.\n\n"))
+        .collect();
+    call(
+        &s,
+        "learn",
+        json!({ "title": "retention log", "kind": "source", "body": body.trim_end() }),
+    )
+    .await;
+    let brain = s
+        .brain(&brain_core::BrainName::parse("big").unwrap())
+        .await
+        .unwrap();
+    let rows = brain.knowledge.scan_records().await.unwrap();
+    let records = braind::markdown::current_records("big", rows, &s.origin);
+    let texts = export_files(&records);
+
+    let mut caller = InProcess {
+        state: &s,
+        session: "md".into(),
+    };
+    let options = MarkdownImportOptions {
+        brain: "big".into(),
+        create: false,
+        description: None,
+        strict: false,
+    };
+    let rerun = import_markdown(&mut caller, &texts, &options)
+        .await
+        .unwrap();
+    assert_eq!(rerun[0].outcome, "unchanged", "{rerun:?}");
+    let edited = vec![(
+        texts[0].0.clone(),
+        texts[0].1.replace("Line 599 records", "Line 599 states"),
+    )];
+    let update = import_markdown(&mut caller, &edited, &options)
+        .await
+        .unwrap();
+    assert_eq!(update[0].outcome, "updated", "{update:?}");
+}

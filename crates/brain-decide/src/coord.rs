@@ -4,9 +4,12 @@
 //! `${XDG_STATE_HOME:-$HOME/.local/state}/braind-coord`, mode `0700`):
 //! - `coord.toml` — authoritative `max_concurrent_replays` across all homes
 //! - `replay-<slot>.lock` — permanent `flock` slot inodes (never unlinked)
+//! - `budget-<scope>.json` / `.lock` — usage ledgers for decision profiles with
+//!   finite [`crate::budget`] caps
 //!
-//! Live decision-model calls are NOT throttled here; upstream OpenAI/Gemini
-//! account spend and rate limits govern live API usage directly.
+//! Live decision-model calls are not throttled unless a profile configures a
+//! cap; upstream OpenAI/Gemini account spend and rate limits govern live API
+//! usage directly.
 
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -112,7 +115,7 @@ fn ensure_coord_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn open_lock_file(path: &Path) -> std::result::Result<File, String> {
+pub(crate) fn open_lock_file(path: &Path) -> std::result::Result<File, String> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]

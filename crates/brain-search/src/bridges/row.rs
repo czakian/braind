@@ -10,18 +10,13 @@ use brain_store::collections::{EVENTS, ITEMS};
 use brain_store::{SearchSpec, StateHit, StoreError};
 use serde_json::{json, Value};
 
-use crate::bridge::{Bridge, FollowOpts, Found, Space, ViewRunner};
+use crate::bridge::{Bridge, FollowOpts, Found, Space};
+use crate::bridges::budget::{bound_row, DEFAULT_FOLLOW_BUDGET};
 use crate::envelope::{Envelope, Follow, Lead, Payload, MAX_BACKLINKS};
 use crate::error::{invalid, not_found, Result};
 use crate::hash::content_hash;
 use crate::think::AttachedBrain;
 
-/// Projection pool size per partition: small — plans hold few items and
-/// knowledge should dominate a mixed page.
-const STATE_K: usize = 8;
-/// Under a `where`, rows are the only source: the text ranks the whole
-/// selection, up to the global pool.
-const WHERE_K: usize = 100;
 /// Largest selection pushed into the projection search as an `IN`
 /// prefilter; a larger one is ranked by a full scan of the projections,
 /// filtered to the selection — never cut to a subset before ranking.
@@ -29,19 +24,20 @@ pub const PREFILTER_MAX: usize = 1000;
 
 pub struct RowBridge;
 
-/// The best `WHERE_K` projections among `selected` rows, by distance: a
-/// selection up to `prefilter_max` is pushed into the search as an `IN`
-/// prefilter; a larger one is ranked by a full scan filtered to it — the
-/// same answer, never a subset cut before ranking.
+/// The best `k` projections among `selected` rows, by distance: a selection
+/// up to `prefilter_max` is pushed into the search as an `IN` prefilter; a
+/// larger one is ranked by a full scan filtered to it — the same answer,
+/// never a subset cut before ranking.
 pub(crate) async fn rank_within(
     knowledge: &brain_store::Knowledge,
     query_dense: &[f32],
     selected: &[String],
+    k: usize,
     prefilter_max: usize,
 ) -> Result<Vec<StateHit>> {
     if selected.len() <= prefilter_max {
         return Ok(knowledge
-            .search_state(query_dense, WHERE_K, Some(selected))
+            .search_state(query_dense, k, Some(selected))
             .await?);
     }
     let keep: std::collections::HashSet<&str> = selected.iter().map(String::as_str).collect();
@@ -51,7 +47,7 @@ pub(crate) async fn rank_within(
         .await?
         .into_iter()
         .filter(|h| keep.contains(h.row_ref.as_str()))
-        .take(WHERE_K)
+        .take(k)
         .collect())
 }
 
@@ -248,14 +244,15 @@ impl Bridge for RowBridge {
         if record_filters_active {
             return Ok(vec![]);
         }
-        // A `where` narrows the SQL side BEFORE it joins the pool: the
-        // projection search ranks only the selected rows (§8.3) — all of
-        // them, however many.
+        // Rows compete for the pool on the same terms as records, up to
+        // its size. A `where` narrows the SQL side BEFORE it joins the
+        // pool: the projection search ranks only the selected rows (§8.3)
+        // — all of them, however many.
         let hits = match &spec.rows {
             None => {
                 brain
                     .knowledge
-                    .search_state(query_dense, STATE_K, None)
+                    .search_state(query_dense, spec.k, None)
                     .await?
             }
             Some(q) => {
@@ -263,7 +260,14 @@ impl Bridge for RowBridge {
                     return Ok(vec![]);
                 };
                 let selected: Vec<String> = rows.into_iter().map(|m| m.row_ref).collect();
-                rank_within(brain.knowledge, query_dense, &selected, PREFILTER_MAX).await?
+                rank_within(
+                    brain.knowledge,
+                    query_dense,
+                    &selected,
+                    spec.k,
+                    PREFILTER_MAX,
+                )
+                .await?
             }
         };
         let mut out = Vec::new();
@@ -359,17 +363,18 @@ impl Bridge for RowBridge {
 
     async fn follow(
         &self,
-        brain: &AttachedBrain<'_>,
-        _views: &dyn ViewRunner,
+        space: &Space<'_>,
+        brain_idx: usize,
         pointer: &Pointer,
         view: Option<&str>,
-        _opts: &FollowOpts,
+        opts: &FollowOpts,
     ) -> Result<Value> {
+        let budget = opts.budget_tokens.unwrap_or(DEFAULT_FOLLOW_BUDGET).max(1);
         match view.unwrap_or(VIEWS[0]) {
             // The exact read, live: an item with deps + refs + events, or
             // a document.
-            "row" => live_row(brain, pointer)?
-                .map(|l| l.detail)
+            "row" => live_row(&space.stores[brain_idx], pointer)?
+                .map(|l| bound_row(l.detail, budget, opts.offset))
                 .ok_or_else(|| not_found(format!("no row {pointer}"))),
             other => Err(invalid(format!(
                 "unknown view {other:?} for a row pointer: expected row"

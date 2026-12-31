@@ -25,9 +25,12 @@
 //! outcome (a stream that broke after the call was sent, or the
 //! daemon's aborted-indeterminate refusal) under the SAME
 //! per-call ULID `request_id`, which the daemon's durable receipt
-//! makes exactly-once. A daemon never reached (connect refused
-//! before send) is never retried; a completed reply is never
-//! retried; a down daemon answers immediately rather than hanging.
+//! makes exactly-once. Once sent, the re-send also waits out refused
+//! reconnects, and a call still unresolved when the retry budget ends
+//! is reported as outcome unknown, naming its `request_id`. A daemon
+//! never reached (connect refused before any send) is never retried; a
+//! completed reply is never retried; a down daemon answers immediately
+//! rather than hanging.
 //! Messages are handled one at a time (unacked window = 1, like
 //! the bridge).
 //!
@@ -229,20 +232,44 @@ fn tool_result_with_digest(
     })
 }
 
-/// One failed verb attempt: the caller-facing message, and whether
-/// the outcome is INDETERMINATE (the call was sent but no complete
-/// reply came back — the only failures the receipt retry re-sends).
-struct AttemptFailure {
-    message: String,
-    indeterminate: bool,
+/// How one verb attempt failed, which is what the receipt retry turns on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failed {
+    /// Nothing left this process (no connection, unusable request).
+    Unsent,
+    /// The call may have reached the daemon and no complete reply came back.
+    Indeterminate,
+    /// The daemon answered with a refusal that re-sending cannot change.
+    Refused,
 }
 
-/// Bounded receipt retry (T2b): attempts per logical call, counting
-/// the first send. Backoff between attempts is linear in the
-/// attempt number — enough for a daemon mid-restart to come back,
-/// never a storm.
-const MAX_ATTEMPTS: u32 = 3;
+/// One failed verb attempt: the caller-facing message and its kind.
+struct AttemptFailure {
+    message: String,
+    kind: Failed,
+}
+
+/// Bounded receipt retry (T2b). Once an attempt may have reached the
+/// daemon, the call is re-sent under the same `request_id` — through
+/// refused reconnects too — until this budget is spent: long enough for
+/// a restarting daemon to load its models and bind again.
+const RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+/// Pause before the first re-send; it doubles up to the cap.
 const RETRY_BACKOFF_MS: u64 = 100;
+const RETRY_BACKOFF_MAX_MS: u64 = 1_000;
+
+/// True when the status is a failure to establish the connection, so the
+/// request never left this process.
+fn never_connected(status: &tonic::Status) -> bool {
+    let mut cur = std::error::Error::source(status);
+    while let Some(err) = cur {
+        if err.is::<tonic::ConnectError>() {
+            return true;
+        }
+        cur = err.source();
+    }
+    false
+}
 
 // ── T3c Session-stream client ────────────────────────────────────────────
 
@@ -862,6 +889,10 @@ fn committed_labels(ack: &Value) -> Option<ShimLabels> {
 pub struct ShimClient {
     addr: String,
     token: Option<String>,
+    /// Home whose token file is read on demand while `token` is unset:
+    /// a shim may start before the daemon has ever created it.
+    token_home: Option<std::path::PathBuf>,
+    retry_budget: std::time::Duration,
     session_id: String,
     labels: ShimLabels,
     client: Option<Client>,
@@ -968,6 +999,8 @@ impl ShimClient {
         ShimClient {
             addr,
             token: None,
+            token_home: None,
+            retry_budget: RETRY_BUDGET,
             session_id,
             stream_labels: Arc::new(Mutex::new(ShimLabels {
                 subscriptions: Vec::new(),
@@ -1035,6 +1068,13 @@ impl ShimClient {
         }
         self.token = token;
         Ok(self)
+    }
+
+    /// Override how long an unresolved call is re-sent before it is
+    /// reported as outcome unknown.
+    pub fn with_retry_budget(mut self, budget: std::time::Duration) -> Self {
+        self.retry_budget = budget;
+        self
     }
 
     /// Override the local event-buffer capacity; `braind shim`
@@ -1245,6 +1285,16 @@ impl ShimClient {
         addr: String,
         labels: ShimLabels,
     ) -> Result<Self, String> {
+        let mut client = Self::claim_for_shim(home, addr, labels)?;
+        client.token_home = Some(home.to_path_buf());
+        Ok(client)
+    }
+
+    fn claim_for_shim(
+        home: &std::path::Path,
+        addr: String,
+        labels: ShimLabels,
+    ) -> Result<Self, String> {
         use crate::client::{claim_session, ClaimOutcome, RelaunchKey};
         // N3 supervised shared session: supervisor sets this for its child.
         if let Ok(sid) = std::env::var("BRAIND_SHIM_SESSION_ID") {
@@ -1321,6 +1371,11 @@ impl ShimClient {
     /// when the harness spawns the shim, and locally answered methods
     /// must work regardless.
     async fn grpc_client(&mut self) -> Result<Client, String> {
+        if self.token.is_none() {
+            if let Some(home) = &self.token_home {
+                self.token = crate::read_token(home)?;
+            }
+        }
         if let Some(c) = &self.client {
             return Ok(c.clone());
         }
@@ -1333,36 +1388,48 @@ impl ShimClient {
 
     /// One logical verb call drained through [`collect`], under ONE
     /// freshly minted ULID `request_id` kept across every retry of
-    /// THIS call (T2b): only an indeterminate outcome re-sends,
-    /// bounded by [`MAX_ATTEMPTS`] with backoff, and the daemon's
+    /// THIS call (T2b): only an indeterminate outcome starts a re-send,
+    /// bounded by the retry budget with backoff, and the daemon's
     /// durable receipt turns the re-send into a replay of the
     /// original result — never a second effect. A failed attempt
     /// drops the cached channel, so the next attempt (or call)
     /// reconnects from scratch and a daemon bounced mid-call is
     /// found again rather than wedging behind a dead connection.
-    /// A completed reply — success or tool refusal — returns at
-    /// once and is never retried.
+    /// Once any attempt was indeterminate, no later failure says
+    /// whether the call took effect, so the error reports the outcome
+    /// as unknown. A completed reply — success or tool refusal —
+    /// returns at once and is never retried.
     async fn call_verb(&mut self, verb: &str, args: Value) -> Result<VerbReply, String> {
         // Serialized ONCE: every attempt sends byte-identical
         // args_json under the same request_id.
         let args_json = args.to_string();
         let request_id = ulid::Ulid::new().to_string();
-        let mut attempt = 1;
+        let mut backoff = std::time::Duration::from_millis(RETRY_BACKOFF_MS);
+        // Set by the first attempt that may have reached the daemon.
+        let mut deadline: Option<tokio::time::Instant> = None;
         loop {
-            match self.call_verb_inner(verb, &args_json, &request_id).await {
-                Ok(r) => return Ok(r),
-                Err(f) => {
-                    self.client = None;
-                    if !f.indeterminate || attempt >= MAX_ATTEMPTS {
-                        return Err(f.message);
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(
-                        RETRY_BACKOFF_MS * attempt as u64,
-                    ))
-                    .await;
-                    attempt += 1;
-                }
+            let failure = match self.call_verb_inner(verb, &args_json, &request_id).await {
+                Ok(reply) => return Ok(reply),
+                Err(failure) => failure,
+            };
+            self.client = None;
+            if failure.kind == Failed::Indeterminate && deadline.is_none() {
+                deadline = Some(tokio::time::Instant::now() + self.retry_budget);
             }
+            let Some(deadline) = deadline else {
+                return Err(failure.message);
+            };
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if failure.kind == Failed::Refused || left.is_zero() {
+                return Err(format!(
+                    "{verb} outcome unknown: the call (request_id {request_id}) was sent to the \
+                     daemon but its reply was lost, so it may or may not have taken effect — \
+                     check before repeating it. Last attempt: {}",
+                    failure.message
+                ));
+            }
+            tokio::time::sleep(backoff.min(left)).await;
+            backoff = (backoff * 2).min(std::time::Duration::from_millis(RETRY_BACKOFF_MAX_MS));
         }
     }
 
@@ -1373,10 +1440,10 @@ impl ShimClient {
         request_id: &str,
     ) -> Result<VerbReply, AttemptFailure> {
         // Connect happens BEFORE anything is sent: a refusal here
-        // never reached the daemon and is never retried.
+        // never reached the daemon.
         let mut client = self.grpc_client().await.map_err(|message| AttemptFailure {
             message,
-            indeterminate: false,
+            kind: Failed::Unsent,
         })?;
         let req = crate::grpc::attach_bearer(
             Request::new(VerbRequest {
@@ -1388,7 +1455,7 @@ impl ShimClient {
         )
         .map_err(|s| AttemptFailure {
             message: format!("{verb} RPC failed: {s}"),
-            indeterminate: false,
+            kind: Failed::Unsent,
         })?;
         let resp = match verb {
             "attach" => client.attach(req).await,
@@ -1408,7 +1475,7 @@ impl ShimClient {
             other => {
                 return Err(AttemptFailure {
                     message: format!("no verb RPC for tool {other:?}"),
-                    indeterminate: false,
+                    kind: Failed::Unsent,
                 })
             }
         }
@@ -1424,23 +1491,26 @@ impl ShimClient {
         })
     }
 
-    /// Classify one failed attempt AFTER the call was sent. The
-    /// daemon's aborted indeterminate refusal and a stream that
-    /// broke without a valid terminal (transport loss, or
-    /// `collect`'s data-loss on a gap) leave the outcome unknown —
-    /// exactly what the same-`request_id` retry resolves. A
-    /// determinate refusal (`already_exists`, `invalid_argument`,
-    /// …) is final: re-sending could only repeat it.
+    /// Classify one failed RPC. The daemon's aborted indeterminate
+    /// refusal and a stream that broke without a valid terminal
+    /// (transport loss, or `collect`'s data-loss on a gap) leave the
+    /// outcome unknown — exactly what the same-`request_id` retry
+    /// resolves. A failure to connect sent nothing. A determinate
+    /// refusal (`already_exists`, `invalid_argument`, …) is final:
+    /// re-sending could only repeat it.
     fn attempt_failure(&self, verb: &str, status: tonic::Status) -> AttemptFailure {
         use tonic::Code;
-        let indeterminate = match status.code() {
-            Code::Aborted => status.message().contains("outcome indeterminate"),
-            Code::Unavailable | Code::DataLoss | Code::Unknown => true,
-            _ => false,
+        let kind = match status.code() {
+            Code::Aborted if status.message().contains("outcome indeterminate") => {
+                Failed::Indeterminate
+            }
+            Code::Unavailable if never_connected(&status) => Failed::Unsent,
+            Code::Unavailable | Code::DataLoss | Code::Unknown => Failed::Indeterminate,
+            _ => Failed::Refused,
         };
         AttemptFailure {
             message: self.rpc_failure(verb, status),
-            indeterminate,
+            kind,
         }
     }
 
@@ -1767,10 +1837,14 @@ impl ShimClient {
 
     /// Answer one JSON-RPC message: `Ok(None)` for a notification
     /// (never executed, never replied to — as over `/mcp`, where it
-    /// draws a bare 202), `Ok(Some(reply))` for a request, `Err` when
+    /// draws a bare 202), `Ok(Some(reply))` for a request or a message
+    /// that is neither (refused, as over `/mcp`), `Err` when
     /// the daemon could not answer a `tools/call` (the caller in
     /// [`shim`] renders it as a JSON-RPC error for a request).
     pub async fn forward(&mut self, msg: &Value) -> Result<Option<Value>, String> {
+        if let Some(refusal) = crate::mcp::refuse_malformed(msg) {
+            return Ok(Some(refusal));
+        }
         let Some(id) = msg.get("id").cloned() else {
             return Ok(None);
         };

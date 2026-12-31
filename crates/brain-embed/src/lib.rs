@@ -27,9 +27,32 @@ pub struct ModelId {
     pub dim: usize,
 }
 
+/// Repository name of the production dense model; `candle_embed` pins its
+/// revision and loads it.
+pub const BGE_M3_REPO: &str = "BAAI/bge-m3";
+
+/// Share of the ranking's relevance weight that the first-stage dense score
+/// of `model` holds against the late-interaction rerank.
+///
+/// The share is a measured property of an encoder pair, so a model has one
+/// only once the retrieval evals have measured it against the reranker.
+/// bge-m3 and the ColBERT reranker are of comparable strength and miss
+/// different things: reranking alone scored below the dense stage it
+/// reranks, the blend improves up to a share of 0.30 to 0.45, and 0.30
+/// keeps exact-term queries level (`evals/PUBLISHED.md`, ranking
+/// defaults). A model without a measurement has no share and is reranked
+/// only.
+pub fn dense_rank_share(model: &ModelId) -> f32 {
+    if model.model == BGE_M3_REPO {
+        0.30
+    } else {
+        0.0
+    }
+}
+
 pub type Result<T> = std::result::Result<T, EmbedError>;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EmbedError {
     #[error("model unavailable: {0}")]
     ModelUnavailable(String),
@@ -37,6 +60,39 @@ pub enum EmbedError {
     InputTooLong { tokens: usize, max: usize },
     #[error("backend error: {0}")]
     Backend(String),
+}
+
+/// Input positions of both pinned encoders, special tokens included.
+pub const ENCODER_WINDOW: usize = 512;
+
+/// The document length rule: a text of `tokens` positions, plus the
+/// `reserved` positions the encoder fills with its own markers, must fit
+/// `window`. A longer document is refused rather than cut, because a vector
+/// built from part of a text cannot match the rest of it.
+pub fn check_document_length(tokens: usize, reserved: usize, window: usize) -> Result<()> {
+    let tokens = tokens.saturating_add(reserved);
+    if tokens > window {
+        return Err(EmbedError::InputTooLong {
+            tokens,
+            max: window,
+        });
+    }
+    Ok(())
+}
+
+/// The one place input is cut: a query longer than `max` positions keeps its
+/// leading ids and its last one, the closing special token. Only query
+/// encoding ([`Embedder::embed_query`],
+/// [`LateInteractionEncoder::encode_query`]) may call this; documents go
+/// through [`check_document_length`].
+pub fn truncate_query_ids(mut ids: Vec<u32>, max: usize) -> Vec<u32> {
+    if ids.len() > max {
+        if let Some(&last) = ids.last() {
+            ids.truncate(max.saturating_sub(1));
+            ids.push(last);
+        }
+    }
+    ids
 }
 
 /// Per-token embeddings for one text: `[tokens × dim]`, row-major.
@@ -65,7 +121,9 @@ pub trait Embedder: Send + Sync {
     /// Model + revision + dim — stamped into brain manifests (§5.1).
     fn id(&self) -> &ModelId;
     fn dim(&self) -> usize;
+    /// A text over the model window fails with [`EmbedError::InputTooLong`].
     async fn embed_docs(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
+    /// A query over the model window is cut by [`truncate_query_ids`].
     async fn embed_query(&self, text: &str) -> Result<Vec<f32>>;
 }
 
@@ -74,7 +132,9 @@ pub trait Embedder: Send + Sync {
 #[async_trait]
 pub trait LateInteractionEncoder: Send + Sync {
     fn id(&self) -> &ModelId;
+    /// A text over the model window fails with [`EmbedError::InputTooLong`].
     async fn encode_doc(&self, text: &str) -> Result<TokenMatrix>;
+    /// A query over the model window is cut by [`truncate_query_ids`].
     async fn encode_query(&self, text: &str) -> Result<TokenMatrix>;
     /// Batch doc encoding — implementations with real models override this
     /// with true batching (§5.2 micro-batching).
@@ -424,6 +484,22 @@ mod tests {
     }
 
     #[test]
+    fn only_a_measured_dense_model_has_a_rank_share() {
+        let id = |model: &str, dim| ModelId {
+            model: model.into(),
+            revision: "r".into(),
+            dim,
+        };
+        assert_eq!(dense_rank_share(&id(BGE_M3_REPO, 1024)), 0.30);
+        // The share belongs to the model, whatever revision is pinned.
+        assert_eq!(dense_rank_share(&id("BAAI/bge-m3", 1024)), 0.30);
+        assert_eq!(dense_rank_share(&id("braind/hash-embed", 64)), 0.0);
+        assert_eq!(dense_rank_share(&id("BAAI/bge-large-en", 1024)), 0.0);
+        let hash = crate::hash_embed::HashEmbedder::new(64);
+        assert_eq!(dense_rank_share(Embedder::id(&hash)), 0.0);
+    }
+
+    #[test]
     fn maxsim_scores_and_ranks() {
         // Query has two tokens along orthogonal axes.
         let query = tm(&[&[1.0, 0.0], &[0.0, 1.0]]);
@@ -675,6 +751,38 @@ mod tests {
         assert!(NaiveMaxSim.maxsim(&q2, &[&inf_doc])[0].is_infinite());
         assert_eq!(MaxSimMode::parse(Some("naive")), MaxSimMode::Naive);
         assert_eq!(MaxSimMode::parse(None), MaxSimMode::Blocked);
+    }
+
+    #[test]
+    fn documents_over_the_window_are_refused_not_cut() {
+        assert_eq!(check_document_length(512, 0, 512), Ok(()));
+        assert_eq!(
+            check_document_length(513, 0, 512),
+            Err(EmbedError::InputTooLong {
+                tokens: 513,
+                max: 512
+            })
+        );
+        // Positions the encoder fills itself count against the window.
+        assert_eq!(check_document_length(511, 1, 512), Ok(()));
+        assert_eq!(
+            check_document_length(512, 1, 512),
+            Err(EmbedError::InputTooLong {
+                tokens: 513,
+                max: 512
+            })
+        );
+    }
+
+    #[test]
+    fn query_truncation_keeps_the_closing_special_token() {
+        let ids = |v: &[u32]| v.to_vec();
+        assert_eq!(
+            truncate_query_ids(ids(&[101, 1, 2, 3, 4, 102]), 4),
+            [101, 1, 2, 102]
+        );
+        assert_eq!(truncate_query_ids(ids(&[101, 1, 102]), 3), [101, 1, 102]);
+        assert_eq!(truncate_query_ids(ids(&[101, 1, 102]), 9), [101, 1, 102]);
     }
 
     #[test]

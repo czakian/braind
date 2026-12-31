@@ -1,18 +1,17 @@
 # braind — Claude Code plugin
 
 The client half of **braind** v1 (see the repo's `docs/DESIGN-v1.md` §8):
-one daemon per host serves brain partitions over MCP; this plugin connects
-Claude Code to it and carries the nine user-facing skills.
+one daemon per host serves brain partitions over MCP; the repo's
+`install.sh` registers that daemon with Claude Code, and this plugin
+carries the nine user-facing skills.
 
 ## What it installs
 
-- **`.mcp.json`** — the `brains` server: streamable HTTP on loopback
-  (`${BRAIND_URL:-http://127.0.0.1:27246/mcp}`), authenticated by
-  `bin/braind-auth-headers.sh`, a `headersHelper` that reads the bearer
-  token from `$BRAIND_HOME/token` (default `~/.braind/token`) at connect
-  time — the token is never stored in the plugin. Sessions ride the MCP
-  transport's own `Mcp-Session-Id`: no custom headers, no SessionStart
-  bootstrap.
+The plugin declares no MCP server. `install.sh` registers `brains` for the
+user as the stdio shim (`braind shim --harness claude` with `BRAIND_HOME`),
+so a session is one registered bus agent and the token stays in the braind
+home.
+
 - **`skills/`** — the nine user-facing skills, invoked as
   `/braind:<skill>`: `create-brain`, `create-skill`, `attach`, `detach`,
   `learn`, `relearn`, `forget`, `discover`, `scheme`. Each `SKILL.md`
@@ -35,8 +34,9 @@ Claude Code to it and carries the nine user-facing skills.
   parent's transport session, so they never `attach`).
 - **`hooks/hooks.json` & `hooks/scripts/`** — plugin release `1.1.0`
   (`hooks/hooks.json`, item 73) wires the compiled Rust hooks
-  `braind hook session-start --harness claude` (`SessionStart` bus seam
-  pointer) and `braind hook stop --harness claude` (`Stop` interactive
+  `braind hook session-start --harness claude` (`SessionStart`: the
+  think/learn pointer and the bus seam pointer on startup, resume, clear,
+  fork and compaction) and `braind hook stop --harness claude` (`Stop` interactive
   learn-sweep under policy N/C; `-p` and non-tty redirected runs stay
   silent). Legacy `braind-stop-sweep.sh` and `braind-bus-session-start.sh`
   were removed after the 1.1.0 release. Remaining optional scripts in
@@ -56,49 +56,39 @@ Claude Code to it and carries the nine user-facing skills.
   `Agent|Task` — flags an executor return with no braind refs and no
   explicit nothing-durable/read-only result). Remaining item-8 scripts
   (tested in `hooks/tests/test_lifecycle_hooks.sh`):
-  `braind-session-start.sh` (`SessionStart` — thin pointer at the `brains`
-  server, with a post-compaction re-injection text for `source=compact`)
+  `braind-session-start.sh` (`SessionStart` — the same think/learn pointer
+  for a session without the plugin; do not wire it beside the plugin)
   and `braind-compact-observe.sh` (`PreCompact`/`PostCompact` — counts
   boundaries only, emits no stdout).
 
-Tool names depend on who registers the server: `mcp__brains__<verb>` for a
-user-scope registration, `mcp__plugin_braind_brains__<verb>` when this
-plugin provides it. A plugin server at the same endpoint as a user-scope
-one is deduplicated and the user-scope entry wins, so the two may coexist
-when they point at the SAME daemon (the tools are then `mcp__brains__*`);
-never point them at different daemons. The skills accept either name.
+The tools are `mcp__brains__<verb>`, from the one user-scope registration.
+A side-by-side daemon registers under its own `--name`.
 
 ## Install
 
-1. The daemon: from the repo root, `./install.sh --start --seed` (see
-   `./install.sh --help`; it refuses to replace a daemon it did not
-   install). `--seed` imports `seeds/braind` into `skills/braind` and
-   `personas/` into `personas`.
+1. The daemon and the MCP registration: from the repo root,
+   `./install.sh --start --seed` (see `./install.sh --help`; it refuses to
+   replace a daemon it did not install). `--seed` imports `seeds/braind`
+   into `skills/braind` and `personas/` into `personas`. To register by
+   hand:
+   `claude mcp add -s user brains -e BRAIND_HOME=$HOME/.braind -- ~/.local/bin/braind shim --harness claude`.
 2. The plugin: the repo root is a local marketplace —
    `claude plugin marketplace add <repo>`, then
    `claude plugin install braind@braind` (it reads from the checkout, so a
    pull updates it). For one session instead:
-   `claude --plugin-dir <repo>/clients/claude-code`. The plugin's server
-   reads `BRAIND_URL` (default `http://127.0.0.1:27246/mcp`) and
-   `BRAIND_HOME` (default `~/.braind`): for a daemon on another port or
-   home, export BOTH wherever Claude Code starts — always, while the plugin
-   is installed. A user-scope registration (the `add-json` command
-   `install.sh` prints; a headersHelper, so the token is never stored in
-   `~/.claude.json`) is optional on top of it, and must name the same URL,
-   or the session sees two daemons.
+   `claude --plugin-dir <repo>/clients/claude-code`.
 3. The agent type: the plugin's agent is `braind:braind-agent`, but
    personas and the dispatch guard name the bare `braind-agent` — install
    it user-scope too (and again after pulling a change to it):
    `install -D -m644 clients/claude-code/agents/braind-agent.md ~/.claude/agents/braind-agent.md`.
 
-Other MCP clients — Codex, agy, Muse, anything without a headersHelper —
-register `braind connect`, a stdio server the binary relays to the
-daemon, so the token never enters their config (`install.sh` prints both
-commands for its home):
+Other MCP clients register the same stdio shim under their own harness
+name, so the token never enters their config (`install.sh` registers the
+ones it detects and prints the command for the others):
 
 ```sh
-codex mcp add brains --env BRAIND_HOME=$HOME/.braind -- ~/.local/bin/braind connect
-agy mcp add --env BRAIND_HOME=$HOME/.braind brains ~/.local/bin/braind connect
+codex mcp add brains --env BRAIND_HOME=$HOME/.braind -- ~/.local/bin/braind shim --harness codex
+agy mcp add --env BRAIND_HOME=$HOME/.braind brains -- ~/.local/bin/braind shim --harness agy
 ```
 
 Muse needs no manual step: `install.sh` always registers `brains` (and
@@ -124,14 +114,15 @@ Coming from v0 (the onyx cutover, 2026-10-15), in this order:
    `dev`, `brain-export`, `brain-import`, `agentic`, `agentic-fork`), the
    v0 `agents/braind-agent.md`, and the `braind-precompact-rearm.sh`
    PreCompact hook.
-5. Only then install the v1 side: re-register `brains` with the helper
-   command, install the plugin and the bare agent as above, and replace
+5. Only then install the v1 side: register `brains` as above, install
+   the plugin and the bare agent, and replace
    `hooks/braind-dispatch-guard.sh` with `hooks/scripts/`'s.
 
 ## Trial session
 
 To try the skills against a v1 daemon installed beside another one (e.g.
-`./install.sh --name braind-v1 --home ~/.braind-v1 --port 27247`) without
+`./install.sh --name braind-v1 --home ~/.braind-v1 --port 27346`, which
+listens for gRPC on 27347) without
 installing the plugin or writing to `~/.claude`:
 
 ```sh
@@ -152,8 +143,10 @@ bash clients/claude-code/scripts/smoke.sh
 ```
 
 Static checks always: hook scripts parse, manifests are valid JSON, the
-nine skills carry their contract frontmatter and point at `skills/braind`,
-and the aliases are exactly what `scripts/gen-aliases.sh` writes.
+eleven skills carry their contract frontmatter and point at `skills/braind`
+(`decide` and `prove-rs` also pre-approve their server's tools), no skill
+lacks a contract, the plugin declares no MCP server, and the aliases are
+exactly what `scripts/gen-aliases.sh` writes.
 With `BRAIND_SMOKE_HOME=<a v1 home>` it also runs a live round trip
 against that daemon (initialize → tools/list → attach a throwaway brain →
 learn → think → delete), and refuses to write unless the server exposes

@@ -18,6 +18,7 @@ pub mod think;
 pub use bridge::{
     bridge_for, bridges, follow, AttachedViews, Bridge, FollowOpts, Found, Space, ViewRunner,
 };
+pub use bridges::chunk::backlinks_of;
 pub use envelope::{
     bounded_lead_note, dedupe_leads, AbstentionMode, AbstentionSignal, Envelope, FocusReport,
     Follow, Lead, Payload, ThinkResponse, ViewEchoMode, MAX_LEAD_NOTE_CHARS,

@@ -248,15 +248,31 @@ fn python3() -> bool {
     Command::new("python3").arg("--version").output().is_ok()
 }
 
+/// Returns `available`. A test whose tool or condition is missing fails, so it
+/// is never reported as passed without having run;
+/// `BRAIND_ALLOW_MISSING_TEST_TOOLS=1` accepts the gap and skips it instead.
+fn require(available: bool, need: &str) -> bool {
+    if !available {
+        assert!(
+            std::env::var_os("BRAIND_ALLOW_MISSING_TEST_TOOLS").is_some(),
+            "this test needs {need}; set BRAIND_ALLOW_MISSING_TEST_TOOLS=1 to skip it"
+        );
+        eprintln!("SKIPPED: needs {need}");
+    }
+    available
+}
+
+/// The denial cases need file modes to be enforced, which they are not for root.
+fn need_enforced_permissions(enforced: bool) -> bool {
+    require(enforced, "enforced file permissions (not running as root)")
+}
+
 // 1. Fixture invariants ----------------------------------------------------
 
 #[test]
 fn frozen_tasks_have_pinned_prompts_fixtures_and_failing_checks() {
     let tasks = matched_dir().join("tasks");
-    let have_python = python3();
-    if !have_python {
-        eprintln!("skipping check.py runs: python3 not installed");
-    }
+    let have_python = require(python3(), "python3 (to run each check.py)");
     for (dir, want) in PROMPTS {
         let td = tasks.join(dir);
         let prompt = fs::read(td.join("prompt.txt")).unwrap();
@@ -315,8 +331,7 @@ fn fingerprint_aborts_on_a_permission_denied_file() {
     fs::write(t.join("ok.txt"), "ok\n").unwrap();
     fs::write(t.join("secret.txt"), "no\n").unwrap();
     fs::set_permissions(t.join("secret.txt"), fs::Permissions::from_mode(0o000)).unwrap();
-    if fs::read(t.join("secret.txt")).is_ok() {
-        eprintln!("skipping: permission checks are bypassed (root?)");
+    if !need_enforced_permissions(fs::read(t.join("secret.txt")).is_err()) {
         return;
     }
     let out = w.run(&["fingerprint".into(), t.display().to_string()]);
@@ -547,8 +562,7 @@ fn an_unreadable_plugin_file_never_yields_prepared_json() {
     seed_live_plugins(&w);
     let secret = w.codex().join("plugins/cache/vendor/plug/SKILL.md");
     fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
-    if fs::read(&secret).is_ok() {
-        eprintln!("skipping: permission checks are bypassed (root?)");
+    if !need_enforced_permissions(fs::read(&secret).is_err()) {
         return;
     }
     let o = w.prepare(&[]);
@@ -617,7 +631,7 @@ fn an_unreadable_live_codex_home_refuses_instead_of_an_empty_plugin_cache() {
         .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
     if !denied {
         fs::set_permissions(w.codex(), fs::Permissions::from_mode(0o755)).unwrap();
-        eprintln!("skipping: permission checks are bypassed (running as root)");
+        need_enforced_permissions(false);
         return;
     }
     let o = prepare_with(&w, &flags);
@@ -774,7 +788,7 @@ fn an_unreadable_auth_json_refuses_instead_of_silently_omitting_it() {
     fs::set_permissions(&auth, fs::Permissions::from_mode(0o000)).unwrap();
     if fs::read(&auth).is_ok() {
         fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
-        eprintln!("skipping: permission checks are bypassed (running as root)");
+        need_enforced_permissions(false);
         return;
     }
     let o = w.prepare(&[]);

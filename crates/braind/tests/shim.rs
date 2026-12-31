@@ -36,6 +36,7 @@ mod grpc_tests {
     use serde_json::{json, Value};
 
     const BUDGET: usize = 512;
+    const TOKEN: &str = "shim-token";
 
     fn labels() -> ShimLabels {
         ShimLabels {
@@ -61,12 +62,15 @@ mod grpc_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let serve_state = state.clone();
+        std::fs::write(serve_state.home.token_path(), TOKEN).unwrap();
         tokio::spawn(async move { serve_with(serve_state, listener, BUDGET).await.unwrap() });
         (state, addr)
     }
 
     fn client_for(addr: std::net::SocketAddr, labels: ShimLabels) -> ShimClient {
         ShimClient::new(format!("http://{addr}"), labels)
+            .with_token(Some(TOKEN.into()))
+            .unwrap()
     }
 
     fn request(id: u64, method: &str, params: Value) -> String {
@@ -517,7 +521,9 @@ mod grpc_tests {
             format!("http://{addr}"),
             labels(),
             "sess-expired-shim".into(),
-        );
+        )
+        .with_token(Some(TOKEN.into()))
+        .unwrap();
         let replies = drive(
             &mut client,
             &[
@@ -603,5 +609,41 @@ mod grpc_tests {
             "follow via shim: {}",
             tool_text(&replies[0])
         );
+    }
+
+    // A shim can start before the daemon has ever written the token:
+    // it reads the file once it exists rather than staying locked out.
+    #[tokio::test]
+    async fn a_shim_started_before_the_token_exists_picks_it_up() {
+        let home = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client =
+            ShimClient::for_shim(home.path(), format!("http://{addr}"), labels()).unwrap();
+
+        let mut config = Config::default();
+        config.origin.user = Some("tester".into());
+        config.origin.host = Some("testhost".into());
+        let e = Arc::new(HashEmbedder::new(64));
+        let state = AppState::open(BraindHome::new(home.path()), config, e.clone(), e).unwrap();
+        std::fs::write(state.home.token_path(), TOKEN).unwrap();
+        tokio::spawn(async move { serve_with(state, listener, BUDGET).await.unwrap() });
+
+        let replies = drive(&mut client, &[call(1, "discover", json!({}))]).await;
+        ok_body(&replies[0]);
+    }
+
+    // A batch or a bare value is answered locally with an error; a
+    // client is never left waiting for replies that cannot come.
+    #[tokio::test]
+    async fn batches_and_bare_values_are_refused_not_dropped() {
+        let mut client = ShimClient::new("http://127.0.0.1:1".into(), labels());
+        let batch = json!([{ "jsonrpc": "2.0", "id": 1, "method": "ping" }]).to_string();
+        let replies = drive(&mut client, &[batch, "42".into()]).await;
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        for reply in &replies {
+            assert_eq!(reply["error"]["code"], -32600, "{reply}");
+            assert_eq!(reply["id"], Value::Null, "{reply}");
+        }
     }
 }

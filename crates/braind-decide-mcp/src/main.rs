@@ -80,7 +80,7 @@ fn tool_schema() -> Value {
 fn tools_list() -> Value {
     json!([{
         "name": "decide",
-        "description": "Evaluate closed-set boolean/choice/rubric questions over typed input blocks (stateless, daemon-free). Single `profile` returns `answers[qid]`; `profiles` (e.g. [\"gemini\", \"openai\"]) runs concurrently and returns `results[profile].answers[qid]`, `comparisons[qid]`, and `summary`. Caveats: outputs are probabilistic estimates (not proofs); escalate/inspect on low confidence or model divergence; live calls need an API key (`~/.braind/gemini_api_key`/`GEMINI_API_KEY` or `~/.braind/openai_api_key`/`OPENAI_API_KEY`) or local `openai_compat` model (no local throttle by default; upstream account limits govern spend); `profile: \"fixture\"` is deterministic offline test data only.",
+        "description": "Evaluate closed-set boolean/choice/rubric questions over typed input blocks (stateless, daemon-free). Single `profile` returns `answers[qid]`; `profiles` (e.g. [\"gemini\", \"openai\"]) runs concurrently and returns `results[profile].answers[qid]`, `comparisons[qid]`, and `summary` (`summary.shared_backends` lists profiles that are one model and endpoint, so their agreement is not independent). Caveats: outputs are probabilistic estimates (not proofs); escalate/inspect on low confidence or model divergence; live calls need an API key (`~/.braind/gemini_api_key`/`GEMINI_API_KEY` or `~/.braind/openai_api_key`/`OPENAI_API_KEY`) or local `openai_compat` model (no local throttle by default; upstream account limits govern spend); `profile: \"fixture\"` is deterministic offline test data only.",
         "inputSchema": tool_schema(),
     }])
 }

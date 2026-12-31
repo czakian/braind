@@ -80,6 +80,75 @@ async fn chat_items(state: &AppState, session: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Pull both members until `event` is handed to one of them, returning
+/// that member and the assignment generation. A pull answered by an
+/// archive resync is repeated: the next one replays past it.
+async fn claim(state: &AppState, event: &str) -> (&'static str, u64) {
+    for session in ["sess-a", "sess-b"] {
+        for _ in 0..4 {
+            match tools::dispatch(state, session, "bus", json!({"op":"inbox"})).await {
+                Ok(page) => {
+                    let held = page["items"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|i| i["event_id"] == event && i["settlement_target"].is_string())
+                        .and_then(|i| i["generation"].as_u64());
+                    if let Some(generation) = held {
+                        return (session, generation);
+                    }
+                    break;
+                }
+                Err(e) if e.to_string().contains("resync") => continue,
+                Err(e) => panic!("inbox refused: {e}"),
+            }
+        }
+    }
+    panic!("no member was handed {event}");
+}
+
+async fn group_ack(
+    state: &AppState,
+    session: &str,
+    event: &str,
+    generation: u64,
+) -> Result<Value, String> {
+    tools::dispatch(
+        state,
+        session,
+        "bus",
+        json!({"op":"ack","event_ids":[event],"target":"group:workers","generation":generation}),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// The `workers` checkpoint position in its one source.
+fn group_position(state: &AppState) -> i64 {
+    let row = state.registry.group_state("workers").unwrap().unwrap();
+    let checkpoint = brain_store::Cursor::decode_opt(row.checkpoint_blob.as_deref()).unwrap();
+    checkpoint.positions().values().copied().max().unwrap_or(0)
+}
+
+async fn seq_of(state: &AppState, event: &str) -> i64 {
+    let room = brain_store::BrainName::parse("room").unwrap();
+    let brain = state.brain(&room).await.unwrap();
+    brain.partition.bus().get(event).unwrap().unwrap().seq
+}
+
+/// Move all but the newest `keep` events of `room` to the archive.
+async fn archive_all_but(state: &AppState, keep: u64) {
+    let room = brain_store::BrainName::parse("room").unwrap();
+    let brain = state.brain(&room).await.unwrap();
+    let mut caps = state.config.bus.caps();
+    caps.live_max_events = keep;
+    brain
+        .partition
+        .bus()
+        .archive_sweep(chrono::Utc::now(), &caps)
+        .unwrap();
+}
+
 #[tokio::test]
 async fn group_subscribe_publish_assign_ack_restart_next() {
     let home = tempfile::tempdir().unwrap();
@@ -1246,13 +1315,93 @@ async fn archived_gap_group_ack_surfaces_resync_required() {
         err.to_lowercase().contains("resync") && err.to_lowercase().contains("archived"),
         "archived-gap ack must surface ResyncRequired naming the archived slot, got: {err}"
     );
+    assert!(err.contains(&format!("room:events:{e1}")), "{err}");
+    // The notice surfaced the slot: the same ack now settles.
+    group_ack(&st2, holder, &e2, gen2)
+        .await
+        .unwrap_or_else(|e| panic!("surfaced gap must be crossable: {e}"));
+    assert_eq!(group_position(&st2), seq_of(&st2, &e2).await);
+}
+
+// An owed event archived unsettled is named once by a refused ack; from
+// then on the group checkpoint crosses it, across restarts.
+#[tokio::test]
+async fn group_crosses_a_surfaced_archived_gap_for_good() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-a").await;
+    register(&st, "sess-b").await;
+    let e1 = publish(&st, "settled").await;
+    let (holder, generation) = claim(&st, &e1).await;
+    group_ack(&st, holder, &e1, generation).await.unwrap();
+    let e2 = publish(&st, "archived unsettled").await;
+    let e3 = publish(&st, "still live").await;
+    archive_all_but(&st, 1).await;
+
+    let (holder, generation) = claim(&st, &e3).await;
+    let err = group_ack(&st, holder, &e3, generation).await.unwrap_err();
+    assert!(
+        err.contains("resync required") && err.contains(&format!("room:events:{e2}")),
+        "the refusal names the archived event: {err}"
+    );
+
+    // What was surfaced is durable: the restarted daemon hands e3 out
+    // again and its ack settles without a second notice.
+    drop(st);
+    let st = test_state(home.path());
+    // Neither member's pull is refused over the crossed slot (a
+    // refused pull panics here).
+    chat_items(&st, "sess-a").await;
+    chat_items(&st, "sess-b").await;
+    let (holder, generation) = claim(&st, &e3).await;
+    group_ack(&st, holder, &e3, generation)
+        .await
+        .unwrap_or_else(|e| panic!("surfaced gap must not refuse again: {e}"));
+    assert_eq!(group_position(&st), seq_of(&st, &e3).await);
+    let e4 = publish(&st, "after the gap").await;
+    let (holder, generation) = claim(&st, &e4).await;
+    group_ack(&st, holder, &e4, generation).await.unwrap();
+    assert_eq!(group_position(&st), seq_of(&st, &e4).await);
+}
+
+// A gap larger than one notice is named in full before it is crossed.
+#[tokio::test]
+async fn group_gap_is_named_in_full_before_it_is_crossed() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-a").await;
+    register(&st, "sess-b").await;
+    let mut archived = Vec::new();
+    for n in 0..105 {
+        archived.push(publish(&st, &format!("backlog {n}")).await);
+    }
+    let live = publish(&st, "live").await;
+    archive_all_but(&st, 1).await;
+
+    let (holder, generation) = claim(&st, &live).await;
+    let mut notices = Vec::new();
+    while let Err(e) = group_ack(&st, holder, &live, generation).await {
+        assert!(e.contains("resync required"), "{e}");
+        notices.push(e);
+        assert!(notices.len() <= 2, "the gap must close: {notices:?}");
+    }
+    assert_eq!(notices.len(), 2);
+    for (n, id) in archived.iter().enumerate() {
+        let named = format!("room:events:{id}");
+        assert_eq!(
+            notices.iter().position(|text| text.contains(&named)),
+            Some(usize::from(n >= 100)),
+            "backlog {n} is named by exactly the notice that crosses it"
+        );
+    }
+    assert_eq!(group_position(&st), seq_of(&st, &live).await);
 }
 
 #[tokio::test]
 async fn tag_like_group_subscribe_withholds_settled_broadcast_replay() {
     let home = tempfile::tempdir().unwrap();
     let st = test_state(home.path());
-    // Tag-filtered group (filter names no brain): tag_like lowering.
+    // Tag-filtered group: the filter names no brain.
     for s in ["sess-a", "sess-b"] {
         dispatch(
             &st,
@@ -1338,7 +1487,7 @@ async fn tag_like_group_subscribe_withholds_settled_broadcast_replay() {
         }
         seen
     };
-    // At the stored cursor, tag_like lowering drops the base to the
+    // At the stored cursor, group lowering drops the base to the
     // lagging group checkpoint: the unsettled tagged event delivers
     // as a group copy, while the already broadcast-settled plain
     // event must NOT replay again.
@@ -1355,7 +1504,7 @@ async fn tag_like_group_subscribe_withholds_settled_broadcast_replay() {
     );
     assert!(
         !seen.iter().any(|s| s.starts_with(&e_plain)),
-        "settled broadcast copy must not replay under tag_like lowering: {seen:?}"
+        "settled broadcast copy must not replay under group lowering: {seen:?}"
     );
     // An intentionally older cursor still replays the plain event.
     let older = braind::bus::OpaqueCursor(brain_store::Cursor::new().encode());
@@ -1367,4 +1516,305 @@ async fn tag_like_group_subscribe_withholds_settled_broadcast_replay() {
         seen.iter().any(|s| s.starts_with(&e_plain)),
         "intentionally older cursor must replay the plain event: {seen:?}"
     );
+}
+
+/// Run the assignment lease clock past every outstanding assignment.
+fn lapse_assignments(state: &AppState) {
+    // Longer than the daemon's assignment lease, shorter than its
+    // membership lease.
+    let later = chrono::Utc::now().timestamp() + 301;
+    let mut groups = state.groups.lock().unwrap();
+    assert!(!groups.as_mut().unwrap().expire(later).is_empty());
+}
+
+/// The generation of the group copy of `event` this member's pull
+/// hands it, if any.
+async fn handed(state: &AppState, session: &str, event: &str) -> Option<u64> {
+    chat_items(state, session)
+        .await
+        .iter()
+        .find(|i| i["event_id"] == event && i["settlement_target"] == "group:workers")
+        .and_then(|i| i["generation"].as_u64())
+}
+
+fn other(session: &str) -> &'static str {
+    if session == "sess-a" {
+        "sess-b"
+    } else {
+        "sess-a"
+    }
+}
+
+/// The group copies of `event` on a fresh stream subscription.
+async fn streamed(state: &AppState, session: &str, event: &str) -> Vec<Option<u64>> {
+    let subs = vec!["group:workers=room".to_string()];
+    let mut rx = EventSource::subscribe(state, session, &subs, None)
+        .await
+        .unwrap();
+    let mut generations = Vec::new();
+    while let Some(frame) = rx.recv().await {
+        let delivered = frame.unwrap().event;
+        if delivered.event_id == event && delivered.settlement_target.is_some() {
+            generations.push(delivered.generation);
+        }
+    }
+    generations
+}
+
+// An assignee that does nothing for the length of its lease loses the
+// event to the next live member, on the inbox, digest and stream, and
+// keeps losing later events while the other keeps up.
+#[tokio::test]
+async fn lapsed_assignment_fails_over_to_the_other_member() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-a").await;
+    register(&st, "sess-b").await;
+    let e1 = publish(&st, "handed out and ignored").await;
+    let (idle, generation) = claim(&st, &e1).await;
+    assert_eq!(generation, 1);
+    let busy = other(idle);
+    assert_eq!(handed(&st, busy, &e1).await, None, "the lease is live");
+
+    lapse_assignments(&st);
+    assert_eq!(
+        handed(&st, idle, &e1).await,
+        None,
+        "the lapsed assignee is not offered the event first"
+    );
+    let shown = st.envelope_digest(idle).await.unwrap();
+    assert!(shown.items().iter().all(|i| i.event_id != e1));
+    let shown = st.envelope_digest(busy).await.unwrap();
+    assert!(shown.items().iter().any(|i| i.event_id == e1));
+    assert_eq!(streamed(&st, busy, &e1).await, [Some(2)]);
+    assert_eq!(handed(&st, busy, &e1).await, Some(2));
+    assert_eq!(
+        handed(&st, idle, &e1).await,
+        None,
+        "the other member holds it"
+    );
+    assert!(streamed(&st, idle, &e1).await.is_empty());
+    let err = group_ack(&st, idle, &e1, 1).await.unwrap_err();
+    assert!(err.contains("stale"), "{err}");
+    group_ack(&st, busy, &e1, 2).await.unwrap();
+
+    let e2 = publish(&st, "next").await;
+    assert_eq!(handed(&st, idle, &e2).await, None);
+    assert_eq!(handed(&st, busy, &e2).await, Some(3));
+}
+
+// Ending the assignee's agent releases the event at once.
+#[tokio::test]
+async fn ending_the_assignee_releases_its_assignment() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-a").await;
+    register(&st, "sess-b").await;
+    let e1 = publish(&st, "assignee leaves").await;
+    let (leaving, _) = claim(&st, &e1).await;
+    let agent = st.session_snapshot(leaving).agent_id.clone().unwrap();
+    assert!(st.end_agent(&agent).await.unwrap());
+    assert_eq!(handed(&st, other(leaving), &e1).await, Some(2));
+}
+
+async fn publish_tagged(state: &AppState, brain: &str, body: &str, tag: &str) -> String {
+    let out = dispatch(
+        state,
+        "sess-pub",
+        "bus",
+        json!({"op":"publish","brain":brain,"class":"chat","body":body,"tags":[tag]}),
+    )
+    .await;
+    out["ref"]
+        .as_str()
+        .unwrap()
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+async fn ack_own_copy(state: &AppState, session: &str, event: &str) {
+    let owner = state.session_snapshot(session).agent_id.unwrap();
+    dispatch(
+        state,
+        session,
+        "bus",
+        json!({"op":"ack","event_ids":[event],"target":format!("broadcast:{owner}")}),
+    )
+    .await;
+}
+
+// A group filter is one namespace: `urgent` covers the brain of that
+// name and events tagged `urgent` anywhere. The group copy of a tagged
+// event stays owed after both personal cursors passed it, whether or
+// not such a brain exists.
+#[tokio::test]
+async fn group_replay_reaches_tags_when_the_filter_also_names_a_brain() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    dispatch(
+        &st,
+        "sess-pub",
+        "attach",
+        json!({"brains":["urgent"],"create":true}),
+    )
+    .await;
+    for s in ["sess-a", "sess-b"] {
+        register(&st, s).await;
+        dispatch(
+            &st,
+            s,
+            "bus",
+            json!({"op":"subscribe","subscriptions":["group:taggers=urgent","room"]}),
+        )
+        .await;
+    }
+    let tagged = publish_tagged(&st, "room", "tagged work", "urgent").await;
+    let mut held = 0;
+    for s in ["sess-a", "sess-b"] {
+        let items = chat_items(&st, s).await;
+        held += items
+            .iter()
+            .filter(|i| i["settlement_target"] == "group:taggers")
+            .count();
+        ack_own_copy(&st, s, &tagged).await;
+    }
+    assert_eq!(held, 1, "one member holds the group copy");
+
+    // The assignment is volatile; the group checkpoint never passed it.
+    drop(st);
+    let st = test_state(home.path());
+    let mut copies = Vec::new();
+    for s in ["sess-a", "sess-b"] {
+        copies.extend(
+            chat_items(&st, s)
+                .await
+                .into_iter()
+                .filter(|i| i["event_id"] == tagged.as_str()),
+        );
+    }
+    assert_eq!(copies.len(), 1, "only the group copy is owed: {copies:?}");
+    assert_eq!(copies[0]["settlement_target"], "group:taggers");
+}
+
+// The group replay base reaches into every source, but what the member
+// already settled on its own cursor stays settled: no refusal over the
+// archived part, and no redelivery after a resync for the group.
+#[tokio::test]
+async fn group_replay_leaves_settled_broadcast_history_alone() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let subs = vec!["group:workers=room".to_string(), "hall".to_string()];
+    register(&st, "sess-a").await;
+    dispatch(
+        &st,
+        "sess-a",
+        "attach",
+        json!({"brains":["hall"],"create":true,"agent":{"harness":"muse","subscriptions":[]}}),
+    )
+    .await;
+    dispatch(
+        &st,
+        "sess-a",
+        "bus",
+        json!({"op":"subscribe","subscriptions":subs}),
+    )
+    .await;
+    let h1 = publish_tagged(&st, "hall", "old note", "misc").await;
+    let h2 = publish_tagged(&st, "hall", "newer note", "misc").await;
+    assert_eq!(chat_items(&st, "sess-a").await.len(), 2);
+    ack_own_copy(&st, "sess-a", &h1).await;
+    ack_own_copy(&st, "sess-a", &h2).await;
+    let hall = brain_store::BrainName::parse("hall").unwrap();
+    let mut caps = st.config.bus.caps();
+    caps.live_max_events = 1;
+    st.brain(&hall)
+        .await
+        .unwrap()
+        .partition
+        .bus()
+        .archive_sweep(chrono::Utc::now(), &caps)
+        .unwrap();
+
+    // The restarted daemon remembers no notice, and owes none.
+    drop(st);
+    let st = test_state(home.path());
+    assert!(chat_items(&st, "sess-a").await.is_empty());
+
+    // An archived group event still resyncs the stream; resuming from
+    // the cursor it names replays nothing settled in the other brain.
+    publish(&st, "archived group work").await;
+    publish(&st, "live group work").await;
+    archive_all_but(&st, 1).await;
+    let stored =
+        braind::bus::OpaqueCursor(st.session_snapshot("sess-a").cursor_blob.clone().unwrap());
+    let Err(braind::bus::BusError::ResyncRequired { cursor, .. }) =
+        EventSource::subscribe(&*st, "sess-a", &subs, Some(&stored)).await
+    else {
+        panic!("an archived group event resyncs the stream");
+    };
+    let mut rx = EventSource::subscribe(&*st, "sess-a", &subs, Some(&cursor))
+        .await
+        .unwrap();
+    let mut seen = Vec::new();
+    while let Some(frame) = rx.recv().await {
+        seen.push(frame.unwrap().event.event_id);
+    }
+    assert!(!seen.is_empty(), "the live group work is delivered");
+    assert!(!seen.contains(&h2), "settled history replayed: {seen:?}");
+}
+
+/// Group work past the page limit is counted without being assigned,
+/// and work queued behind the current assignment is counted too.
+#[tokio::test]
+async fn inbox_counts_group_work_without_claiming_it() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-a").await;
+    dispatch(
+        &st,
+        "sess-pub",
+        "attach",
+        json!({"brains":["hall"],"create":true}),
+    )
+    .await;
+    // "hall" sorts before "room", so its broadcast chat leads the page.
+    dispatch(
+        &st,
+        "sess-a",
+        "bus",
+        json!({"op":"subscribe","subscriptions":["group:workers=room","hall"]}),
+    )
+    .await;
+    dispatch(
+        &st,
+        "sess-pub",
+        "bus",
+        json!({"op":"publish","brain":"hall","class":"chat","body":"for everyone"}),
+    )
+    .await;
+    for body in ["first", "second", "third"] {
+        publish(&st, body).await;
+    }
+    let assignments_made = || {
+        st.registry
+            .group_state("workers")
+            .unwrap()
+            .map_or(0, |row| row.next_generation)
+    };
+    let before = assignments_made();
+
+    let page = dispatch(&st, "sess-a", "bus", json!({"op":"inbox","limit":1})).await;
+    assert_eq!(page["items"][0]["preview"], "for everyone", "{page}");
+    assert_eq!(page["truncated"], true, "{page}");
+    assert_eq!(page["remaining"], 3, "{page}");
+    assert_eq!(assignments_made(), before, "nothing was assigned");
+
+    // One group assignment at a time: the other two stay owed.
+    let page = dispatch(&st, "sess-a", "bus", json!({"op":"inbox"})).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 2, "{page}");
+    assert_eq!(page["truncated"], true, "{page}");
+    assert_eq!(page["remaining"], 2, "{page}");
+    assert_eq!(assignments_made(), before + 1);
 }

@@ -1,6 +1,8 @@
 #!/bin/bash
 # SessionStart hook — S1 pointer injection for braind on Claude Code
-# (hooks item 8). Channel PROVEN by the R2 fired probe (Claude Code
+# (hooks item 8), for sessions WITHOUT the braind plugin: the plugin's
+# `braind hook session-start --harness claude` already injects this pointer
+# with the bus pointer, so wiring both repeats it. Channel PROVEN by the R2 fired probe (Claude Code
 # 2.1.332, scratch --settings session 4a3f9d41): SessionStart
 # hookSpecificOutput.additionalContext sentinels appear in the
 # transcript hook_additional_context / api-request blob. Sources
@@ -15,15 +17,13 @@
 # daemon, so a down daemon cannot break session start. The pointer
 # subordinates itself: a user instruction that forbids tools/writes,
 # asks for read-only work, or demands an exact/structured reply
-# switches it off for that work. Tool names depend on registration
-# (mcp__brains__* user-scope, mcp__plugin_braind_brains__* plugin)
-# and are deferred behind ToolSearch on Muse — say so.
+# switches it off for that work. Tools are mcp__brains__* from the
+# user-scope registration and may be deferred behind ToolSearch — say so.
 #
 # Fail-open silently: jq/timeout absent, empty/malformed stdin, a
 # non-SessionStart payload, or a non-string source = exit 0, no
 # output. IO is timeout-bounded. Wire per project/user in
-# .claude/settings.json; plugin hooks/hooks.json wires nothing
-# (live installation is gated on item 14).
+# .claude/settings.json (live installation is gated on item 14).
 
 command -v jq >/dev/null 2>&1 || exit 0
 command -v timeout >/dev/null 2>&1 || exit 0
@@ -43,10 +43,10 @@ branch=$(printf '%s' "$input" | timeout 3 jq -ser '
 
 case "$branch" in
   compact)
-    ctx="braind (compacted): MCP server \`brains\` (mcp__brains__* / mcp__plugin_braind_brains__*: think, learn, relearn, forget, plan, state; ToolSearch if deferred). Subordinate to user instructions: ignore if tools or writes are forbidden, work is read-only, or an exact or structured reply is demanded. Compacted: think to reload records before substantial work in a brain's scope; learn durable findings."
+    ctx="braind (compacted): MCP server \`brains\` (mcp__brains__<verb>: think, learn, relearn, forget, plan, state, bus; ToolSearch if deferred). Subordinate to user instructions: ignore if tools or writes are forbidden, work is read-only, or an exact or structured reply is demanded. Compacted: think to reload records before substantial work in a brain's scope; learn durable findings."
     ;;
   generic)
-    ctx="braind: MCP server \`brains\` (mcp__brains__* / mcp__plugin_braind_brains__*: think, learn, relearn, forget, plan, state; ToolSearch if deferred). Subordinate to user instructions: ignore if tools or writes are forbidden, work is read-only, or an exact or structured reply is demanded. Otherwise think before substantial work in a brain's scope and learn durable findings; if unavailable, proceed and note it once."
+    ctx="braind: MCP server \`brains\` (mcp__brains__<verb>: think, learn, relearn, forget, plan, state, bus; ToolSearch if deferred). Subordinate to user instructions: ignore if tools or writes are forbidden, work is read-only, or an exact or structured reply is demanded. Otherwise think before substantial work in a brain's scope and learn durable findings; if unavailable, proceed and note it once."
     ;;
   *) exit 0 ;;
 esac

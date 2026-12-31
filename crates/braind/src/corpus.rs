@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 
 use crate::client::McpClient;
 use crate::config::Config;
+use crate::markdown::{check_fixed_fields, current_from_follow};
 use crate::state::AppState;
 
 /// v0 frontmatter keys carried by the existing corpus and ignored.
@@ -35,13 +36,14 @@ const IGNORED_KEYS: &[&str] = &["requires", "see_also", "role_type", "part_of"];
 const HASH_HEX: usize = 12;
 
 /// Requested transport for `braind corpus import` (T5j):
-/// - `Auto` (default): follows [`Config::grpc_enabled`] — gRPC in a
-///   `--features grpc` build unless `[grpc] enabled = false`; HTTP
-///   otherwise. Never silently falls back from gRPC to HTTP.
-/// - `Grpc`: force the `[grpc]` listener (refuses loudly without the
-///   `grpc` feature).
-/// - `Http`: force the legacy `/mcp` HTTP path (kept selectable through
-///   soak).
+/// - `Auto` (default): gRPC whenever a remote daemon is selected
+///   ([`crate::config::GrpcConfig::selected_remote`]). Otherwise follows
+///   [`Config::grpc_enabled`] for the local daemon — gRPC in a build with
+///   the `grpc` feature unless `[grpc] enabled = false`; HTTP otherwise.
+///   Never silently falls back from gRPC to HTTP.
+/// - `Grpc`: force gRPC (refuses loudly without the `grpc` feature).
+/// - `Http`: force the local daemon's legacy `/mcp` HTTP path (kept
+///   selectable through soak); refuses an explicit `--remote`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CorpusTransport {
     #[default]
@@ -73,9 +75,20 @@ impl CorpusTransport {
         self,
         config: &Config,
         grpc_compiled_in: bool,
+        cli_remote: Option<&str>,
+        env_remote: Option<&str>,
     ) -> Result<ResolvedTransport, String> {
         match self {
-            CorpusTransport::Http => Ok(ResolvedTransport::Http),
+            CorpusTransport::Http => {
+                if cli_remote.is_some_and(|r| !r.trim().is_empty()) {
+                    return Err(
+                        "--remote names a gRPC daemon and cannot be combined with the http \
+                         transport; drop --remote or --transport http"
+                            .into(),
+                    );
+                }
+                Ok(ResolvedTransport::Http)
+            }
             CorpusTransport::Grpc => {
                 if !grpc_compiled_in {
                     Err("corpus import --transport grpc needs the grpc feature; \
@@ -86,7 +99,13 @@ impl CorpusTransport {
                 }
             }
             CorpusTransport::Auto => {
-                if config.grpc_enabled(grpc_compiled_in)? {
+                if config
+                    .grpc
+                    .selected_remote(cli_remote, env_remote)
+                    .is_some()
+                {
+                    CorpusTransport::Grpc.resolve(config, grpc_compiled_in, cli_remote, env_remote)
+                } else if config.grpc_enabled(grpc_compiled_in)? {
                     Ok(ResolvedTransport::Grpc)
                 } else {
                     Ok(ResolvedTransport::Http)
@@ -124,9 +143,8 @@ fn transport_cause(e: &(dyn std::error::Error + 'static)) -> String {
 }
 
 /// Direct `braind.v1` gRPC caller for `braind corpus import` (T5j):
-/// reuses [`crate::grpc::connect`] and [`crate::grpc::collect`], dials
-/// only a resolved loopback `[grpc]` address (v1 bind policy), carries
-/// no bearer token, and never touches `/mcp`.
+/// reuses [`crate::grpc::connect`] and [`crate::grpc::collect`], presents
+/// the home's bearer token and never touches `/mcp`.
 #[cfg(feature = "grpc")]
 pub struct GrpcCaller {
     addr: String,
@@ -154,9 +172,11 @@ impl GrpcCaller {
         Ok(self)
     }
 
-    pub fn for_config(config: &Config) -> Result<Self, String> {
+    /// The local daemon's `[grpc]` listener (loopback only), with the
+    /// bearer token from `<home>/token`.
+    pub fn for_config(home: &Path, config: &Config) -> Result<Self, String> {
         let addrs = crate::config::validate_loopback(&config.grpc.bind, config.grpc.port)?;
-        Ok(Self::new(format!("http://{}", addrs[0])))
+        Self::new(format!("http://{}", addrs[0])).with_token(crate::read_token(home)?)
     }
 
     pub fn for_home(
@@ -485,8 +505,9 @@ enum Outcome {
 }
 
 /// Learn one record, or — when the title is taken — skip it or (update)
-/// revise the current one. Returns the record's pointer (a skipped one's
-/// too: the refusal names it) and what happened.
+/// revise the current one, refusing a changed `kind` or `tier`. Returns
+/// the record's pointer (a skipped one's too: the refusal names it) and
+/// what happened.
 async fn learn_or_revise(
     caller: &mut dyn Caller,
     args: Value,
@@ -505,6 +526,14 @@ async fn learn_or_revise(
     if !update {
         return Ok((r, Outcome::Exists));
     }
+    // relearn keeps the stored kind and tier: compare before revising.
+    let holder = caller
+        .call("think", json!({ "ref": r, "view": "record" }))
+        .await?;
+    let holder = current_from_follow(&holder, &r)
+        .ok_or_else(|| format!("{r}: cannot read the record to revise"))?;
+    let kind = args["kind"].as_str().unwrap_or_default();
+    check_fixed_fields(kind, args["tier"].as_str(), &holder)?;
     let mut changes = json!({
         "body": args["body"], "topics": args["topics"], "tags": args["tags"],
         "evidence": args["evidence"],
@@ -735,14 +764,16 @@ mod tests {
 
         let mut enabled = Config::default();
         enabled.grpc.enabled = Some(true);
-        assert!(CorpusTransport::Auto.resolve(&enabled, false).is_err());
+        assert!(CorpusTransport::Auto
+            .resolve(&enabled, false, None, None)
+            .is_err());
         assert_eq!(
-            CorpusTransport::Auto.resolve(&enabled, true),
+            CorpusTransport::Auto.resolve(&enabled, true, None, None),
             Ok(ResolvedTransport::Grpc)
         );
         // Explicit http still overrides even when [grpc] enabled = true (soak).
         assert_eq!(
-            CorpusTransport::Http.resolve(&enabled, true),
+            CorpusTransport::Http.resolve(&enabled, true, None, None),
             Ok(ResolvedTransport::Http)
         );
     }

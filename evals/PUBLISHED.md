@@ -220,5 +220,102 @@ session (see `crates/braind/tests/hook_stop.rs`).
 
 ## Errata
 
-(none yet — dated entries will be appended here, never edited in
-place.)
+Dated entries are appended here; the sections above are not edited in
+place.
+
+### 2026-12-31: measurement changes (§§1, 3 and 5)
+
+**What changed.**
+
+- Recall@k, MRR and nDCG@10 are measured at depth k: each query asks
+  for 10 results with an explicit budget of 1,000,000 tokens, and each
+  row records how many results came back and whether more matched.
+- The default page budget of `think` is derived from `n` (room for `n`
+  ordinary results, never under 4,096 tokens) instead of a flat 4,096.
+  The same queries under that default are reported as a separate
+  figure, `aggregate.agent_view`.
+- Public suite: each case's brain now also holds 20 topically similar
+  distractors (`crates/brain-evals/fixtures/public/distractors.jsonl`,
+  SHA-256 `5f84b079302ea77a26a44fd18f41397a109641ea94c1189b2fa5ca33cdce5725`;
+  `cases.jsonl` is unchanged), and a ranked answer must come first (a
+  two-part answer: in the top two). The earlier pass mark was the top 5
+  of at most 8 records: a ranker that embeds every text identically
+  passed all 10 cases that need a ranked result, and passes none of
+  them now.
+
+**Fixture figures**, `HashEmbedder(dim=64)`:
+
+| Figure | Published 2026-12-11 | Current |
+|---|---|---|
+| Recall@5 | 0.670 | 0.628 |
+| Recall@10 | 0.861 | 0.785 |
+| MRR | 0.829 | 0.840 |
+| nDCG@10 | 0.7655 | 0.7463 |
+| navigated | 1.000 | 1.000 |
+| routed | 0.9167 | 0.9167 |
+| public accuracy | 1.000 (13/13) | 1.000 (13/13) |
+| mean payload tokens per public case | 354.0 | 3066.5 |
+
+The ranking figures moved with the corpus, not the ranking: chunks are
+now verbatim slices of at most 300 tokens that keep their heading
+lines, and the evaluation chunks and embeds its corpus through the
+production write path. The current agent view equals the current
+depth-k figures: every default page holds ten results.
+
+The payload rise is the distractors: pages now hold ten results. With
+the §4 schema total, which was not re-measured, tokens per answer are
+`5151 / N + 3066.5`. In the §3 tables every accuracy and ranking cell
+is unchanged at 1.000; mean payload is now current 2342.0, shadowed
+3907.7, tombstoned 2354.5, and by turn distance 0: 3287.2, 1-2: 3521.0,
+3+: 2336.2. Public cases now run on brains of 21 to 26 records.
+`evals/results/public-m12.json` remains the 2026-12-11 record.
+
+**The gate** (replaces the separate eval command in §5) is
+`cargo test --workspace`: `crates/brain-evals/tests/cli_flags.rs` runs
+the fixture evaluation with floors nDCG@10 0.746, navigated 1.0, routed
+0.916 and decide 0.90, and the other suites at 1.0.
+
+### 2026-12-31: ranking defaults
+
+**The blend.** `think` ranked by `0.7·z(MaxSim)` and the three priors,
+and did not read the first-stage dense score once the pool was drawn.
+On the production encoders that reranking scored below the dense stage
+it reranks. Under bge-m3 the relevance weight is now split,
+`0.4·z(MaxSim) + 0.3·z(dense)`; with the lexical leg on it is
+`0.32·z(MaxSim) + 0.3·z(dense) + 0.18·z(BM25)`. Production encoders, 36
+graded queries, pool 100 (`evals/results/ablation-candle.json`):
+
+| Dense weight | MaxSim weight | Recall@5 | Recall@10 | MRR | nDCG@10 |
+|---|---|---|---|---|---|
+| dense score alone | n/a | 0.7396 | 0.8611 | 0.9097 | 0.8281 |
+| 0 (rerank alone) | 0.70 | 0.6910 | 0.8125 | 0.9167 | 0.8169 |
+| 0.15 | 0.55 | 0.7326 | 0.8125 | 0.9491 | 0.8387 |
+| 0.30 (shipped) | 0.40 | 0.7465 | 0.8542 | 0.9593 | 0.8555 |
+| 0.45 | 0.25 | 0.7326 | 0.8819 | 0.9454 | 0.8571 |
+| 0.60 | 0.10 | 0.7257 | 0.8611 | 0.9236 | 0.8314 |
+
+On the 16 exact-term queries (`evals/results/candle-ab-m4m5.json`),
+where the dense score alone reads nDCG@10 0.7408, the shipped blend
+reads Recall@5 0.8941, Recall@10 0.9712, MRR 0.9688 and nDCG@10 0.9307.
+The same tree without the dense share read 0.9253, 0.9781, 1.0000 and
+0.9316 (that run is not checked in): one query's first hit moves from
+rank 1 to rank 2, which is why the share stops at 0.30. On 26 title
+lookups, each document's name as the query (a set that is not checked
+in), the document ranks first 26 times with the share and 25 without.
+Pool size, the lexical leg and breadcrumb embedding keep their
+defaults; `evals/README.md` gives their figures.
+
+**The share belongs to the encoder pair.** It is recorded per dense
+model (`brain_embed::dense_rank_share`), and a model that has not been
+measured against the reranker has none. That includes the hash
+embedder of the fixture suites, whose pooled dense vector is mostly
+cross-talk between unrelated tokens (dense score alone: nDCG@10 0.458,
+against 0.828 for bge-m3). Given a share of 0.30 it reads nDCG@10
+0.7254 and fails one two-part public case and two self-tests of the
+shipped seeds, so the fixture figures above and their floors are
+unchanged by this entry: they measure the rerank and the priors.
+
+**Result files.** `evals/results/ablation.json`, `ablation-candle.json`
+and `candle-ab-m4m5.json` hold the runs of this entry. The milestone
+evidence notes (`M*-EVIDENCE.md`) quote the runs they were written
+against.

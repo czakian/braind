@@ -19,8 +19,8 @@ Closed-set `boolean`/`choice`/`rubric` evaluation over shared `blocks`
    1-400 questions, 2-10 `rubric` levels, no `document`.
 3. Modes: `profile` (`gemini`, `openai`, local `openai_compat`, or `fixture`)
    returns `answers[qid]`. `profiles: ["gemini", "openai"]` returns
-   `results[profile].answers[qid]`, `comparisons[qid]`, `summary`; prepares
-   and preflights all profiles before sending any request.
+   `results[profile].answers[qid]`, `comparisons[qid]`, `summary`
+   (`shared_backends`: one model twice); all preflight before any send.
 4. Keep `render_format` default (`structured_xml`, -16.5% tokens). Live calls
    need `gemini_api_key`/`GEMINI_API_KEY`, `openai_api_key`/`OPENAI_API_KEY`
    (`0600`), or local `openai_compat`; `fixture` is offline test data only.

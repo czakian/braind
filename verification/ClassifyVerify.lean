@@ -55,11 +55,14 @@ theorem matchesAll : matchesAllProp := by
 -- Name the list so a failed equality goal does not itself emit every
 -- resource and parser error string as diagnostic text.
 private def expectedVeto : Slice Str :=
-    Array.to_slice (Array.make 29#usize [toStr "(deterministic) timeout",
+    Array.to_slice (Array.make 32#usize [toStr "(deterministic) timeout",
       toStr "maxheartbeats",
       toStr "maximum recursion depth",
       toStr "deep recursion",
       toStr "out of memory",
+      toStr "excessive memory consumption",
+      toStr "(kernel) deterministic timeout",
+      toStr "(kernel) interrupted",
       toStr "unknown module prefix",
       toStr "unknown identifier",
       toStr "lean.unknownidentifier",
@@ -102,11 +105,21 @@ abbrev markerTablesProp : Prop :=
       Array.to_slice (Array.make 2#usize [toStr "'change' tactic failed, pattern", toStr "is not definitionally equal to target"]),
       Array.to_slice (Array.make 2#usize [toStr "Not a definitional equality", toStr "right-hand side"])]) ∧
   classify.ATOMIC =
-    Array.to_slice (Array.make 5#usize [toStr "declaration uses 'sorry'",
+    Array.to_slice (Array.make 4#usize [toStr "declaration uses 'sorry'",
       toStr "declaration uses `sorry`",
       toStr "`simp` made no progress",
-      toStr "No goals to be solved",
-      toStr "(kernel) "]) ∧
+      toStr "No goals to be solved"]) ∧
+  classify.KERNEL =
+    Array.to_slice (Array.make 10#usize [toStr "(kernel) declaration type mismatch",
+      toStr "(kernel) declaration has metavariables",
+      toStr "(kernel) declaration has free variables",
+      toStr "(kernel) function expected",
+      toStr "(kernel) type expected",
+      toStr "(kernel) let-declaration type mismatch",
+      toStr "(kernel) type mismatch at",
+      toStr "(kernel) application type mismatch",
+      toStr "(kernel) invalid projection",
+      toStr "(kernel) type of theorem "]) ∧
   classify.ENGINE =
     Array.to_slice (Array.make 3#usize [toStr "obligation ",
       toStr "unapproved axiom",

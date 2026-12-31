@@ -12,7 +12,9 @@ mod learn;
 mod plan;
 mod think;
 
-pub(crate) use learn::{build_chunk_rows, chunk_body, embed_chunks};
+pub(crate) use learn::{
+    build_chunk_rows, embed_chunks, embed_pieces, repair_unembedded, EMBED_BATCH,
+};
 
 /// Server-level MCP instructions returned from `initialize` on both HTTP
 /// `/mcp` and `braind shim`, covering memory hygiene and pointers to the
@@ -35,12 +37,13 @@ use std::pin::Pin;
 
 use std::sync::Arc;
 
-use brain_core::chunk::{chunk, est_tokens, Chunk, ContentType, DEFAULT_MAX_TOKENS};
+use brain_core::chunk::{chunk_body, Chunk};
 use brain_core::record::Kind;
 use brain_core::{BrainName, NameSpec, Pointer};
 use brain_embed::write::embed_texts;
 use brain_search::{
-    follow, think as think_over, AttachedBrain, FollowOpts, SearchError, ThinkArgs as SearchArgs,
+    backlinks_of, follow, think as think_over, AttachedBrain, FollowOpts, SearchError, Space,
+    ThinkArgs as SearchArgs,
 };
 use brain_store::knowledge::now_ts;
 use brain_store::{ChunkRow, ItemFilter, ItemUpdate, RecordRow, StoreError};
@@ -152,6 +155,51 @@ fn check_standards(
         brain_core::standards::Policy { strict },
     )
     .map_err(|v| refuse(v.to_string()))
+}
+
+/// The most a record may claim while its kind's evidence contract is unmet.
+const UNGROUNDED_CONFIDENCE_CAP: f32 = 0.5;
+
+/// What a write stores about a record's grounding.
+struct Grounding {
+    needs_evidence: bool,
+    confidence: f32,
+}
+
+/// The one evidence path of learn, relearn and pin, after
+/// [`check_standards`]: resolve the citations, then apply the contract
+/// (§8.4). A record that misses it lands flagged, at no more than
+/// [`UNGROUNDED_CONFIDENCE_CAP`]; the seed corpus is exempt. Callers hold
+/// the writing brain's lock.
+async fn ground_evidence(
+    state: &AppState,
+    tier: &str,
+    verdict: &brain_core::standards::Verdict,
+    evidence: &mut [brain_core::record::Evidence],
+    confidence: f32,
+) -> Result<Grounding> {
+    resolve_record_evidence(state, evidence, &verdict.record_pointers).await?;
+    let needs_evidence = verdict.needs_evidence && tier != "seed";
+    Ok(Grounding {
+        needs_evidence,
+        confidence: if needs_evidence {
+            confidence.min(UNGROUNDED_CONFIDENCE_CAP)
+        } else {
+            confidence
+        },
+    })
+}
+
+/// Evidence as a client sent it, minus what only the server may assert:
+/// `interactive_ok` records a human confirmation, and no write verb
+/// witnesses one.
+fn client_evidence(
+    mut evidence: Vec<brain_core::record::Evidence>,
+) -> Vec<brain_core::record::Evidence> {
+    for e in &mut evidence {
+        e.interactive_ok = false;
+    }
+    evidence
 }
 
 /// `record` evidence must RESOLVE (§8.4): the entity is live, a chunk
@@ -387,6 +435,76 @@ async fn resolve_read_set(
     Ok(out)
 }
 
+/// One partition a citation lookup reads, open.
+type CitingBrain = (BrainName, Arc<OpenBrain>);
+
+/// The partitions a follow or a forget looks in for what cites a record:
+/// the record's own brain first, then the named brains, or the session's
+/// attached ones when none are named. A named brain that cannot be opened
+/// refuses. An attached one is left out instead and returned, with the
+/// reason, in the second list: reading or forgetting a record depends on
+/// its own brain, not on every brain the session happens to hold.
+async fn citing_set(
+    state: &AppState,
+    session: &Session,
+    explicit: &[String],
+    own: &BrainName,
+) -> Result<(Vec<CitingBrain>, Vec<(BrainName, String)>)> {
+    let mut set = vec![(own.clone(), state.brain(own).await?)];
+    let mut unsearched = Vec::new();
+    if !explicit.is_empty() {
+        set.extend(
+            resolve_read_set(state, session, Some(explicit))
+                .await?
+                .into_iter()
+                .filter(|(name, _, _)| name != own)
+                .map(|(name, brain, _)| (name, brain)),
+        );
+        return Ok((set, unsearched));
+    }
+    for (name, _) in expand_specs(state, &session.attachments)? {
+        if &name == own {
+            continue;
+        }
+        match state.brain(&name).await {
+            Ok(brain) => set.push((name, brain)),
+            Err(e) => unsearched.push((name, e.to_string())),
+        }
+    }
+    Ok((set, unsearched))
+}
+
+/// The `unsearched` entry of a reply, for the brains [`citing_set`] left
+/// out; absent when every brain was searched.
+fn note_unsearched(reply: &mut Value, unsearched: &[(BrainName, String)]) {
+    if unsearched.is_empty() {
+        return;
+    }
+    if let Some(map) = reply.as_object_mut() {
+        map.insert(
+            "unsearched".into(),
+            unsearched
+                .iter()
+                .map(|(name, error)| json!({ "brain": name.to_string(), "error": error }))
+                .collect(),
+        );
+    }
+}
+
+/// Those partitions as the search layer sees them; citations are not
+/// windowed.
+fn attached(set: &[CitingBrain]) -> Vec<AttachedBrain<'_>> {
+    set.iter()
+        .map(|(name, brain)| AttachedBrain {
+            brain: name.clone(),
+            canonical: brain.canonical.clone(),
+            partition: &brain.partition,
+            knowledge: &brain.knowledge,
+            window_floor: None,
+        })
+        .collect()
+}
+
 // ── exact-plane projections (shared by plan and state) ──────────────────
 
 /// Project one row's text, DEFERRING failure (§6): the SQL write is
@@ -425,9 +543,11 @@ async fn project_deferred(
     }
 }
 
-/// Under the write lock: if any projection is known stale, reconcile the
-/// whole index against the rows before this write's own projection.
+/// Under the write lock: repair chunks an embedder outage left unsearchable,
+/// then, if any projection is known stale, reconcile the whole index against
+/// the rows before this write's own projection.
 async fn reconcile_if_dirty(state: &AppState, brain: &OpenBrain) {
+    learn::repair_unembedded_if_dirty(state, brain).await;
     if !brain.projection_dirty.is_set() {
         return;
     }

@@ -24,7 +24,8 @@ pub use baseline::{
 };
 pub use engine::{
     check_kernel_integrity, check_llbc, check_receipt_freshness_on_disk, lean_path,
-    replay_manifest, replay_manifest_with_workers, toolchain_status, ClaimRecord, CmdOutcome,
+    receipt_with_proof_evidence, replay_manifest, replay_manifest_with_workers, toolchain_status,
+    ClaimRecord, CmdOutcome,
     ComparatorReport, FreshnessReport, LocalReplay, ModuleTiming, ReplayOptions, ReplayProfile,
     ReplayWorkers, ToolProbe, ToolchainReceipt, ToolchainStatus, VerificationReceipt,
     VerifiedObligation, DEFAULT_AENEAS_PIN, PROOF_INDEX_LEAN,

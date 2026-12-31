@@ -437,19 +437,39 @@ replace = """let check_elision_payoff = if !inp.checks.opt_elision_complete {
         ScoreOut::Assessed(0)"""
 
 [[negatives]]
+name = "triage-v2-unanswered-signal-keeps-weight"
+file = "crates/brain-verify/src/triage_kernel.rs"
+find = """fn known_weight(s: Signal, w: u16) -> u16 {
+    match s {
+        Signal::Known(_) => w,
+        Signal::Absent | Signal::Unknown => 0,"""
+replace = """fn known_weight(s: Signal, w: u16) -> u16 {
+    match s {
+        Signal::Known(_) => w,
+        Signal::Absent | Signal::Unknown => w,"""
+
+[[negatives]]
+name = "triage-v2-unanswered-payoff-scored-zero"
+file = "crates/brain-verify/src/triage_kernel.rs"
+find = """} else if !is_known(inp.payoff_elision) {
+        ScoreOut::Unassessed"""
+replace = """} else if !is_known(inp.payoff_elision) {
+        ScoreOut::Assessed(0)"""
+
+[[negatives]]
 name = "triage-v2-pool-spread-ge-off-by-one"
 file = "crates/brain-verify/src/triage_kernel.rs"
 find = "let excessive_spread = spread_bps > max_spread_bps;"
 replace = "let excessive_spread = spread_bps >= max_spread_bps;"
 
 [[negatives]]
-name = "triage-v2-invert-supported-confirmed"
+name = "triage-v2-blocked-coverage-unassessed"
 file = "crates/brain-verify/src/triage_kernel.rs"
 find = "Coverage::Blocked => ScoreOut::Assessed(0),"
 replace = "Coverage::Blocked => ScoreOut::Unassessed,"
 
 [[negatives]]
-name = "triage-v2-payoff-before-tier-sort"
+name = "triage-v2-reverse-tier-order"
 file = "crates/brain-verify/src/triage_kernel.rs"
 find = """if tier_a != tier_b {
         return tier_a > tier_b;
@@ -491,3 +511,38 @@ find = """    if a.len() != b.len() {
 replace = """    if a.len() != b.len() {
         return true;
     }"""
+
+[[negatives]]
+name = "diagnostic-open-kernel-prefix"
+file = "crates/brain-verify/src/classify_kernel.rs"
+find = '"(kernel) declaration type mismatch",'
+replace = '"(kernel) ",'
+expect_substring = "classify.KERNEL ="
+
+[[negatives]]
+name = "advance-returns-old-position"
+file = "crates/brain-store/src/bus/advance.rs"
+find = "    Ok(seq)"
+replace = "    Ok(last)"
+expect_substring = "b := if ↑last ≤ ↑seq then ↑seq else ↑last"
+
+[[negatives]]
+name = "page-reach-drops-lookahead"
+file = "crates/brain-search/src/think/page.rs"
+find = "offset.saturating_add(size).saturating_add(1)"
+replace = "offset.saturating_add(size)"
+expect_substring = "a := ↑Usize.max"
+
+[[negatives]]
+name = "maxsim-keeps-last-match"
+file = "crates/brain-embed/src/maxsim.rs"
+find = "best = S::maximum(best, s.dot(i, j));"
+replace = "best = s.dot(i, j);"
+expect_substring = "op.join (row op dot ↑i ↑j) (dot ↑i ↑j)"
+
+[[negatives]]
+name = "consensus-excludes-half-from-true"
+file = "crates/brain-decide/src/consensus_kernel.rs"
+find = "if p_b_bps >= 5_000 {"
+replace = "if p_b_bps > 5_000 {"
+expect_substring = "pB > 5000#u16"

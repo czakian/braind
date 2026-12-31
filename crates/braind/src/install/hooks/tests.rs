@@ -182,7 +182,9 @@ fn an_unsettled_legacy_record_is_an_interrupted_shell_install_and_refuses() {
         ] {
             let e = e.expect("an unsettled v2 record refuses");
             assert!(e.contains("interrupted shell install"), "{e}");
-            assert!(e.contains("clients/codex/install.sh"), "{e}");
+            assert!(e.contains(&format!("entries that run `{M}`")), "{e}");
+            assert!(e.contains("aside, then rerun"), "{e}");
+            assert!(!e.contains("install.sh"), "{e}");
         }
     }
     put(h.path(), STATE, &legacy(Some(true)));
@@ -329,4 +331,19 @@ fn stage3_continuity_survives_stage3_then_stage2_uninstall_and_v3_without_stop_c
     let p_u2 = plan_uninstall(h.path(), M).unwrap();
     assert!(matches!(p_u2.planned_file(), Planned::Remove));
     assert!(matches!(p_u2.planned_state(), Planned::Remove));
+}
+
+#[test]
+fn apply_refuses_to_overwrite_a_file_changed_since_the_plan() {
+    let h = home();
+    let plan = plan_install(h.path(), M).unwrap_or_else(|e| panic!("{e}"));
+    let theirs = scaffold(1);
+    put(h.path(), "hooks.json", &theirs);
+    let e = plan.apply(false).unwrap_err();
+    assert!(e.contains("changed after it was read"), "{e}");
+    assert_eq!(
+        fs::read_to_string(h.path().join("hooks.json")).unwrap(),
+        theirs
+    );
+    assert!(!h.path().join(STATE).exists());
 }

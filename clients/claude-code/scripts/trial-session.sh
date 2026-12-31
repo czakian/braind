@@ -157,7 +157,7 @@ url="${A[1]}"
 if [[ "$mode" == "http" ]]; then
     curl -fsS -o /dev/null "${url%/mcp}/healthz" \
         || { echo "trial-session: no daemon answering at ${url%/mcp} — is its unit running?" >&2; exit 1; }
-    BRAIND_URL="$url" BRAIND_HOME="$HOME_DIR" exec claude \
+    BRAIND_HOME="$HOME_DIR" exec claude \
         --mcp-config "${A[2]}" \
         --plugin-dir "$PLUGIN_ROOT" \
         --agents "${A[3]}" \

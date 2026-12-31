@@ -172,6 +172,10 @@ pub struct RegisterAgent {
     pub role: Option<String>,
     /// Owner force-reassign: take a live role from its current holder.
     pub force_role: bool,
+    /// The bus subscriptions this registration itself names. `None`
+    /// means the caller supplied none, so whatever the proposed scope
+    /// holds is carried state.
+    pub subscriptions: Option<Vec<String>>,
 }
 
 /// One `role_bindings` row (N2/A4).
@@ -1199,10 +1203,14 @@ impl Registry {
 
     /// Single-transaction registration + role claim + role_state
     /// merge + session_state mirror (A4): existing role_state is
-    /// authoritative — its cursor always wins, its subscriptions
-    /// are unioned with the proposed set (never rolled back by a
-    /// re-claiming ex-holder or shim defaults). Omitting `role`
-    /// releases the agent's live bindings in the same transaction.
+    /// authoritative — its cursor always wins, and its subscriptions
+    /// replace the proposed set unless an already-known session names
+    /// its own (`input.subscriptions`), which then replaces the
+    /// role's. A carried set or a fresh session's launch defaults
+    /// therefore never roll the role back. A role with no state yet
+    /// takes the proposed set; after a switch from another role, only
+    /// the named subscriptions. Omitting `role` releases the agent's
+    /// live bindings in the same transaction.
     /// Returns the final committed session_state for the caller to
     /// mirror into memory.
     pub fn register_and_commit_session_with_role_state<T>(
@@ -1226,11 +1234,6 @@ impl Registry {
         let at = fmt_ts(state.updated_at);
         let registration = register_on_with_lease(&tx, input, &at, lease)?;
         if let Some(b) = &registration.role_binding {
-            let prior_subs: &[String] = prior
-                .as_ref()
-                .and_then(|p| p.state.as_ref())
-                .map(|s| s.subscriptions.as_slice())
-                .unwrap_or(&[]);
             let prior_state_exists = prior.as_ref().is_some_and(|p| p.state.is_some());
             let switched = prior
                 .as_ref()
@@ -1239,25 +1242,20 @@ impl Registry {
             match role_state_on(&tx, &b.role)? {
                 Some(rs) => {
                     state.cursor_blob = rs.cursor_blob.clone();
-                    // Replace only on a genuine explicit change by
-                    // an already-known session (changed versus the
-                    // durable prior set, already prechecked). A fresh
+                    // Replace only when an already-known session names
+                    // its subscriptions (already prechecked). A fresh
                     // cross-parent session and a carried cached set
                     // inherit role_state, so shim defaults and stale
                     // holders cannot roll subscriptions back.
-                    let explicit =
-                        prior_state_exists && state.subscriptions.as_slice() != prior_subs;
-                    if !explicit {
+                    if !(prior_state_exists && input.subscriptions.is_some()) {
                         state.subscriptions = rs.subscriptions.clone();
                     }
                 }
                 None => {
-                    // Brand-new role: carried state from a prior
-                    // role (or a switched session) must not leak in.
-                    if switched || state.subscriptions.as_slice() == prior_subs {
-                        state.subscriptions.clear();
-                    }
+                    // Brand-new role: a session switching from another
+                    // role must not leak that role's set or cursor in.
                     if switched {
+                        state.subscriptions = input.subscriptions.clone().unwrap_or_default();
                         state.cursor_blob = None;
                     }
                 }
@@ -1629,6 +1627,21 @@ impl Registry {
         Ok(changed == 1)
     }
 
+    /// Drop an unfinished claim so the same key can be dispatched
+    /// again, for an effect that wrote nothing and was refused for a
+    /// passing reason. `Ok(false)` when no claimed row exists: a
+    /// completed result is never removed.
+    pub fn receipt_release(&self, session_id: &str, request_id: &str) -> Result<bool> {
+        check_session_id(session_id)?;
+        check_request_id(request_id)?;
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "DELETE FROM receipts WHERE session_id = ?1 AND request_id = ?2 AND status = ?3",
+            params![session_id, request_id, ReceiptStatus::Claimed.as_str()],
+        )?;
+        Ok(changed == 1)
+    }
+
     /// The stored receipt for one key, or `None`.
     pub fn receipt_get(&self, session_id: &str, request_id: &str) -> Result<Option<Receipt>> {
         let conn = self.conn.lock().unwrap();
@@ -1805,6 +1818,33 @@ impl Registry {
         tx.commit()?;
         Ok(())
     }
+    /// Replace one session's stored cursor blob, compare-and-swap on
+    /// `expected`, without recording session activity: the repair of a
+    /// position its source log no longer reaches, which must neither
+    /// revive an expired session nor extend its retention.
+    pub fn rewrite_session_cursor(
+        &self,
+        session_id: &str,
+        expected: &[u8],
+        blob: &[u8],
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "UPDATE session_state SET cursor_blob = ?3 \
+             WHERE session_id = ?1 AND cursor_blob = ?2",
+            params![session_id, expected, blob],
+        )? > 0)
+    }
+
+    /// [`Self::rewrite_session_cursor`] for a role's inherited state.
+    pub fn rewrite_role_cursor(&self, role: &str, expected: &[u8], blob: &[u8]) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "UPDATE role_state SET cursor_blob = ?3 WHERE role = ?1 AND cursor_blob = ?2",
+            params![role, expected, blob],
+        )? > 0)
+    }
+
     pub fn role_state(&self, role: &str) -> Result<Option<RoleState>> {
         let conn = self.conn.lock().unwrap();
         let row = conn
@@ -2073,12 +2113,19 @@ mod tests {
             parent_agent_id: None,
             role: None,
             force_role: false,
+            subscriptions: None,
         }
     }
     fn labels_with_role(session_id: &str, role: &str) -> RegisterAgent {
         let mut l = labels(session_id);
         l.role = Some(role.into());
         l
+    }
+
+    /// A registration that names its own subscriptions.
+    fn naming(mut input: RegisterAgent, subscriptions: &[&str]) -> RegisterAgent {
+        input.subscriptions = Some(subscriptions.iter().map(|s| s.to_string()).collect());
+        input
     }
 
     fn blank_state(session_id: &str, at: DateTime<Utc>) -> SessionState {
@@ -3543,9 +3590,11 @@ CREATE INDEX idx_presence_agent ON presence_events(agent_id, id);
         stale.cursor_blob = Some(vec![1]);
         stale.subscriptions = vec!["skills/".into()];
         let (_, (), fin2) = reg
-            .register_and_commit_session_with_role_state(&input, Duration::from_secs(3600), |_| {
-                Ok((stale, ()))
-            })
+            .register_and_commit_session_with_role_state(
+                &naming(input, &["skills/"]),
+                Duration::from_secs(3600),
+                |_| Ok((stale, ())),
+            )
             .unwrap();
         assert_eq!(fin2.cursor_blob.as_deref(), Some(&[7u8][..]));
         assert_eq!(fin2.subscriptions, ["skills/"]);
@@ -3627,6 +3676,102 @@ CREATE INDEX idx_presence_agent ON presence_events(agent_id, id);
         assert!(fin.subscriptions.is_empty());
         assert!(fin.cursor_blob.is_none());
         assert!(!reg.role_binding("r1").unwrap().unwrap().is_live(t(0)));
+    }
+
+    #[test]
+    fn n2_first_role_claim_keeps_and_stores_the_session_subscriptions() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let mut st = blank_state("s1", t(0));
+        st.subscriptions = vec!["plan/".into()];
+        reg.register_and_commit_session_with_role_state(
+            &labels("s1"),
+            Duration::from_secs(3600),
+            |_| Ok((st.clone(), ())),
+        )
+        .unwrap();
+        // The role-less session claims a role with no state yet,
+        // carrying its set.
+        let (_, (), fin) = reg
+            .register_and_commit_session_with_role_state(
+                &labels_with_role("s1", "r"),
+                Duration::from_secs(3600),
+                |_| Ok((st.clone(), ())),
+            )
+            .unwrap();
+        assert_eq!(fin.subscriptions, ["plan/"]);
+        assert_eq!(
+            reg.role_state("r").unwrap().unwrap().subscriptions,
+            ["plan/"]
+        );
+        assert_eq!(
+            reg.restore("s1")
+                .unwrap()
+                .unwrap()
+                .state
+                .unwrap()
+                .subscriptions,
+            ["plan/"]
+        );
+    }
+
+    #[test]
+    fn n2_switch_to_new_role_takes_only_the_named_subscriptions() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let mut st = blank_state("s1", t(0));
+        st.subscriptions = vec!["plan/".into()];
+        reg.register_and_commit_session_with_role_state(
+            &labels_with_role("s1", "r1"),
+            Duration::from_secs(3600),
+            |_| Ok((st.clone(), ())),
+        )
+        .unwrap();
+        // A merging caller proposes the old set plus the one it names.
+        st.subscriptions.push("skills/".into());
+        let (_, (), fin) = reg
+            .register_and_commit_session_with_role_state(
+                &naming(labels_with_role("s1", "r2"), &["skills/"]),
+                Duration::from_secs(3600),
+                |_| Ok((st, ())),
+            )
+            .unwrap();
+        assert_eq!(fin.subscriptions, ["skills/"]);
+        assert_eq!(
+            reg.role_state("r2").unwrap().unwrap().subscriptions,
+            ["skills/"]
+        );
+    }
+
+    #[test]
+    fn n2_named_set_equal_to_the_session_set_still_replaces_the_role_set() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let mut st = blank_state("s1", t(0));
+        st.subscriptions = vec!["plan/".into()];
+        reg.register_and_commit_session_with_role_state(
+            &labels("s1"),
+            Duration::from_secs(3600),
+            |_| Ok((st.clone(), ())),
+        )
+        .unwrap();
+        // A role that already has state, subscribed to nothing.
+        let (holder, (), _) = reg
+            .register_and_commit_session_with_role_state(
+                &labels_with_role("holder", "r"),
+                Duration::from_secs(3600),
+                |_| Ok((blank_state("holder", t(0)), ())),
+            )
+            .unwrap();
+        reg.end(&holder.agent_id, t(0)).unwrap();
+        let (_, (), fin) = reg
+            .register_and_commit_session_with_role_state(
+                &naming(labels_with_role("s1", "r"), &["plan/"]),
+                Duration::from_secs(3600),
+                |_| Ok((st, ())),
+            )
+            .unwrap();
+        assert_eq!(fin.subscriptions, ["plan/"]);
     }
 
     #[test]
@@ -3716,10 +3861,10 @@ CREATE INDEX idx_presence_agent ON presence_events(agent_id, id);
         )
         .unwrap();
         // Prior session_state subscriptions are empty (blank_state);
-        // an explicit new set differs from that empty prior.
+        // the call names a new set.
         let (_, (), fin) = reg
             .register_and_commit_session_with_role_state(
-                &labels_with_role("s1", "r"),
+                &naming(labels_with_role("s1", "r"), &["skills/"]),
                 Duration::from_secs(3600),
                 |_| {
                     let mut st = blank_state("s1", t(10));

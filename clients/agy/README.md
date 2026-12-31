@@ -275,9 +275,10 @@ clients/agy/install.sh [--dry-run] [--expect-sha256 H] --reinsert-stop-hook FILE
 
 ## Checks
 
-- `scripts/smoke.sh` — static: `bash -n` on scripts, the nine contracts
+- `scripts/smoke.sh` — static: `bash -n` on scripts, the eleven contracts
   (frontmatter exactly `name`+`description`, `ToolName` tokens inside
-  each skill's contract tool set, procedure fetch present, no foreign
+  each skill's contract tool set, the `braind-decide` and
+  `braind-prove-rs` servers named by the skills over them, procedure fetch present, no foreign
   `mcp__` spellings, no `allowed-tools`), alias drift, and
   `hooks/hooks.json` validity plus `hooks/tests/test_session_start.sh`
   (the S1 contract: exactly one `systemMessage` injectStep on

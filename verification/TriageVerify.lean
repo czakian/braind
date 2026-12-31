@@ -46,59 +46,152 @@ def wavg2Nat (a wa b wb : Nat) : Nat := (a * wa + b * wb) / (wa + wb)
 def wavg3Nat (a wa b wb c wc : Nat) : Nat := (a * wa + b * wb + c * wc) / (wa + wb + wc)
 def mulBpNat (x y : Nat) : Nat := (x * y) / 10000
 
+/-! An unanswered signal (`Absent` or `Unknown`) is not a zero: it contributes no
+term to a weighted mean, and a score whose dominant signal is unanswered is
+unassessed. -/
+
+def answered : triage.Signal → Bool
+  | .Known _ => true
+  | .Absent => false
+  | .Unknown => false
+
+/-- The `(value, weight)` terms a signal contributes to a weighted mean. -/
+def term (s : triage.Signal) (w : Nat) : List (Nat × Nat) :=
+  match s with
+  | .Known v => [(v.val, w)]
+  | .Absent => []
+  | .Unknown => []
+
+def meanNat (terms : List (Nat × Nat)) : Nat :=
+  (terms.map fun t => t.1 * t.2).sum / (terms.map Prod.snd).sum
+
 def scoreNat : triage.ScoreOut → Option Nat
   | .Unassessed => none
   | .Assessed v => some v.val
 
-def specEvalV2 (inp : triage.TriageKernelInput) :
-    triage.TriageKernelOut → Prop
-  | out =>
-    let f := fanInFactorNat inp.fan_in_obs
-    let miss :=
-      missingBitNat inp.non_vacuous + missingBitNat inp.postcond_rejects_trivial +
-      missingBitNat inp.has_exec_oracle + missingBitNat inp.has_metamorphic +
-      missingBitNat inp.payoff_elision + missingBitNat inp.payoff_halting +
-      missingBitNat inp.payoff_retry + missingBitNat inp.payoff_fast_path +
-      missingBitNat inp.payoff_upstream + missingBitNat inp.blast_radius
-    let aeneasWant : Option Nat := match inp.coverage with
-      | .Unknown => none
-      | .Blocked => some 0
-      | .SupportedConfirmed =>
-        some (wavg3Nat 10000 2 (sig0Nat inp.non_vacuous) 1 (sig0Nat inp.postcond_rejects_trivial) 1)
-    let elisionWant : Option Nat :=
-      if !inp.checks.opt_elision_complete then none
-      else if !inp.checks.surviving_opt_any then some 0
-      else some (mulBpNat (wavg3Nat 10000 1 (sig0Nat inp.payoff_elision) 6 (sig0Nat inp.blast_radius) 3) f)
-    let haltingWant : Option Nat := match inp.loop_obs with
-      | .Incomplete => none
-      | .Complete hasLoops isRec =>
-        if !hasLoops && !isRec then some 0
-        else some (mulBpNat (wavg3Nat 10000 1 (sig0Nat inp.payoff_halting) 6 (sig0Nat inp.blast_radius) 3) f)
-    let retryWant : Option Nat :=
-      some (wavg2Nat (sig0Nat inp.payoff_retry) 7 (sig0Nat inp.blast_radius) 3)
-    let upstackWant : Option Nat := match inp.fan_in_obs with
-      | .Incomplete => none
-      | .Complete _ =>
-        some (mulBpNat (wavg2Nat (sig0Nat inp.payoff_fast_path) 5 (sig0Nat inp.payoff_upstream) 5) f)
-    let propWant : Option Nat :=
-      some (max (sig0Nat inp.has_exec_oracle) (sig0Nat inp.has_metamorphic))
-    let kaniWant : Option Nat := match inp.coverage with
-      | .Unknown => none
-      | .SupportedConfirmed | .Blocked =>
-        if inp.mut_rec_contract || inp.has_dyn then some 2500
-        else if !inp.checks.mir_complete then none
-        else
-          let base := if inp.checks.known_any || inp.has_unsafe_body then 10000 else 5000
-          some (wavg2Nat base 6 (sig0Nat inp.blast_radius) 4)
-    scoreNat out.aeneas_fit = aeneasWant ∧
-    scoreNat out.check_elision_payoff = elisionWant ∧
-    scoreNat out.halting_payoff = haltingWant ∧
-    scoreNat out.envelope_retry_payoff = retryWant ∧
-    scoreNat out.upstack_refinement_payoff = upstackWant ∧
-    scoreNat out.proptest_fit = propWant ∧
-    scoreNat out.kani_fit = kaniWant ∧
-    out.fan_in_unknown = (match inp.fan_in_obs with | .Incomplete => true | .Complete _ => false) ∧
-    out.missing_count.val = miss
+def aeneasWant (inp : triage.TriageKernelInput) : Option Nat :=
+  match inp.coverage with
+  | .Unknown => none
+  | .Blocked => some 0
+  | .SupportedConfirmed =>
+    some (meanNat ((10000, 2) ::
+      (term inp.non_vacuous 1 ++ term inp.postcond_rejects_trivial 1)))
+
+def elisionWant (inp : triage.TriageKernelInput) : Option Nat :=
+  if !inp.checks.opt_elision_complete then none
+  else if !inp.checks.surviving_opt_any then some 0
+  else if !answered inp.payoff_elision then none
+  else some (mulBpNat
+    (meanNat ((10000, 1) :: (term inp.payoff_elision 6 ++ term inp.blast_radius 3)))
+    (fanInFactorNat inp.fan_in_obs))
+
+def haltingWant (inp : triage.TriageKernelInput) : Option Nat :=
+  match inp.loop_obs with
+  | .Incomplete => none
+  | .Complete hasLoops isRec =>
+    if !hasLoops && !isRec then some 0
+    else if !answered inp.payoff_halting then none
+    else some (mulBpNat
+      (meanNat ((10000, 1) :: (term inp.payoff_halting 6 ++ term inp.blast_radius 3)))
+      (fanInFactorNat inp.fan_in_obs))
+
+def retryWant (inp : triage.TriageKernelInput) : Option Nat :=
+  if !answered inp.payoff_retry then none
+  else some (meanNat (term inp.payoff_retry 7 ++ term inp.blast_radius 3))
+
+def upstackWant (inp : triage.TriageKernelInput) : Option Nat :=
+  match inp.fan_in_obs with
+  | .Incomplete => none
+  | .Complete _ =>
+    if !answered inp.payoff_fast_path && !answered inp.payoff_upstream then none
+    else some (mulBpNat
+      (meanNat (term inp.payoff_fast_path 5 ++ term inp.payoff_upstream 5))
+      (fanInFactorNat inp.fan_in_obs))
+
+/-- The larger of the answered oracle and metamorphic signals, if any. -/
+def propWant (inp : triage.TriageKernelInput) : Option Nat :=
+  ((term inp.has_exec_oracle 1 ++ term inp.has_metamorphic 1).map Prod.fst).max?
+
+def kaniWant (inp : triage.TriageKernelInput) : Option Nat :=
+  match inp.coverage with
+  | .Unknown => none
+  | .SupportedConfirmed | .Blocked =>
+    if inp.mut_rec_contract || inp.has_dyn then some 2500
+    else if !inp.checks.mir_complete then none
+    else
+      let base := if inp.checks.known_any || inp.has_unsafe_body then 10000 else 5000
+      some (meanNat ((base, 6) :: term inp.blast_radius 4))
+
+def specEvalV2 (inp : triage.TriageKernelInput) (out : triage.TriageKernelOut) : Prop :=
+  scoreNat out.aeneas_fit = aeneasWant inp ∧
+  scoreNat out.check_elision_payoff = elisionWant inp ∧
+  scoreNat out.halting_payoff = haltingWant inp ∧
+  scoreNat out.envelope_retry_payoff = retryWant inp ∧
+  scoreNat out.upstack_refinement_payoff = upstackWant inp ∧
+  scoreNat out.proptest_fit = propWant inp ∧
+  scoreNat out.kani_fit = kaniWant inp ∧
+  out.fan_in_unknown = (match inp.fan_in_obs with | .Incomplete => true | .Complete _ => false) ∧
+  out.missing_count.val =
+    missingBitNat inp.non_vacuous + missingBitNat inp.postcond_rejects_trivial +
+    missingBitNat inp.has_exec_oracle + missingBitNat inp.has_metamorphic +
+    missingBitNat inp.payoff_elision + missingBitNat inp.payoff_halting +
+    missingBitNat inp.payoff_retry + missingBitNat inp.payoff_fast_path +
+    missingBitNat inp.payoff_upstream + missingBitNat inp.blast_radius
+
+/-- The weight `known_weight` returns: zero for an unanswered signal. -/
+private def weightNat (s : triage.Signal) (w : Nat) : Nat := if answered s then w else 0
+
+private theorem weightNat_le (s : triage.Signal) (w : Nat) : weightNat s w ≤ w := by
+  unfold weightNat; split <;> omega
+
+private theorem is_known_eq (s : triage.Signal) : triage.is_known s = .ok (answered s) := by
+  cases s <;> rfl
+
+private theorem known_weight_eq (s : triage.Signal) (w : U16) :
+    ∃ r : U16, triage.known_weight s w = .ok r ∧ r.val = weightNat s w.val := by
+  cases s with
+  | Absent => exact ⟨0#u16, rfl, rfl⟩
+  | Unknown => exact ⟨0#u16, rfl, rfl⟩
+  | Known _ => exact ⟨w, rfl, rfl⟩
+
+/-! The kernel writes each mean with zero weights for unanswered signals; these
+identify that arithmetic with the mean over the answered terms. -/
+
+private theorem wavg3_mean (a wa : Nat) (s t : triage.Signal) (wb wc : Nat) :
+    wavg3Nat a wa (sig0Nat s) (weightNat s wb) (sig0Nat t) (weightNat t wc) =
+      meanNat ((a, wa) :: (term s wb ++ term t wc)) := by
+  cases s <;> cases t <;>
+    simp [wavg3Nat, meanNat, term, weightNat, answered, sig0Nat, Nat.add_assoc]
+
+private theorem wavg3_mean_known (a wa wb : Nat) (s t : triage.Signal) (wc : Nat)
+    (hs : answered s = true) :
+    wavg3Nat a wa (sig0Nat s) wb (sig0Nat t) (weightNat t wc) =
+      meanNat ((a, wa) :: (term s wb ++ term t wc)) := by
+  have h : weightNat s wb = wb := by simp [weightNat, hs]
+  rw [← wavg3_mean, h]
+
+private theorem wavg2_mean_base (a wa : Nat) (t : triage.Signal) (wb : Nat) :
+    wavg2Nat a wa (sig0Nat t) (weightNat t wb) = meanNat ((a, wa) :: term t wb) := by
+  cases t <;> simp [wavg2Nat, meanNat, term, weightNat, answered, sig0Nat]
+
+private theorem wavg2_mean (s t : triage.Signal) (wa wb : Nat) :
+    wavg2Nat (sig0Nat s) (weightNat s wa) (sig0Nat t) (weightNat t wb) =
+      meanNat (term s wa ++ term t wb) := by
+  cases s <;> cases t <;> simp [wavg2Nat, meanNat, term, weightNat, answered, sig0Nat]
+
+private theorem wavg2_mean_known (s t : triage.Signal) (wa wb : Nat) (hs : answered s = true) :
+    wavg2Nat (sig0Nat s) wa (sig0Nat t) (weightNat t wb) = meanNat (term s wa ++ term t wb) := by
+  have h : weightNat s wa = wa := by simp [weightNat, hs]
+  rw [← wavg2_mean, h]
+
+private theorem propWant_eq (inp : triage.TriageKernelInput) :
+    propWant inp =
+      if answered inp.has_exec_oracle || answered inp.has_metamorphic then
+        some (max (sig0Nat inp.has_exec_oracle) (sig0Nat inp.has_metamorphic))
+      else none := by
+  unfold propWant
+  cases inp.has_exec_oracle <;> cases inp.has_metamorphic <;>
+    simp [term, answered, sig0Nat, List.max?_cons]
 
 private theorem validate_signal_eq (s : triage.Signal) :
     triage.validate_signal s =
@@ -393,77 +486,109 @@ theorem triageEvalV2 : triageEvalV2Prop := by
       (match inp.coverage with
         | .SupportedConfirmed => do
           let i18 ← triage.sig0 inp.non_vacuous
-          let i19 ← triage.sig0 inp.postcond_rejects_trivial
-          let i20 ← triage.wavg3 10000#u16 2#u16 i18 1#u16 i19 1#u16
-          Result.ok (triage.Coverage.SupportedConfirmed, triage.ScoreOut.Assessed i20)
+          let i19 ← triage.known_weight inp.non_vacuous 1#u16
+          let i20 ← triage.sig0 inp.postcond_rejects_trivial
+          let i21 ← triage.known_weight inp.postcond_rejects_trivial 1#u16
+          let i22 ← triage.wavg3 10000#u16 2#u16 i18 i19 i20 i21
+          Result.ok (triage.Coverage.SupportedConfirmed, triage.ScoreOut.Assessed i22)
         | .Blocked => Result.ok (triage.Coverage.Blocked, triage.ScoreOut.Assessed 0#u16)
         | .Unknown => Result.ok (triage.Coverage.Unknown, triage.ScoreOut.Unassessed))
-      ⦃ p => p.1 = inp.coverage ∧
-        scoreNat p.2 = (match inp.coverage with
-          | .Unknown => none
-          | .Blocked => some 0
-          | .SupportedConfirmed => some (wavg3Nat 10000 2 (sig0Nat inp.non_vacuous) 1 (sig0Nat inp.postcond_rejects_trivial) 1)) ⦄ := by
+      ⦃ p => p.1 = inp.coverage ∧ scoreNat p.2 = aeneasWant inp ⦄ := by
+    unfold aeneasWant
     cases inp.coverage
-    · simp only [hs0, hs1, bind_ok]
-      apply WP.spec_bind (wavg3_spec 10000#u16 2#u16 s0 1#u16 s1 1#u16
-        (by decide) (by omega) (by omega) (by decide) (by decide))
+    · obtain ⟨w0, hw0, hw0v⟩ := known_weight_eq inp.non_vacuous 1#u16
+      obtain ⟨w1, hw1, hw1v⟩ := known_weight_eq inp.postcond_rejects_trivial 1#u16
+      have h1 : (1#u16).val = 1 := rfl
+      have h2 : (2#u16).val = 2 := rfl
+      have := weightNat_le inp.non_vacuous (1#u16).val
+      have := weightNat_le inp.postcond_rejects_trivial (1#u16).val
+      simp only [hs0, hs1, hw0, hw1, bind_ok]
+      apply WP.spec_bind (wavg3_spec 10000#u16 2#u16 s0 w0 s1 w1
+        (by decide) (by omega) (by omega) (by omega) (by omega))
       intro r hr
-      simp [WP.spec_ok, scoreNat, hr.1, hs0v, hs1v]
+      simp only [WP.spec_ok, scoreNat, true_and]
+      rw [hr.1, hs0v, hs1v, hw0v, hw1v]
+      exact congrArg some (wavg3_mean 10000 2 _ _ 1 1)
     · simp [WP.spec_ok, scoreNat]
     · simp [WP.spec_ok, scoreNat]
+  obtain ⟨w93, hw93, hw93v⟩ := known_weight_eq inp.blast_radius 3#u16
+  have hbl3 := weightNat_le inp.blast_radius 3
+  have hw93v' : w93.val = weightNat inp.blast_radius 3 := hw93v
+  have h1 : (1#u16).val = 1 := rfl
+  have h3 : (3#u16).val = 3 := rfl
+  have h6 : (6#u16).val = 6 := rfl
+  have h7 : (7#u16).val = 7 := rfl
+  have h10k : (10000#u16).val = 10000 := rfl
+  -- The block shared by the elision and halting payoffs.
+  have hpayoff (sg : triage.Signal) (s : U16) (hsv : s.val = sig0Nat sg)
+      (hsb : sig0Nat sg ≤ 10000) (hans : answered sg = true) :
+      (do
+        let w ← triage.wavg3 10000#u16 1#u16 s 6#u16 s9 w93
+        let m ← triage.mul_bp w f_bp
+        Result.ok (triage.ScoreOut.Assessed m))
+      ⦃ o => scoreNat o = some (mulBpNat
+        (meanNat ((10000, 1) :: (term sg 6 ++ term inp.blast_radius 3)))
+        (fanInFactorNat inp.fan_in_obs)) ⦄ := by
+    apply WP.spec_bind (wavg3_spec 10000#u16 1#u16 s 6#u16 s9 w93
+      (by decide) (by omega) (by omega) (by omega) (by omega))
+    intro w hw
+    apply WP.spec_bind (mul_bp_spec w f_bp hw.2 hfb)
+    intro m hm
+    simp only [WP.spec_ok, scoreNat]
+    rw [hm.1, hw.1, hf_val, hsv, hs9v, hw93v', h1, h6, h10k,
+      wavg3_mean_known 10000 1 6 sg inp.blast_radius 3 hans]
   have helis_spec :
-      (if inp.checks.opt_elision_complete then do
-        let i18 ← if inp.checks.surviving_opt_any then do
-          let i19 ← triage.sig0 inp.payoff_elision
-          let i20 ← triage.sig0 inp.blast_radius
-          let i21 ← triage.wavg3 10000#u16 1#u16 i19 6#u16 i20 3#u16
-          triage.mul_bp i21 f_bp
-        else Result.ok 0#u16
-        Result.ok (triage.ScoreOut.Assessed i18)
+      (if inp.checks.opt_elision_complete then
+        if inp.checks.surviving_opt_any then do
+          let b ← triage.is_known inp.payoff_elision
+          if b then do
+            let i18 ← triage.sig0 inp.payoff_elision
+            let i19 ← triage.sig0 inp.blast_radius
+            let i20 ← triage.known_weight inp.blast_radius 3#u16
+            let i21 ← triage.wavg3 10000#u16 1#u16 i18 6#u16 i19 i20
+            let i22 ← triage.mul_bp i21 f_bp
+            Result.ok (triage.ScoreOut.Assessed i22)
+          else Result.ok triage.ScoreOut.Unassessed
+        else Result.ok (triage.ScoreOut.Assessed 0#u16)
       else Result.ok triage.ScoreOut.Unassessed)
-      ⦃ eRes => scoreNat eRes = (if !inp.checks.opt_elision_complete then none
-        else if !inp.checks.surviving_opt_any then some 0
-        else some (mulBpNat (wavg3Nat 10000 1 (sig0Nat inp.payoff_elision) 6 (sig0Nat inp.blast_radius) 3) (fanInFactorNat inp.fan_in_obs))) ⦄ := by
+      ⦃ eRes => scoreNat eRes = elisionWant inp ⦄ := by
+    unfold elisionWant
     cases hc1 : inp.checks.opt_elision_complete
-    · simp only [Bool.false_eq_true, ↓reduceIte, Bool.not_false, WP.spec_ok, scoreNat]
+    · simp [WP.spec_ok, scoreNat]
     · cases hc2 : inp.checks.surviving_opt_any
       · simp [WP.spec_ok, scoreNat]
-      · simp only [↓reduceIte, Bool.not_true, Bool.false_eq_true, hs4, hs9, bind_ok, bind_tc_ok]
-        have hinner :
-            (do
-              let w ← triage.wavg3 10000#u16 1#u16 s4 6#u16 s9 3#u16
-              triage.mul_bp w f_bp)
-            ⦃ m => m.val = mulBpNat (wavg3Nat 10000 1 (sig0Nat inp.payoff_elision) 6 (sig0Nat inp.blast_radius) 3) (fanInFactorNat inp.fan_in_obs) ⦄ := by
-          apply WP.spec_bind (wavg3_spec 10000#u16 1#u16 s4 6#u16 s9 3#u16
-            (by decide) (by omega) (by omega) (by decide) (by decide))
-          intro w hw
-          apply WP.spec_mono (mul_bp_spec w f_bp hw.2 hfb)
-          intro m hm
-          rw [hm.1, hw.1, hf_val, hs4v, hs9v]; rfl
-        apply WP.spec_bind hinner
-        intro m hm
-        simp only [WP.spec_ok, scoreNat, hm]
+      · simp only [↓reduceIte, Bool.not_true, Bool.false_eq_true, is_known_eq, bind_ok]
+        cases hans : answered inp.payoff_elision
+        · simp [WP.spec_ok, scoreNat]
+        · simp only [↓reduceIte, Bool.not_true, Bool.false_eq_true, hs4, hs9, hw93, bind_ok]
+          exact hpayoff _ s4 hs4v hb4 hans
   have hhalt_spec :
       (match inp.loop_obs with
         | .Incomplete => Result.ok triage.ScoreOut.Unassessed
-        | .Complete has_loops is_recursive => do
-          let i18 ← if has_loops then do
-            let i19 ← triage.sig0 inp.payoff_halting
-            let i20 ← triage.sig0 inp.blast_radius
-            let i21 ← triage.wavg3 10000#u16 1#u16 i19 6#u16 i20 3#u16
-            triage.mul_bp i21 f_bp
+        | .Complete has_loops is_recursive =>
+          if has_loops then do
+            let b ← triage.is_known inp.payoff_halting
+            if b then do
+              let i18 ← triage.sig0 inp.payoff_halting
+              let i19 ← triage.sig0 inp.blast_radius
+              let i20 ← triage.known_weight inp.blast_radius 3#u16
+              let i21 ← triage.wavg3 10000#u16 1#u16 i18 6#u16 i19 i20
+              let i22 ← triage.mul_bp i21 f_bp
+              Result.ok (triage.ScoreOut.Assessed i22)
+            else Result.ok triage.ScoreOut.Unassessed
           else if is_recursive then do
-            let i19 ← triage.sig0 inp.payoff_halting
-            let i20 ← triage.sig0 inp.blast_radius
-            let i21 ← triage.wavg3 10000#u16 1#u16 i19 6#u16 i20 3#u16
-            triage.mul_bp i21 f_bp
-          else Result.ok 0#u16
-          Result.ok (triage.ScoreOut.Assessed i18))
-      ⦃ hRes => scoreNat hRes = (match inp.loop_obs with
-        | .Incomplete => none
-        | .Complete hasLoops isRec =>
-          if !hasLoops && !isRec then some 0
-          else some (mulBpNat (wavg3Nat 10000 1 (sig0Nat inp.payoff_halting) 6 (sig0Nat inp.blast_radius) 3) (fanInFactorNat inp.fan_in_obs))) ⦄ := by
+            let b ← triage.is_known inp.payoff_halting
+            if b then do
+              let i18 ← triage.sig0 inp.payoff_halting
+              let i19 ← triage.sig0 inp.blast_radius
+              let i20 ← triage.known_weight inp.blast_radius 3#u16
+              let i21 ← triage.wavg3 10000#u16 1#u16 i18 6#u16 i19 i20
+              let i22 ← triage.mul_bp i21 f_bp
+              Result.ok (triage.ScoreOut.Assessed i22)
+            else Result.ok triage.ScoreOut.Unassessed
+          else Result.ok (triage.ScoreOut.Assessed 0#u16))
+      ⦃ hRes => scoreNat hRes = haltingWant inp ⦄ := by
+    unfold haltingWant
     cases inp.loop_obs with
     | Incomplete => simp only [WP.spec_ok, scoreNat]
     | Complete hl hr =>
@@ -471,45 +596,125 @@ theorem triageEvalV2 : triageEvalV2Prop := by
       · simp [WP.spec_ok, scoreNat]
       all_goals (
         simp only [↓reduceIte, Bool.not_true, Bool.not_false, Bool.false_and, Bool.true_and,
-          Bool.false_eq_true, hs5, hs9, bind_ok, bind_tc_ok]
-        have hinner :
-            (do
-              let w ← triage.wavg3 10000#u16 1#u16 s5 6#u16 s9 3#u16
-              triage.mul_bp w f_bp)
-            ⦃ m => m.val = mulBpNat (wavg3Nat 10000 1 (sig0Nat inp.payoff_halting) 6 (sig0Nat inp.blast_radius) 3) (fanInFactorNat inp.fan_in_obs) ⦄ := by
-          apply WP.spec_bind (wavg3_spec 10000#u16 1#u16 s5 6#u16 s9 3#u16
-            (by decide) (by omega) (by omega) (by decide) (by decide))
-          intro w hw
-          apply WP.spec_mono (mul_bp_spec w f_bp hw.2 hfb)
-          intro m hm
-          rw [hm.1, hw.1, hf_val, hs5v, hs9v]; rfl
-        apply WP.spec_bind hinner
-        intro m hm
-        simp only [WP.spec_ok, scoreNat, hm])
+          Bool.false_eq_true, is_known_eq, bind_ok]
+        cases hans : answered inp.payoff_halting
+        · simp [WP.spec_ok, scoreNat]
+        · simp only [↓reduceIte, Bool.not_true, Bool.false_eq_true, hs5, hs9, hw93, bind_ok]
+          exact hpayoff _ s5 hs5v hb5 hans)
+  have hretry_spec :
+      (if answered inp.payoff_retry then do
+        let i18 ← triage.sig0 inp.payoff_retry
+        let i19 ← triage.sig0 inp.blast_radius
+        let i20 ← triage.known_weight inp.blast_radius 3#u16
+        let i21 ← triage.wavg2 i18 7#u16 i19 i20
+        Result.ok (triage.ScoreOut.Assessed i21)
+      else Result.ok triage.ScoreOut.Unassessed)
+      ⦃ rRes => scoreNat rRes = retryWant inp ⦄ := by
+    unfold retryWant
+    cases hans : answered inp.payoff_retry
+    · simp [WP.spec_ok, scoreNat]
+    · simp only [↓reduceIte, Bool.not_true, Bool.false_eq_true, hs6, hs9, hw93, bind_ok]
+      apply WP.spec_bind (wavg2_spec s6 7#u16 s9 w93 (by omega) (by omega) (by omega) (by omega))
+      intro r hr
+      simp only [WP.spec_ok, scoreNat]
+      rw [hr.1, hs6v, hs9v, hw93v', h7,
+        wavg2_mean_known inp.payoff_retry inp.blast_radius 7 3 hans]
   have hup_spec (ou : triage.ObsU32) (hou : ou = inp.fan_in_obs) :
       (match ou with
         | .Incomplete => Result.ok triage.ScoreOut.Unassessed
         | .Complete _ => do
-          let i21 ← triage.sig0 inp.payoff_fast_path
-          let i22 ← triage.sig0 inp.payoff_upstream
-          let i23 ← triage.wavg2 i21 5#u16 i22 5#u16
-          let i24 ← triage.mul_bp i23 f_bp
-          Result.ok (triage.ScoreOut.Assessed i24))
-      ⦃ uRes => scoreNat uRes = (match inp.fan_in_obs with
-        | .Incomplete => none
-        | .Complete _ =>
-          some (mulBpNat (wavg2Nat (sig0Nat inp.payoff_fast_path) 5 (sig0Nat inp.payoff_upstream) 5) (fanInFactorNat inp.fan_in_obs))) ⦄ := by
+          let b1 ← triage.is_known inp.payoff_fast_path
+          if b1 then do
+            let i18 ← triage.sig0 inp.payoff_fast_path
+            let i19 ← triage.known_weight inp.payoff_fast_path 5#u16
+            let i20 ← triage.sig0 inp.payoff_upstream
+            let i21 ← triage.known_weight inp.payoff_upstream 5#u16
+            let i22 ← triage.wavg2 i18 i19 i20 i21
+            let i23 ← triage.mul_bp i22 f_bp
+            Result.ok (triage.ScoreOut.Assessed i23)
+          else do
+            let b2 ← triage.is_known inp.payoff_upstream
+            if b2 then do
+              let i18 ← triage.sig0 inp.payoff_fast_path
+              let i19 ← triage.known_weight inp.payoff_fast_path 5#u16
+              let i20 ← triage.sig0 inp.payoff_upstream
+              let i21 ← triage.known_weight inp.payoff_upstream 5#u16
+              let i22 ← triage.wavg2 i18 i19 i20 i21
+              let i23 ← triage.mul_bp i22 f_bp
+              Result.ok (triage.ScoreOut.Assessed i23)
+            else Result.ok triage.ScoreOut.Unassessed)
+      ⦃ uRes => scoreNat uRes = upstackWant inp ⦄ := by
     subst hou
+    unfold upstackWant
     cases hfi : inp.fan_in_obs with
     | Incomplete => simp only [WP.spec_ok, scoreNat]
     | Complete n =>
-      simp only [hs7, hs8, bind_ok]
-      apply WP.spec_bind (wavg2_spec s7 5#u16 s8 5#u16
-        (by omega) (by omega) (by decide) (by decide))
-      intro w hw
-      apply WP.spec_bind (mul_bp_spec w f_bp hw.2 hfb)
-      intro m hm
-      simp [hfi, WP.spec_ok, scoreNat, hm.1, hw.1, hf_val, hs7v, hs8v]
+      obtain ⟨wf, hwf, hwfv⟩ := known_weight_eq inp.payoff_fast_path 5#u16
+      obtain ⟨wu, hwu, hwuv⟩ := known_weight_eq inp.payoff_upstream 5#u16
+      have h5 : (5#u16).val = 5 := rfl
+      rw [h5] at hwfv hwuv
+      have hfle := weightNat_le inp.payoff_fast_path 5
+      have hule := weightNat_le inp.payoff_upstream 5
+      have hmean (hpos : wf.val + wu.val > 0) :
+          (do
+            let i18 ← triage.sig0 inp.payoff_fast_path
+            let i19 ← triage.known_weight inp.payoff_fast_path 5#u16
+            let i20 ← triage.sig0 inp.payoff_upstream
+            let i21 ← triage.known_weight inp.payoff_upstream 5#u16
+            let i22 ← triage.wavg2 i18 i19 i20 i21
+            let i23 ← triage.mul_bp i22 f_bp
+            Result.ok (triage.ScoreOut.Assessed i23))
+          ⦃ uRes => scoreNat uRes = some (mulBpNat
+            (meanNat (term inp.payoff_fast_path 5 ++ term inp.payoff_upstream 5))
+            (fanInFactorNat (.Complete n))) ⦄ := by
+        simp only [hs7, hs8, hwf, hwu, bind_ok]
+        apply WP.spec_bind (wavg2_spec s7 wf s8 wu (by omega) (by omega) hpos (by omega))
+        intro w hw
+        apply WP.spec_bind (mul_bp_spec w f_bp hw.2 hfb)
+        intro m hm
+        simp only [WP.spec_ok, scoreNat]
+        rw [hm.1, hw.1, hf_val, hfi, hs7v, hs8v, hwfv, hwuv, wavg2_mean]
+      simp only [is_known_eq, bind_ok]
+      cases hfa : answered inp.payoff_fast_path
+      · cases hua : answered inp.payoff_upstream
+        · simp [WP.spec_ok, scoreNat]
+        · simp only [↓reduceIte, Bool.not_true, Bool.not_false, Bool.and_false, Bool.false_eq_true]
+          refine hmean ?_
+          have : wu.val = 5 := by simp [hwuv, weightNat, hua]
+          omega
+      · simp only [↓reduceIte, Bool.not_true, Bool.false_and, Bool.false_eq_true]
+        refine hmean ?_
+        have : wf.val = 5 := by simp [hwfv, weightNat, hfa]
+        omega
+  have hprop_spec :
+      (if answered inp.has_exec_oracle then do
+        let i18 ← if s2 >= s3 then Result.ok s2 else Result.ok s3
+        Result.ok (triage.ScoreOut.Assessed i18)
+      else do
+        let b2 ← triage.is_known inp.has_metamorphic
+        if b2 then do
+          let i18 ← if s2 >= s3 then Result.ok s2 else Result.ok s3
+          Result.ok (triage.ScoreOut.Assessed i18)
+        else Result.ok triage.ScoreOut.Unassessed)
+      ⦃ pRes => scoreNat pRes = propWant inp ⦄ := by
+    have hmax :
+        (do
+          let i18 ← if s2 >= s3 then Result.ok s2 else Result.ok s3
+          Result.ok (triage.ScoreOut.Assessed i18))
+        ⦃ pRes => scoreNat pRes =
+          some (max (sig0Nat inp.has_exec_oracle) (sig0Nat inp.has_metamorphic)) ⦄ := by
+      apply WP.spec_bind hmax_spec
+      intro r hr
+      simp only [WP.spec_ok, scoreNat, hr]
+    rw [propWant_eq]
+    simp only [is_known_eq, bind_ok]
+    cases ho : answered inp.has_exec_oracle
+    · cases hm : answered inp.has_metamorphic
+      · simp [WP.spec_ok, scoreNat]
+      · simp only [↓reduceIte, Bool.or_true, Bool.false_eq_true]
+        exact hmax
+    · simp only [↓reduceIte, Bool.true_or]
+      exact hmax
   -- Reduce the outer `fan_in_obs` match so `ou = inp.fan_in_obs` and `fan_in_unknown` are concrete.
   have hfi_pair :
       (match inp.fan_in_obs with
@@ -534,29 +739,40 @@ theorem triageEvalV2 : triageEvalV2Prop := by
   intro eRes he_s
   apply WP.spec_bind hhalt_spec
   intro hRes hh_s
-  simp only [hs6, hs9, bind_ok]
-  apply WP.spec_bind (wavg2_spec s6 7#u16 s9 3#u16 (by omega) (by omega) (by decide) (by decide))
-  rintro retR ⟨hret_v, _⟩
+  simp only [is_known_eq inp.payoff_retry, bind_ok]
+  apply WP.spec_bind hretry_spec
+  intro retR hret_s
   apply WP.spec_bind (hup_spec inp.fan_in_obs rfl)
   intro uRes hu_s
   apply WP.spec_bind (show triage.sig0 inp.has_exec_oracle ⦃ x => x = s2 ⦄ by simp only [hs2, WP.spec_ok])
   rintro _ rfl
   apply WP.spec_bind (show triage.sig0 inp.has_metamorphic ⦃ x => x = s3 ⦄ by simp only [hs3, WP.spec_ok])
   rintro _ rfl
-  apply WP.spec_bind hmax_spec
+  simp only [is_known_eq inp.has_exec_oracle, bind_ok]
+  apply WP.spec_bind hprop_spec
   intro pRes hp_s
   let mkOut (kf : triage.ScoreOut) : core.result.Result triage.TriageKernelOut U8 :=
     core.result.Result.Ok {
       aeneas_fit := aRes
       check_elision_payoff := eRes
       halting_payoff := hRes
-      envelope_retry_payoff := triage.ScoreOut.Assessed retR
+      envelope_retry_payoff := retR
       upstack_refinement_payoff := uRes
-      proptest_fit := triage.ScoreOut.Assessed pRes
+      proptest_fit := pRes
       kani_fit := kf
       fan_in_unknown := fan_in_unknown
       missing_count := miss
     }
+  have hmk (kf : triage.ScoreOut) (hk : scoreNat kf = kaniWant inp) :
+      (Result.ok (mkOut kf)) ⦃ res => match res with
+        | core.result.Result.Ok out => specEvalV2 inp out
+        | core.result.Result.Err _ => False ⦄ := by
+    simp only [WP.spec_ok, mkOut]
+    exact ⟨ha_s, he_s, hh_s, hret_s, hu_s, hp_s, hk, hfu, hmiss_eq⟩
+  obtain ⟨w94, hw94, hw94v⟩ := known_weight_eq inp.blast_radius 4#u16
+  have h4 : (4#u16).val = 4 := rfl
+  rw [h4] at hw94v
+  have hbl4 := weightNat_le inp.blast_radius 4
   have hbranch (hnotU : inp.coverage ≠ triage.Coverage.Unknown) :
       (if inp.mut_rec_contract = true then
         Result.ok (mkOut (triage.ScoreOut.Assessed 2500#u16))
@@ -567,85 +783,59 @@ theorem triageEvalV2 : triageEvalV2Prop := by
           if inp.checks.known_any = true then Result.ok 10000#u16
           else if inp.has_unsafe_body = true then Result.ok 10000#u16
           else Result.ok 5000#u16
-        let i22 ← triage.wavg2 base 6#u16 s9 4#u16
-        Result.ok (mkOut (triage.ScoreOut.Assessed i22))
+        let i18 ← triage.sig0 inp.blast_radius
+        let i19 ← triage.known_weight inp.blast_radius 4#u16
+        let i20 ← triage.wavg2 base 6#u16 i18 i19
+        Result.ok (mkOut (triage.ScoreOut.Assessed i20))
       else
         Result.ok (mkOut triage.ScoreOut.Unassessed))
       ⦃ res => match res with | core.result.Result.Ok out => specEvalV2 inp out | core.result.Result.Err _ => False ⦄ := by
-    have h7 : (7#u16).val = 7 := rfl
-    have h3 : (3#u16).val = 3 := rfl
     have h6 : (6#u16).val = 6 := rfl
-    have h4 : (4#u16).val = 4 := rfl
-    have h5k : (5000#u16).val = 5000 := rfl
-    have h10k : (10000#u16).val = 10000 := rfl
     have h2500 : (2500#u16).val = 2500 := rfl
-    cases hm : inp.mut_rec_contract <;> cases hd : inp.has_dyn
-    · cases hmir : inp.checks.mir_complete
-      · simp only [Bool.false_eq_true, ↓reduceIte, Bool.or_self, Bool.not_false,
-          WP.spec_ok, mkOut, specEvalV2, scoreNat, hret_v, hp_s, hmiss_eq, hfu, hs6v, hs9v,
-          h7, h3]
-        refine ⟨ha_s, he_s, hh_s, trivial, hu_s, trivial, ?_, trivial, trivial⟩
-        cases hcov : inp.coverage
-        · simp [hm, hd, hmir]
-        · simp [hm, hd, hmir]
-        · exact absurd hcov hnotU
-      · cases hkn : inp.checks.known_any <;> cases huns : inp.has_unsafe_body
-        · simp only [Bool.false_eq_true, ↓reduceIte, Bool.or_self, Bool.not_true, bind_ok]
-          apply WP.spec_bind (wavg2_spec 5000#u16 6#u16 s9 4#u16
-            (by decide) (by omega) (by decide) (by decide))
-          rintro w ⟨hw_v, _⟩
-          simp only [WP.spec_ok, mkOut, specEvalV2, scoreNat, hret_v, hp_s, hmiss_eq, hfu,
-            hm, hd, hmir, hkn, huns, hw_v, hs6v, hs9v, h7, h3, h6, h4, h5k,
-            Bool.or_self, Bool.false_eq_true, Bool.not_true, ↓reduceIte]
-          refine ⟨ha_s, he_s, hh_s, trivial, hu_s, trivial, ?_, trivial, trivial⟩
-          cases hcov : inp.coverage
-          · simp [hm, hd, hmir, hkn, huns]
-          · simp [hm, hd, hmir, hkn, huns]
-          · exact absurd hcov hnotU
-        · simp only [Bool.false_eq_true, ↓reduceIte, Bool.or_self, Bool.or_true, Bool.not_true, bind_ok]
-          apply WP.spec_bind (wavg2_spec 10000#u16 6#u16 s9 4#u16
-            (by decide) (by omega) (by decide) (by decide))
-          rintro w ⟨hw_v, _⟩
-          simp only [WP.spec_ok, mkOut, specEvalV2, scoreNat, hret_v, hp_s, hmiss_eq, hfu,
-            hm, hd, hmir, hkn, huns, hw_v, hs6v, hs9v, h7, h3, h6, h4, h10k,
-            Bool.or_self, Bool.or_true, Bool.false_eq_true, Bool.not_true, ↓reduceIte]
-          refine ⟨ha_s, he_s, hh_s, trivial, hu_s, trivial, ?_, trivial, trivial⟩
-          cases hcov : inp.coverage
-          · simp [hm, hd, hmir, hkn, huns]
-          · simp [hm, hd, hmir, hkn, huns]
-          · exact absurd hcov hnotU
-        · simp only [Bool.false_eq_true, ↓reduceIte, Bool.or_self, Bool.or_false, Bool.true_or, Bool.not_true, bind_ok]
-          apply WP.spec_bind (wavg2_spec 10000#u16 6#u16 s9 4#u16
-            (by decide) (by omega) (by decide) (by decide))
-          rintro w ⟨hw_v, _⟩
-          simp only [WP.spec_ok, mkOut, specEvalV2, scoreNat, hret_v, hp_s, hmiss_eq, hfu,
-            hm, hd, hmir, hkn, huns, hw_v, hs6v, hs9v, h7, h3, h6, h4, h10k,
-            Bool.or_self, Bool.or_false, Bool.true_or, Bool.false_eq_true, Bool.not_true, ↓reduceIte]
-          refine ⟨ha_s, he_s, hh_s, trivial, hu_s, trivial, ?_, trivial, trivial⟩
-          cases hcov : inp.coverage
-          · simp [hm, hd, hmir, hkn, huns]
-          · simp [hm, hd, hmir, hkn, huns]
-          · exact absurd hcov hnotU
-        · simp only [Bool.false_eq_true, ↓reduceIte, Bool.or_self, Bool.or_true, Bool.true_or, Bool.not_true, bind_ok]
-          apply WP.spec_bind (wavg2_spec 10000#u16 6#u16 s9 4#u16
-            (by decide) (by omega) (by decide) (by decide))
-          rintro w ⟨hw_v, _⟩
-          simp only [WP.spec_ok, mkOut, specEvalV2, scoreNat, hret_v, hp_s, hmiss_eq, hfu,
-            hm, hd, hmir, hkn, huns, hw_v, hs6v, hs9v, h7, h3, h6, h4, h10k,
-            Bool.or_self, Bool.or_true, Bool.true_or, Bool.false_eq_true, Bool.not_true, ↓reduceIte]
-          refine ⟨ha_s, he_s, hh_s, trivial, hu_s, trivial, ?_, trivial, trivial⟩
-          cases hcov : inp.coverage
-          · simp [hm, hd, hmir, hkn, huns]
-          · simp [hm, hd, hmir, hkn, huns]
-          · exact absurd hcov hnotU
-    all_goals
-      simp only [↓reduceIte, Bool.false_eq_true, Bool.or_true, Bool.true_or, WP.spec_ok, mkOut,
-        specEvalV2, scoreNat, hret_v, hp_s, hmiss_eq, hfu, hm, hd, hs6v, hs9v, h7, h3, h2500]
-      refine ⟨ha_s, he_s, hh_s, trivial, hu_s, trivial, ?_, trivial, trivial⟩
+    have hwant : kaniWant inp =
+        if inp.mut_rec_contract || inp.has_dyn then some 2500
+        else if !inp.checks.mir_complete then none
+        else some (meanNat
+          ((if inp.checks.known_any || inp.has_unsafe_body then 10000 else 5000, 6) ::
+            term inp.blast_radius 4)) := by
+      unfold kaniWant
       cases hcov : inp.coverage
-      · simp [hm, hd]
-      · simp [hm, hd]
+      · rfl
+      · rfl
       · exact absurd hcov hnotU
+    have hscored (base : U16) (hb : base.val ≤ 10000)
+        (hbase : base.val = if inp.checks.known_any || inp.has_unsafe_body then 10000 else 5000)
+        (hm : inp.mut_rec_contract = false) (hd : inp.has_dyn = false)
+        (hmir : inp.checks.mir_complete = true) :
+        (do
+          let i20 ← triage.wavg2 base 6#u16 s9 w94
+          Result.ok (mkOut (triage.ScoreOut.Assessed i20)))
+        ⦃ res => match res with
+          | core.result.Result.Ok out => specEvalV2 inp out
+          | core.result.Result.Err _ => False ⦄ := by
+      apply WP.spec_bind (wavg2_spec base 6#u16 s9 w94 hb (by omega) (by omega) (by omega))
+      intro r hr
+      apply hmk
+      rw [hwant]
+      simp only [hm, hd, hmir, Bool.or_self, Bool.false_eq_true, Bool.not_true, ↓reduceIte, scoreNat]
+      rw [hr.1, hbase, hs9v, hw94v, h6, wavg2_mean_base]
+    cases hm : inp.mut_rec_contract <;> cases hd : inp.has_dyn
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      cases hmir : inp.checks.mir_complete
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        apply hmk
+        rw [hwant]
+        simp [hm, hd, hmir, scoreNat]
+      · simp only [↓reduceIte, hs9, hw94]
+        cases hkn : inp.checks.known_any <;> cases huns : inp.has_unsafe_body
+        all_goals (
+          simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
+          exact hscored _ (by decide) (by simp [hkn, huns]) hm hd hmir)
+    all_goals (
+      simp only [↓reduceIte, Bool.false_eq_true]
+      apply hmk
+      rw [hwant]
+      simp [hm, hd, scoreNat])
   have hfinal :
       (match inp.coverage with
         | triage.Coverage.SupportedConfirmed =>
@@ -656,8 +846,10 @@ theorem triageEvalV2 : triageEvalV2Prop := by
               if inp.checks.known_any = true then Result.ok 10000#u16
               else if inp.has_unsafe_body = true then Result.ok 10000#u16
               else Result.ok 5000#u16
-            let i22 ← triage.wavg2 base 6#u16 s9 4#u16
-            Result.ok (mkOut (triage.ScoreOut.Assessed i22))
+            let i18 ← triage.sig0 inp.blast_radius
+            let i19 ← triage.known_weight inp.blast_radius 4#u16
+            let i20 ← triage.wavg2 base 6#u16 i18 i19
+            Result.ok (mkOut (triage.ScoreOut.Assessed i20))
           else Result.ok (mkOut triage.ScoreOut.Unassessed)
         | triage.Coverage.Blocked =>
           if inp.mut_rec_contract = true then Result.ok (mkOut (triage.ScoreOut.Assessed 2500#u16))
@@ -667,8 +859,10 @@ theorem triageEvalV2 : triageEvalV2Prop := by
               if inp.checks.known_any = true then Result.ok 10000#u16
               else if inp.has_unsafe_body = true then Result.ok 10000#u16
               else Result.ok 5000#u16
-            let i22 ← triage.wavg2 base 6#u16 s9 4#u16
-            Result.ok (mkOut (triage.ScoreOut.Assessed i22))
+            let i18 ← triage.sig0 inp.blast_radius
+            let i19 ← triage.known_weight inp.blast_radius 4#u16
+            let i20 ← triage.wavg2 base 6#u16 i18 i19
+            Result.ok (mkOut (triage.ScoreOut.Assessed i20))
           else Result.ok (mkOut triage.ScoreOut.Unassessed)
         | triage.Coverage.Unknown =>
           Result.ok (mkOut triage.ScoreOut.Unassessed))
@@ -676,13 +870,7 @@ theorem triageEvalV2 : triageEvalV2Prop := by
     cases hcov : inp.coverage
     · exact hbranch (by simp [hcov])
     · exact hbranch (by simp [hcov])
-    · have h7 : (7#u16).val = 7 := rfl
-      have h3 : (3#u16).val = 3 := rfl
-      simp only [WP.spec_ok, mkOut, specEvalV2, scoreNat, hcov, hret_v,
-        hp_s, hmiss_eq, hfu, hs6v, hs9v, h7, h3]
-      simp only [scoreNat, hcov] at ha_s
-      simp only [scoreNat] at he_s hh_s hu_s
-      exact ⟨ha_s, he_s, hh_s, trivial, hu_s, trivial, trivial, trivial, trivial⟩
+    · exact hmk _ (by simp [kaniWant, hcov, scoreNat])
   exact hfinal
 
 #print axioms triageEvalV2
@@ -711,19 +899,37 @@ private theorem specValidate_signals {inp : triage.TriageKernelInput} (hv : spec
   cases h9 : signalValid inp.blast_radius <;> simp [h9] at hv
   exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-private theorem wavg3Nat_le_10000 {a wa b wb c wc : Nat}
-    (ha : a ≤ 10000) (hb : b ≤ 10000) (hc : c ≤ 10000) (_hw : 0 < wa + wb + wc) :
-    wavg3Nat a wa b wb c wc ≤ 10000 := by
-  unfold wavg3Nat
+private theorem meanNat_le_10000 (terms : List (Nat × Nat)) (h : ∀ t ∈ terms, t.1 ≤ 10000) :
+    meanNat terms ≤ 10000 := by
+  unfold meanNat
   apply Nat.div_le_of_le_mul
-  nlinarith
+  induction terms with
+  | nil => simp
+  | cons t ts ih =>
+    simp only [List.map_cons, List.sum_cons]
+    have := ih (fun x hx => h x (List.mem_cons_of_mem _ hx))
+    have ht := h t (by simp)
+    nlinarith
 
-private theorem wavg2Nat_le_10000 {a wa b wb : Nat}
-    (ha : a ≤ 10000) (hb : b ≤ 10000) (_hw : 0 < wa + wb) :
-    wavg2Nat a wa b wb ≤ 10000 := by
-  unfold wavg2Nat
-  apply Nat.div_le_of_le_mul
-  nlinarith
+private theorem term_le_10000 (s : triage.Signal) (w : Nat) (hv : signalValid s = true) :
+    ∀ t ∈ term s w, t.1 ≤ 10000 := by
+  cases s with
+  | Absent => simp [term]
+  | Unknown => simp [term]
+  | Known v =>
+    simp only [signalValid, decide_eq_true_eq] at hv
+    simp [term, hv]
+
+private theorem mean_two_signals_le_10000 (a wa : Nat) (s t : triage.Signal) (wb wc : Nat)
+    (ha : a ≤ 10000) (hs : signalValid s = true) (ht : signalValid t = true) :
+    meanNat ((a, wa) :: (term s wb ++ term t wc)) ≤ 10000 := by
+  apply meanNat_le_10000
+  intro x hx
+  rcases List.mem_cons.mp hx with rfl | hx
+  · exact ha
+  · rcases List.mem_append.mp hx with hx | hx
+    · exact term_le_10000 s wb hs x hx
+    · exact term_le_10000 t wc ht x hx
 
 private theorem mulBpNat_le_10000 {x y : Nat} (hx : x ≤ 10000) (hy : y ≤ 10000) :
     mulBpNat x y ≤ 10000 := by
@@ -756,13 +962,17 @@ theorem aeneasFitBounds : aeneasFitBoundsProp := by
   | Err _ => exact hres
   | Ok out =>
     have ha := hres.1
+    unfold aeneasWant at ha
     cases hcov : inp.coverage <;> simp only [hcov] at ha ⊢
     · cases hf : out.aeneas_fit <;> simp only [hf, scoreNat] at ha ⊢
       · simp at ha
       · have hv := Option.some.inj ha
         have h0 := sig0_le_of_valid _ hsig.1
         have h1 := sig0_le_of_valid _ hsig.2.1
-        rw [hv]; unfold wavg3Nat; constructor <;> omega
+        rw [hv]
+        revert h0 h1
+        cases inp.non_vacuous <;> cases inp.postcond_rejects_trivial <;>
+          simp [meanNat, term, sig0Nat] <;> omega
     · cases hf : out.aeneas_fit <;> simp only [hf, scoreNat] at ha ⊢
       · simp at ha
       · rename_i v
@@ -782,9 +992,33 @@ abbrev checkElisionBoundsProp : Prop :=
       | .Ok out =>
         if !inp.checks.opt_elision_complete then out.check_elision_payoff = .Unassessed
         else if !inp.checks.surviving_opt_any then out.check_elision_payoff = .Assessed 0#u16
+        else if !answered inp.payoff_elision then out.check_elision_payoff = .Unassessed
         else match out.check_elision_payoff with
           | .Unassessed => False
           | .Assessed v => v.val ≤ 10000 ⦄
+
+private theorem score_none {o : triage.ScoreOut} (h : scoreNat o = none) : o = .Unassessed := by
+  cases o <;> simp [scoreNat] at h ⊢
+
+private theorem score_zero {o : triage.ScoreOut} (h : scoreNat o = some 0) :
+    o = .Assessed 0#u16 := by
+  cases o with
+  | Unassessed => simp [scoreNat] at h
+  | Assessed v =>
+    have hv : v.val = (0#u16).val := Option.some.inj h
+    exact congrArg triage.ScoreOut.Assessed (UScalar.val_eq_imp _ _ hv)
+
+private theorem score_bounded {n : Nat} (hn : n ≤ 10000) (o : triage.ScoreOut) :
+    scoreNat o = some n →
+    match o with
+    | .Unassessed => False
+    | .Assessed v => v.val ≤ 10000 := by
+  intro h
+  cases o with
+  | Unassessed => simp [scoreNat] at h
+  | Assessed v =>
+    have hv : v.val = n := Option.some.inj h
+    simpa [hv] using hn
 
 theorem checkElisionBounds : checkElisionBoundsProp := by
   intro inp hvalid
@@ -796,22 +1030,20 @@ theorem checkElisionBounds : checkElisionBoundsProp := by
   | Err _ => exact hres
   | Ok out =>
     have he := hres.2.1
-    cases hc1 : inp.checks.opt_elision_complete <;> simp only [hc1, Bool.not_false, Bool.not_true, ↓reduceIte] at he ⊢
-    · cases hf : out.check_elision_payoff <;> simp [hf, scoreNat] at he ⊢
-    · cases hc2 : inp.checks.surviving_opt_any <;> simp only [hc2, Bool.not_false, Bool.not_true, ↓reduceIte] at he ⊢
-      · cases hf : out.check_elision_payoff <;> simp only [hf, scoreNat] at he ⊢
-        · simp at he
-        · rename_i v
-          simp only [Bool.false_eq_true, ↓reduceIte] at he
-          have hv : v.val = (0#u16).val := Option.some.inj he
-          exact congrArg triage.ScoreOut.Assessed (UScalar.val_eq_imp _ _ hv)
-      · cases hf : out.check_elision_payoff <;> simp only [hf, scoreNat] at he ⊢
-        · simp at he
-        · have hv := Option.some.inj he
-          have h4 := sig0_le_of_valid _ hsig.2.2.2.2.1
-          have h9 := sig0_le_of_valid _ hsig.2.2.2.2.2.2.2.2.2
-          rw [hv]
-          exact mulBpNat_le_10000 (wavg3Nat_le_10000 (by decide) h4 h9 (by decide)) (fan_in_bounds inp.fan_in_obs).2
+    unfold elisionWant at he
+    cases hc1 : inp.checks.opt_elision_complete <;>
+      simp only [hc1, Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at he ⊢
+    · exact score_none he
+    · cases hc2 : inp.checks.surviving_opt_any <;>
+        simp only [hc2, Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at he ⊢
+      · exact score_zero he
+      · cases hans : answered inp.payoff_elision <;>
+          simp only [hans, Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at he ⊢
+        · exact score_none he
+        · exact score_bounded (mulBpNat_le_10000
+            (mean_two_signals_le_10000 _ _ _ _ _ _ (by decide)
+              hsig.2.2.2.2.1 hsig.2.2.2.2.2.2.2.2.2)
+            (fan_in_bounds inp.fan_in_obs).2) _ he
 
 #print axioms checkElisionBounds
 
@@ -826,9 +1058,10 @@ abbrev haltingBoundsProp : Prop :=
         | .Incomplete => out.halting_payoff = .Unassessed
         | .Complete false false => out.halting_payoff = .Assessed 0#u16
         | .Complete _ _ =>
-          match out.halting_payoff with
-          | .Unassessed => False
-          | .Assessed v => v.val ≤ 10000 ⦄
+          if !answered inp.payoff_halting then out.halting_payoff = .Unassessed
+          else match out.halting_payoff with
+            | .Unassessed => False
+            | .Assessed v => v.val ≤ 10000 ⦄
 
 theorem haltingBounds : haltingBoundsProp := by
   intro inp hvalid
@@ -840,25 +1073,24 @@ theorem haltingBounds : haltingBoundsProp := by
   | Err _ => exact hres
   | Ok out =>
     have hh := hres.2.2.1
+    unfold haltingWant at hh
     cases hl : inp.loop_obs with
     | Incomplete =>
       simp only [hl] at hh ⊢
-      cases hf : out.halting_payoff <;> simp [hf, scoreNat] at hh ⊢
+      exact score_none hh
     | Complete a b =>
-      cases a <;> cases b <;> simp only [hl, Bool.not_false, Bool.not_true, Bool.true_and, Bool.false_and, ↓reduceIte] at hh ⊢
-      · cases hf : out.halting_payoff <;> simp only [hf, scoreNat] at hh ⊢
-        · simp at hh
-        · rename_i v
-          have hv : v.val = (0#u16).val := Option.some.inj hh
-          exact congrArg triage.ScoreOut.Assessed (UScalar.val_eq_imp _ _ hv)
+      cases a <;> cases b <;>
+        simp only [hl, Bool.not_false, Bool.not_true, Bool.true_and, Bool.false_and,
+          Bool.false_eq_true, ↓reduceIte] at hh ⊢
+      · exact score_zero hh
       all_goals (
-        cases hf : out.halting_payoff <;> simp only [hf, scoreNat] at hh ⊢
-        · simp at hh
-        · have hv := Option.some.inj hh
-          have h5 := sig0_le_of_valid _ hsig.2.2.2.2.2.1
-          have h9 := sig0_le_of_valid _ hsig.2.2.2.2.2.2.2.2.2
-          rw [hv]
-          exact mulBpNat_le_10000 (wavg3Nat_le_10000 (by decide) h5 h9 (by decide)) (fan_in_bounds inp.fan_in_obs).2)
+        cases hans : answered inp.payoff_halting <;>
+          simp only [hans, Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hh ⊢
+        · exact score_none hh
+        · exact score_bounded (mulBpNat_le_10000
+            (mean_two_signals_le_10000 _ _ _ _ _ _ (by decide)
+              hsig.2.2.2.2.2.1 hsig.2.2.2.2.2.2.2.2.2)
+            (fan_in_bounds inp.fan_in_obs).2) _ hh)
 
 #print axioms haltingBounds
 
@@ -888,18 +1120,20 @@ theorem kaniFitPrecedence : kaniFitPrecedenceProp := by
   | Err _ => exact hres
   | Ok out =>
     have hk := hres.2.2.2.2.2.2.1
+    unfold kaniWant at hk
     cases hcov : inp.coverage <;> simp only [hcov] at hk ⊢
-    case Unknown => cases hf : out.kani_fit <;> simp [hf, scoreNat] at hk ⊢
+    case Unknown => exact score_none hk
     all_goals (
-      cases hm : inp.mut_rec_contract || inp.has_dyn <;> simp only [hm, ↓reduceIte] at hk ⊢
-      · cases hmir : inp.checks.mir_complete <;> simp only [hmir, Bool.not_false, Bool.not_true, ↓reduceIte] at hk ⊢
-        · cases hf : out.kani_fit <;> simp [hf, scoreNat] at hk ⊢
-        · cases hf : out.kani_fit <;> simp only [hf, scoreNat] at hk ⊢
-          · simp at hk
-          · have hv := Option.some.inj hk
-            have h9 := sig0_le_of_valid _ hsig.2.2.2.2.2.2.2.2.2
-            rw [hv]
-            exact wavg2Nat_le_10000 (by split <;> decide) h9 (by decide)
+      cases hm : inp.mut_rec_contract || inp.has_dyn <;>
+        simp only [hm, Bool.false_eq_true, ↓reduceIte] at hk ⊢
+      · cases hmir : inp.checks.mir_complete <;>
+          simp only [hmir, Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hk ⊢
+        · exact score_none hk
+        · refine score_bounded (meanNat_le_10000 _ ?_) _ hk
+          intro x hx
+          rcases List.mem_cons.mp hx with rfl | hx
+          · dsimp only; split <;> decide
+          · exact term_le_10000 _ _ hsig.2.2.2.2.2.2.2.2.2 x hx
       · cases hf : out.kani_fit <;> simp only [hf, scoreNat] at hk ⊢
         · simp at hk
         · rename_i v

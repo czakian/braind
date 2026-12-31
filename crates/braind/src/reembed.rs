@@ -2,9 +2,14 @@
 //! semantic plane under the host's model — the model-migration path, and
 //! the repair for a stale knowledge format. Nothing authoritative is lost:
 //! every record version is carried over verbatim (ids, revs, times), the
-//! current versions are re-chunked and re-embedded, the row projections
-//! are rebuilt from the exact plane, and the derived indexes from the
-//! records.
+//! current versions are re-chunked with the current chunker and re-embedded,
+//! the row projections are rebuilt from the exact plane, and the derived
+//! indexes from the records.
+//!
+//! A rebuild replaces a working index, so it refuses to swap in one that is
+//! missing vectors: any chunk without a dense vector refuses it, and any
+//! chunk or projection without a ColBERT matrix does too unless
+//! [`ReembedOptions::allow_missing_matrices`] is set.
 //!
 //! The rebuild happens beside the live tables and swaps in by renames:
 //! (1) build `knowledge.lance.reembed-new`; (2) move the live tables to
@@ -16,20 +21,30 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use brain_core::chunk::{chunk_body, Chunk};
 use brain_core::BrainName;
+use brain_embed::EmbedError;
 use brain_store::knowledge::{denormalize, scan_all_records, KNOWLEDGE_FORMAT};
-use brain_store::{heal, Knowledge, Partition};
+use brain_store::{heal, ChunkRow, Knowledge, Partition, RecordRow};
 use serde::Serialize;
 
 use crate::state::AppState;
-use crate::tools::{build_chunk_rows, chunk_body, embed_chunks};
+use crate::tools::{build_chunk_rows, embed_pieces, EMBED_BATCH};
 
 /// The live tables during a swap.
 pub const REEMBED_OLD: &str = "knowledge.lance.reembed-old";
 /// The tables being built.
 pub const REEMBED_NEW: &str = "knowledge.lance.reembed-new";
-/// Versions appended per Lance commit.
+/// Versions, or chunks, appended per Lance commit.
 const BATCH: usize = 512;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReembedOptions {
+    /// Swap in the rebuild even if the late-interaction encoder failed for
+    /// some texts. Those rows are still found by their dense vector but
+    /// rerank neutrally.
+    pub allow_missing_matrices: bool,
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ReembedReport {
@@ -42,6 +57,10 @@ pub struct ReembedReport {
     pub embedded: usize,
     pub chunks: usize,
     pub projections: usize,
+    /// Rebuilt chunks and row projections that have no ColBERT matrix
+    /// (zero unless the rebuild was allowed to proceed without them).
+    pub chunks_without_matrix: usize,
+    pub projections_without_matrix: usize,
     /// An interrupted earlier run this one finished or rolled back first.
     pub resumed: Option<&'static str>,
 }
@@ -280,14 +299,117 @@ async fn dry_run_count(
         embedded: live.len(),
         chunks,
         projections,
+        chunks_without_matrix: 0,
+        projections_without_matrix: 0,
         resumed: None,
     })
+}
+
+/// The chunk side of one rebuild: records are embedded in groups and their
+/// rows committed in groups, so neither the encoders nor Lance are driven
+/// one record at a time.
+struct Rebuild<'a> {
+    state: &'a AppState,
+    knowledge: &'a Knowledge,
+    /// Records waiting for an encoder pass.
+    queued: Vec<(&'a RecordRow, Vec<Chunk>)>,
+    queued_chunks: usize,
+    /// Rows waiting for a commit.
+    rows: Vec<ChunkRow>,
+    embedded: usize,
+    chunks: usize,
+    without_matrix: usize,
+    matrix_error: Option<EmbedError>,
+    /// Entities with a chunk that could not be embedded.
+    unembedded: Vec<String>,
+}
+
+impl<'a> Rebuild<'a> {
+    fn new(state: &'a AppState, knowledge: &'a Knowledge) -> Self {
+        Rebuild {
+            state,
+            knowledge,
+            queued: Vec::new(),
+            queued_chunks: 0,
+            rows: Vec::new(),
+            embedded: 0,
+            chunks: 0,
+            without_matrix: 0,
+            matrix_error: None,
+            unembedded: Vec::new(),
+        }
+    }
+
+    async fn add(&mut self, record: &'a RecordRow, pieces: Vec<Chunk>) -> Result<(), String> {
+        self.queued_chunks += pieces.len();
+        self.queued.push((record, pieces));
+        if self.queued_chunks >= EMBED_BATCH {
+            self.embed().await;
+        }
+        if self.rows.len() >= BATCH {
+            self.commit().await?;
+        }
+        Ok(())
+    }
+
+    async fn embed(&mut self) {
+        self.queued_chunks = 0;
+        let (records, pieces): (Vec<_>, Vec<_>) = self
+            .queued
+            .drain(..)
+            .map(|(r, pieces)| (r, (r.title.as_str(), pieces)))
+            .unzip();
+        let embedded = embed_pieces(self.state, pieces).await;
+        for (record, new) in records.into_iter().zip(embedded) {
+            // The write path tolerates a failed embedding (the chunk lands
+            // without a vector, §5); a rebuild must not — swapping in a
+            // chunk search can never find would silently discard a working
+            // index.
+            if new.unembedded() > 0 {
+                self.unembedded.push(record.entity_id.clone());
+                continue;
+            }
+            let mut rows = build_chunk_rows(record, new.chunks);
+            denormalize(record, &mut rows);
+            self.without_matrix += rows.iter().filter(|c| c.colbert.is_none()).count();
+            self.matrix_error = self.matrix_error.take().or(new.colbert_error);
+            self.chunks += rows.len();
+            self.embedded += 1;
+            self.rows.append(&mut rows);
+        }
+    }
+
+    async fn commit(&mut self) -> Result<(), String> {
+        self.knowledge
+            .append_chunks(&self.rows)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.rows.clear();
+        Ok(())
+    }
+
+    /// Embed and commit whatever is still waiting.
+    async fn finish(&mut self) -> Result<(), String> {
+        if !self.queued.is_empty() {
+            self.embed().await;
+        }
+        self.commit().await
+    }
+}
+
+/// [`reembed_with`] the default options: every vector and matrix, or nothing.
+pub async fn reembed(state: &AppState, name: &BrainName) -> Result<ReembedReport, String> {
+    reembed_with(state, name, ReembedOptions::default()).await
 }
 
 /// Rebuild `name` under the model `state` serves. Standalone: the caller
 /// holds the home's lock (the daemon is down), so nothing else has the
 /// partition open.
-pub async fn reembed(state: &AppState, name: &BrainName) -> Result<ReembedReport, String> {
+pub async fn reembed_with(
+    state: &AppState,
+    name: &BrainName,
+    options: ReembedOptions,
+) -> Result<ReembedReport, String> {
     let dir = state.home.brain_dir(name);
     let resumed = resume(&dir)?;
     let partition = Partition::open(&dir).map_err(|e| format!("{name}: {e}"))?;
@@ -318,10 +440,10 @@ pub async fn reembed(state: &AppState, name: &BrainName) -> Result<ReembedReport
             }
         }
     }
-    let (mut embedded, mut chunk_count, mut unembedded) = (0usize, 0usize, Vec::new());
-    let mut live: Vec<&&brain_store::RecordRow> =
-        current.values().filter(|r| !r.tombstone).collect();
+    let mut live: Vec<&brain_store::RecordRow> =
+        current.values().copied().filter(|r| !r.tombstone).collect();
     live.sort_by(|a, b| a.entity_id.cmp(&b.entity_id));
+    let mut rebuild = Rebuild::new(state, &knowledge);
     for r in live {
         let kind =
             serde_json::from_value(serde_json::Value::String(r.kind.clone())).map_err(|_| {
@@ -330,25 +452,17 @@ pub async fn reembed(state: &AppState, name: &BrainName) -> Result<ReembedReport
                     r.version_id, r.kind
                 )
             })?;
-        let pieces = embed_chunks(state, &r.title, &r.body, kind)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut rows = build_chunk_rows(r, pieces);
-        // The write path tolerates a failed embedding (the chunk lands
-        // without a vector, §5); a rebuild must not — swapping in a chunk
-        // search can never find would silently discard a working index.
-        if rows.iter().any(|c| c.dense.is_none()) {
-            unembedded.push(r.entity_id.clone());
-            continue;
-        }
-        denormalize(r, &mut rows);
-        chunk_count += rows.len();
-        embedded += 1;
-        knowledge
-            .append_chunks(&rows)
-            .await
-            .map_err(|e| e.to_string())?;
+        rebuild.add(r, chunk_body(&r.body, kind)).await?;
     }
+    rebuild.finish().await?;
+    let Rebuild {
+        embedded,
+        chunks: chunk_count,
+        without_matrix,
+        matrix_error,
+        unembedded,
+        ..
+    } = rebuild;
     if !unembedded.is_empty() {
         drop(knowledge);
         rm_dir(&staging)?;
@@ -371,6 +485,20 @@ pub async fn reembed(state: &AppState, name: &BrainName) -> Result<ReembedReport
         return Err(format!(
             "{name}: {} row projections could not be embedded; the live tables are untouched",
             projections.failed
+        ));
+    }
+    let projections_without_matrix = knowledge
+        .state_index()
+        .count_rows(Some("colbert IS NULL".into()))
+        .await
+        .map_err(|e| e.to_string())?;
+    if !options.allow_missing_matrices && without_matrix + projections_without_matrix > 0 {
+        drop(knowledge);
+        rm_dir(&staging)?;
+        return Err(format!(
+            "{name}: {without_matrix} of {chunk_count} rebuilt chunks and {projections_without_matrix} of {} row projections have no ColBERT matrix{}; the live tables are untouched — check the encoder and rerun, or pass --allow-missing-matrices to rebuild without them",
+            projections.changed,
+            matrix_error.map_or_else(String::new, |e| format!(" ({e})"))
         ));
     }
     drop(knowledge);
@@ -413,6 +541,8 @@ pub async fn reembed(state: &AppState, name: &BrainName) -> Result<ReembedReport
         embedded,
         chunks: chunk_count,
         projections: projections.changed,
+        chunks_without_matrix: without_matrix,
+        projections_without_matrix,
         resumed,
     })
 }

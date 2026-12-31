@@ -23,7 +23,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Result, VerifyError};
-use crate::rust_ir::{has_any_check, CheckEvidence, CheckKindCounts, CoverageState, Obs, RustIrReport};
+use crate::rust_ir::{
+    has_any_check, CheckEvidence, CheckKindCounts, CoverageState, IncompleteReason, Obs,
+    RustIrReport,
+};
 use crate::triage_kernel::{
     eval_triage_v2, obligation_precedes, pool_signal_pair, Coverage, KernelChecks, ObsLoops,
     ObsU32, ScoreOut, Signal, TriageKernelInput,
@@ -304,7 +307,7 @@ pub fn derive_verified_precond_coverage(
     });
     if matched {
         for kind in PanicKind::ALL {
-            if kind.count_in(&ir.checks.known_mir_and_attributed) > 0 {
+            if observed_count(kind, &ir.checks) > 0 {
                 out.insert(kind, PrecondCoverage::AllSitesVerified);
             }
         }
@@ -584,6 +587,13 @@ pub fn compute_spec_sha256(spec: &ProofGoalSpec) -> String {
     format!("{:x}", h.finalize())
 }
 
+/// Sites of one panic kind seen by either census: a check that survives `-O2`
+/// is a panic path even when the MIR scan did not attribute it.
+fn observed_count(kind: PanicKind, checks: &CheckEvidence) -> u32 {
+    kind.count_in(&checks.known_mir_and_attributed)
+        .max(kind.count_in(&checks.surviving_opt_checks))
+}
+
 /// Total per-kind contract status classifier over `(DomainSpec, PanicPolicy, CheckEvidence, PrecondCoverage)`.
 pub fn classify_contract_status(
     domain: &DomainSpec,
@@ -604,7 +614,7 @@ pub fn classify_contract_status(
     };
 
     for kind in PanicKind::ALL {
-        if kind.count_in(&checks.known_mir_and_attributed) == 0 {
+        if observed_count(kind, checks) == 0 {
             continue;
         }
         let st = if allowed.contains(&kind) {
@@ -685,8 +695,9 @@ pub fn build_rubric_v2_request(
     );
     gate(
         Q_SPEC_COVERS_SURVIVING_CHECKS,
-        has_any_check(&ir.checks.known_mir_and_attributed),
-        "no known MIR or attributed check sites observed",
+        has_any_check(&ir.checks.known_mir_and_attributed)
+            || has_any_check(&ir.checks.surviving_opt_checks),
+        "no MIR or surviving check sites observed",
         bool_q(
             "Do `spec.domain` or `spec.panic_policy` explicitly address inputs triggering the listed attributed check sites?",
             "All listed attributed check sites are addressed by the spec.",
@@ -799,7 +810,13 @@ pub fn build_rubric_v2_request(
     );
     gate(
         Q_PAYOFF_UPSTREAM_INVARIANT,
-        matches!(ir.fan_in_obs, Obs::Complete(n) if n >= 2),
+        matches!(
+            ir.fan_in_obs,
+            Obs::Complete(n)
+            | Obs::Incomplete {
+                reason: IncompleteReason::UncountedCallersPossible { lower_bound: n },
+            } if n >= 2
+        ),
         "requires confirmed fan_in >= 2",
         bool_q(
             "Does establishing this function's postcondition eliminate defensive checks or branches in upstream callers?",
@@ -1067,7 +1084,7 @@ fn generate_obligations(
     ];
     let has_mixed_allowed = !allowed.is_empty();
     for (kind, id, tmpl) in check_obligations {
-        if kind.count_in(&ir.checks.known_mir_and_attributed) > 0 && !allowed.contains(&kind) {
+        if observed_count(kind, &ir.checks) > 0 && !allowed.contains(&kind) {
             items.push(ObligationItem {
                 id: id.into(),
                 tier: 3,

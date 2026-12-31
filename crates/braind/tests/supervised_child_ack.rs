@@ -27,12 +27,20 @@ fn test_config() -> Config {
     config
 }
 
+const TOKEN: &str = "supervised-token";
+
+/// One request carrying the daemon's bearer token.
+fn authed<T>(message: T) -> braind::grpc::Request<T> {
+    braind::grpc::attach_bearer(braind::grpc::Request::new(message), Some(TOKEN)).unwrap()
+}
+
 async fn daemon(home: &std::path::Path) -> (Arc<AppState>, std::net::SocketAddr) {
     let e = Arc::new(HashEmbedder::new(64));
     let state = AppState::open(BraindHome::new(home), test_config(), e.clone(), e).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let serve_state = state.clone();
+    std::fs::write(serve_state.home.token_path(), TOKEN).unwrap();
     tokio::spawn(async move {
         let _ = serve_with(serve_state, listener, 512).await;
     });
@@ -110,6 +118,8 @@ async fn supervised_child_targeted_ack_settles_group_checkpoint() {
     let sid = "sup-child-1";
     let mut supervisor =
         ShimClient::with_session_id(format!("http://{addr}"), labels("agy"), sid.into())
+            .with_token(Some(TOKEN.into()))
+            .unwrap()
             .with_wake_mode(WakeMode::On)
             .with_supervised_program(prog);
     supervisor.start_eager_wake().await.unwrap();
@@ -346,9 +356,7 @@ async fn ack_frame_targeted_generation_settles_group_checkpoint() {
     .await
     .unwrap();
     let mut inbound = client
-        .session(braind::grpc::Request::new(
-            tokio_stream::wrappers::ReceiverStream::new(rx),
-        ))
+        .session(authed(tokio_stream::wrappers::ReceiverStream::new(rx)))
         .await
         .unwrap()
         .into_inner();
@@ -389,6 +397,8 @@ async fn supervised_exit_clears_wake_capable() {
     let sid = "sup-exit-1";
     let mut supervisor =
         ShimClient::with_session_id(format!("http://{addr}"), labels("agy"), sid.into())
+            .with_token(Some(TOKEN.into()))
+            .unwrap()
             .with_wake_mode(WakeMode::On)
             .with_supervised_program(prog);
     supervisor.start_eager_wake().await.unwrap();
@@ -442,9 +452,7 @@ async fn joined_stream_refused_when_supervisor_session_not_live() {
     .await
     .unwrap();
     let err = client
-        .session(braind::grpc::Request::new(
-            tokio_stream::wrappers::ReceiverStream::new(rx),
-        ))
+        .session(authed(tokio_stream::wrappers::ReceiverStream::new(rx)))
         .await
         .expect_err("joined stream without a live supervisor session must refuse");
     assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");

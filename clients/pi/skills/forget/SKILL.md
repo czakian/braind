@@ -12,7 +12,7 @@ description: "Remove information that is provably false and not redeemable, so n
 - **Tools:** the `brains` MCP server's `mcp__brains__think` (read it and what cites it)
   and `mcp__brains__forget` — nothing else.
 - **Confirm with the user:** every forget, with its reason; `hard: true`
-  (physical removal at compaction) only when the user asks for it.
+  (erases the content, irreversibly) only when the user asks for it.
 - **Never:** forget a record because it is inconvenient, or without
   checking its backlinks.
 

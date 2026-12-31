@@ -30,12 +30,15 @@ fn test_config() -> Config {
     config
 }
 
+const TOKEN: &str = "wake-n5-token";
+
 async fn daemon(home: &std::path::Path) -> (Arc<AppState>, std::net::SocketAddr) {
     let e = Arc::new(HashEmbedder::new(64));
     let state = AppState::open(BraindHome::new(home), test_config(), e.clone(), e).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let serve_state = state.clone();
+    std::fs::write(serve_state.home.token_path(), TOKEN).unwrap();
     tokio::spawn(async move {
         let _ = serve_with(serve_state, listener, 512).await;
     });
@@ -125,6 +128,8 @@ async fn n5_stream_json_supervised_woken_no_auto_ack() {
     let sid = "n5-stream";
     let mut client =
         ShimClient::with_session_id(format!("http://{addr}"), labels("agy", None), sid.into())
+            .with_token(Some(TOKEN.into()))
+            .unwrap()
             .with_wake_mode(WakeMode::On)
             .with_supervised_program(prog);
     // A5: eager registration only — NO tool call before publish.
@@ -194,6 +199,8 @@ async fn n5_seam_fallback_queued_not_woken() {
     let sid = "n5-seam";
     let mut client =
         ShimClient::with_session_id(format!("http://{addr}"), labels("agy", None), sid.into())
+            .with_token(Some(TOKEN.into()))
+            .unwrap()
             .with_wake_mode(WakeMode::On);
     client.start_eager_wake().await.unwrap();
     let reply = call(&mut client, 1, "attach", json!({"brains":[A]})).await;
@@ -330,6 +337,8 @@ async fn n5_kill_resume_same_role_recovers_unacked() {
             labels("codex", role),
             sid.into(),
         )
+        .with_token(Some(TOKEN.into()))
+        .unwrap()
         .with_wake_mode(WakeMode::On)
         .with_codex_program(codex_prog.clone());
         client.start_eager_wake().await.unwrap();
@@ -358,6 +367,8 @@ async fn n5_kill_resume_same_role_recovers_unacked() {
     // Resume: same session id + same role, new ShimClient process object.
     let mut client =
         ShimClient::with_session_id(format!("http://{addr}"), labels("codex", role), sid.into())
+            .with_token(Some(TOKEN.into()))
+            .unwrap()
             .with_wake_mode(WakeMode::On)
             .with_codex_program(codex_prog.clone());
     client.start_eager_wake().await.unwrap();
@@ -436,6 +447,8 @@ async fn n5_kill_resume_same_role_recovers_unacked() {
     drop(client);
     let mut client =
         ShimClient::with_session_id(format!("http://{addr}"), labels("codex", role), sid.into())
+            .with_token(Some(TOKEN.into()))
+            .unwrap()
             .with_wake_mode(WakeMode::On)
             .with_codex_program(codex_prog.clone());
     client.start_eager_wake().await.unwrap();
@@ -484,6 +497,8 @@ async fn n5_cross_parent_role_state_recovers_remainder() {
             labels("codex", role),
             "n5-cross-a".into(),
         )
+        .with_token(Some(TOKEN.into()))
+        .unwrap()
         .with_wake_mode(WakeMode::On)
         .with_codex_program(codex_prog.clone());
         client.start_eager_wake().await.unwrap();
@@ -522,6 +537,8 @@ async fn n5_cross_parent_role_state_recovers_remainder() {
     empty.subscriptions = vec![];
     let mut client =
         ShimClient::with_session_id(format!("http://{addr}"), empty, "n5-cross-b".into())
+            .with_token(Some(TOKEN.into()))
+            .unwrap()
             .with_wake_mode(WakeMode::On)
             .with_codex_program(codex_prog.clone());
     client.start_eager_wake().await.unwrap();
@@ -587,6 +604,8 @@ async fn n5_cross_parent_nonempty_shim_defaults_do_not_overwrite_role_subs() {
             labels("codex", role),
             "n5-def-a".into(),
         )
+        .with_token(Some(TOKEN.into()))
+        .unwrap()
         .with_wake_mode(WakeMode::On)
         .with_codex_program(codex_prog.clone());
         client.start_eager_wake().await.unwrap();
@@ -610,6 +629,8 @@ async fn n5_cross_parent_nonempty_shim_defaults_do_not_overwrite_role_subs() {
     defaults.subscriptions = vec!["nonexistent/".to_string()];
     let mut client =
         ShimClient::with_session_id(format!("http://{addr}"), defaults, "n5-def-b".into())
+            .with_token(Some(TOKEN.into()))
+            .unwrap()
             .with_wake_mode(WakeMode::On)
             .with_codex_program(codex_prog.clone());
     client.start_eager_wake().await.unwrap();

@@ -630,6 +630,10 @@ impl DecisionProvider for GeminiDecisionsProvider {
         &self.cfg.model
     }
 
+    fn endpoint(&self) -> Option<&str> {
+        Some(&self.cfg.endpoint)
+    }
+
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             max_questions: MAX_QUESTIONS_PER_BATCH,

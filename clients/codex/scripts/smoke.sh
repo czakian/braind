@@ -17,14 +17,18 @@
 #   regression item 21 measures stage 1). The implicit-off knob
 #   (agents/openai.yaml policy.allow_implicit_invocation:false) exists but
 #   the "needs per-spelling dirs" half of the item-24 gate is unproven, so
-#   there is no gen-aliases.sh and skills/ holds exactly the ten.
+#   there is no gen-aliases.sh and skills/ holds exactly the eleven.
 #
 # Exit nonzero on any failure.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PASS=0 FAIL=0
-SKILLS=(create-brain create-skill attach detach learn relearn forget discover scheme decide)
+SKILLS=(create-brain create-skill attach detach learn relearn forget discover scheme decide prove-rs)
+# Skills over a standalone server name it and the tools of it they use.
+SERVER_decide="braind-decide" LISTED_decide="decide"
+SERVER_prove_rs="braind-prove-rs"
+LISTED_prove_rs="status inspect_ir triage check_spec check replay freshness"
 
 ok()  { printf '  ok  %s\n' "$*"; PASS=$((PASS + 1)); }
 fail(){ printf ' FAIL %s\n' "$*" >&2; FAIL=$((FAIL + 1)); }
@@ -42,7 +46,7 @@ try:
     import yaml
 except ImportError:
     print("PyYAML is needed to validate frontmatter (pip install pyyaml)"); sys.exit()
-path, name = sys.argv[1], sys.argv[2]
+path, name, server, listed = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].split()
 text = open(path).read()
 if not text.startswith("---\n") or "\n---\n" not in text[4:]:
     print("no frontmatter"); sys.exit()
@@ -70,19 +74,25 @@ if "mcp__brains__think" not in text:
     out.append("missing codex tool identifier mcp__brains__think")
 if "mcp__brains." in text:
     out.append("contains the Muse spelling mcp__brains.<verb>")
+if server and "`%s`" % server not in text:
+    out.append("does not name the " + server + " server")
+unlisted = [t for t in listed if "`%s`" % t not in text]
+if unlisted:
+    out.append(server + " tools not listed: " + ",".join(unlisted))
 print(", ".join(out))
 PY
 }
 for s in "${SKILLS[@]}"; do
   f="$ROOT/skills/$s/SKILL.md"
   if [[ ! -f "$f" ]]; then fail "missing skills/$s/SKILL.md"; continue; fi
-  missing=$(frontmatter "$f" "$s")
+  server="SERVER_${s//-/_}" listed="LISTED_${s//-/_}"
+  missing=$(frontmatter "$f" "$s" "${!server:-}" "${!listed:-}")
   if [[ -z "$missing" ]]; then ok "skills/$s"; else fail "skills/$s: $missing"; fi
 done
 
 dirs=("$ROOT"/skills/*/)
 if [[ ${#dirs[@]} -eq ${#SKILLS[@]} ]]; then
-  ok "skills/: exactly the ten (alias no-ship disposition)"
+  ok "skills/: exactly the eleven (alias no-ship disposition)"
 else
   fail "skills/: ${#dirs[@]} dirs, expected ${#SKILLS[@]} (alias no-ship — see header)"
 fi

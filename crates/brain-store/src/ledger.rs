@@ -105,6 +105,9 @@ impl Item {
     }
 }
 
+/// How much of an item's history [`Ledger::get`] returns.
+const EVENT_PAGE: usize = 20;
+
 /// The dispatch contract (§6): everything an assignment is, fetched exact.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ItemDetail {
@@ -112,7 +115,15 @@ pub struct ItemDetail {
     pub item: Item,
     pub requires: Vec<i64>,
     pub refs: Vec<ItemRef>,
+    /// The newest [`EVENT_PAGE`] events, newest first.
     pub events: Vec<ItemEvent>,
+    /// Serialized, with `events_total`, only when `events` is a cut of
+    /// a longer history.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub events_truncated: bool,
+    /// How many events the item has in all, when `events` is cut.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events_total: Option<usize>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -346,8 +357,9 @@ pub struct DocketGuards {
     /// An item whose `hop_count` reaches this refuses new claims
     /// (delegation depth; epic 13 increments on delegate).
     pub max_hops: i64,
-    /// An agent holding this many in_progress claims in the
-    /// partition refuses another.
+    /// An agent holding this many live claims (in progress, blocked
+    /// within its lease, or awaiting review) in the partition refuses
+    /// another.
     pub max_claims_per_agent: i64,
 }
 
@@ -377,6 +389,9 @@ pub struct DocketExtras {
     /// is written, so a stale proposal can neither replace the new
     /// holder's checklist nor bind to the new holder's epoch.
     pub expected_epoch: Option<i64>,
+    /// The caller's note, stored on the transition's event row after
+    /// the transition's name. A no-op `Expire` appends no row.
+    pub note: Option<String>,
 }
 
 impl Transition {
@@ -423,6 +438,92 @@ fn check_mode(m: &str) -> Result<()> {
             value: m.to_string(),
             expected: "read | ask | edit",
         })
+    }
+}
+
+/// A blocked claim past its lease is no longer held: expiry freezes
+/// blocked rows, so nothing else releases it.
+fn is_lapsed_block(item: &Item, now: chrono::DateTime<Utc>) -> Result<bool> {
+    Ok(item.status == "blocked"
+        && item
+            .lease_until
+            .as_deref()
+            .map(parse_time)
+            .transpose()?
+            .is_some_and(|lease| lease <= now))
+}
+
+/// A live claim's holder still has the work, and with it a slot and
+/// (for an edit claim) the worktree: running, paused and under review
+/// alike. A released row keeps no claimant, whatever status it is
+/// given afterwards.
+fn is_live_claim(item: &Item, now: chrono::DateTime<Utc>) -> Result<bool> {
+    Ok(item.claim_agent_id.is_some()
+        && matches!(
+            item.status.as_str(),
+            "in_progress" | "blocked" | "awaiting_review"
+        )
+        && !is_lapsed_block(item, now)?)
+}
+
+/// Every live claim in the partition, by ascending item id.
+fn live_claims_tx(conn: &Connection, now: chrono::DateTime<Utc>) -> Result<Vec<Item>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {ITEM_COLS} FROM items WHERE claim_agent_id IS NOT NULL
+         AND status IN ('in_progress', 'blocked', 'awaiting_review') ORDER BY id"
+    ))?;
+    let mut live = Vec::new();
+    for row in stmt.query_map([], row_to_item)? {
+        let item = row?;
+        if is_live_claim(&item, now)? {
+            live.push(item);
+        }
+    }
+    Ok(live)
+}
+
+/// Refuse when a live edit claim other than item `id`'s owns
+/// `worktree`. Only EDIT claims own one (item 64 F12): a read/ask
+/// holder that happens to name the same path (including rows stored
+/// before this rule) never excludes an editor.
+fn check_worktree_free_tx(
+    conn: &Connection,
+    id: i64,
+    worktree: &str,
+    now: chrono::DateTime<Utc>,
+) -> Result<()> {
+    let holder = live_claims_tx(conn, now)?.into_iter().find(|other| {
+        other.id != id
+            && other.mode.as_deref() == Some("edit")
+            && other.worktree.as_deref() == Some(worktree)
+    });
+    match holder {
+        Some(holder) => Err(StoreError::WorktreeHeld {
+            id,
+            worktree: worktree.to_string(),
+            held_by: holder.id,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// The worktree guard for an edit claim that becomes live again without
+/// a new `Claim`: a finished item being reopened, or a lapsed block
+/// being unblocked.
+fn check_resumed_claim_tx(
+    conn: &Connection,
+    current: &Item,
+    now: chrono::DateTime<Utc>,
+) -> Result<()> {
+    match &current.worktree {
+        Some(worktree)
+            if current.claim_agent_id.is_some()
+                && current.mode.as_deref() == Some("edit")
+                && !is_live_claim(current, now)? =>
+        {
+            check_worktree_free_tx(conn, current.id, worktree, now)
+        }
+        _ => Ok(()),
     }
 }
 
@@ -721,9 +822,9 @@ impl Ledger<'_> {
     }
 
     /// Last-write-wins field updates with an optional `expect_status` CAS;
-    /// a status change appends an event. Returns the updated item plus
-    /// whether its projected text (title, description) changed — the
-    /// caller re-projects it.
+    /// a status change or a note appends an event. Returns the updated
+    /// item plus whether its projected text (title, description)
+    /// changed — the caller re-projects it.
     pub fn update(&self, id: i64, u: &ItemUpdate) -> Result<(Item, bool)> {
         if let Some(s) = &u.status {
             check_status(s)?;
@@ -811,14 +912,8 @@ impl Ledger<'_> {
             // below). `done`/`dropped` stay behind propose/accept
             // (item 64) and the explicit cancel path: a lapsed claim
             // is no licence to skip the gate's checks.
-            let lapsed_blocked = current.status == "blocked"
-                && matches!(next.as_str(), "open" | "in_progress")
-                && current
-                    .lease_until
-                    .as_deref()
-                    .map(parse_time)
-                    .transpose()?
-                    .is_some_and(|lease| lease <= Utc::now());
+            let lapsed_blocked = matches!(next.as_str(), "open" | "in_progress")
+                && is_lapsed_block(&current, Utc::now())?;
             let holder_toggle = !lapsed_blocked
                 && u.holder_agent_id.is_some()
                 && u.holder_agent_id == current.claim_agent_id
@@ -852,6 +947,11 @@ impl Ledger<'_> {
             if void_lapsed_claim && next == "in_progress" {
                 landed_status = Some("open".into());
             }
+            if landed_status.as_deref().is_some_and(|landed| {
+                landed != current.status && matches!(landed, "in_progress" | "blocked")
+            }) {
+                check_resumed_claim_tx(&tx, &current, Utc::now())?;
+            }
         }
 
         tx.execute(
@@ -880,24 +980,25 @@ impl Ledger<'_> {
                 void_lapsed_claim
             ],
         )?;
-        if let Some(next) = &landed_status {
-            if next != &current.status {
-                tx.execute(
-                    "INSERT INTO item_events (item_id, at, actor, from_status, to_status, note)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![id, now, u.actor, current.status, next, u.note],
-                )?;
-                // E3: the emit rides the REAL transition, in this
-                // same transaction — a CAS failure above returned
-                // before any of this, and the dropped tx rolled the
-                // whole update (emit included) back.
-                if let Some(emit) = &u.emit {
-                    let effective_title = u.title.as_deref().unwrap_or(&current.title);
-                    let emit =
-                        resolve_emit_data(source.as_ref(), emit, id, &u.actor, effective_title);
-                    insert_outbox_tx(&tx, &emit, Some(id), &now)?;
-                }
-            }
+        let next = landed_status.as_deref().unwrap_or(&current.status);
+        let transitioned = next != current.status;
+        // A note is history in its own right: without a transition it
+        // is appended with the status unchanged.
+        if transitioned || u.note.is_some() {
+            tx.execute(
+                "INSERT INTO item_events (item_id, at, actor, from_status, to_status, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, now, u.actor, current.status, next, u.note],
+            )?;
+        }
+        // E3: the emit rides the REAL transition, in this same
+        // transaction — a CAS failure above returned before any of
+        // this, and the dropped tx rolled the whole update (emit
+        // included) back.
+        if let Some(emit) = u.emit.as_ref().filter(|_| transitioned) {
+            let effective_title = u.title.as_deref().unwrap_or(&current.title);
+            let emit = resolve_emit_data(source.as_ref(), emit, id, &u.actor, effective_title);
+            insert_outbox_tx(&tx, &emit, Some(id), &now)?;
         }
         for (t, r) in &u.add_refs {
             tx.execute(
@@ -912,6 +1013,7 @@ impl Ledger<'_> {
     }
 
     /// The dispatch contract: row + deps + refs + recent events, exact.
+    /// A history longer than one page reports its total.
     pub fn get(&self, id: i64) -> Result<ItemDetail> {
         let conn = self.p.conn();
         let item = get_item_tx(&conn, id)?.ok_or(StoreError::ItemNotFound(id))?;
@@ -933,10 +1035,10 @@ impl Ledger<'_> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut stmt = conn.prepare(
             "SELECT at, actor, from_status, to_status, note FROM item_events
-             WHERE item_id = ?1 ORDER BY id DESC LIMIT 20",
+             WHERE item_id = ?1 ORDER BY id DESC LIMIT ?2",
         )?;
         let events: Vec<ItemEvent> = stmt
-            .query_map(params![id], |r| {
+            .query_map(params![id, EVENT_PAGE as i64], |r| {
                 Ok(ItemEvent {
                     at: r.get(0)?,
                     actor: r.get(1)?,
@@ -946,12 +1048,39 @@ impl Ledger<'_> {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let total = conn.query_row(
+            "SELECT COUNT(*) FROM item_events WHERE item_id = ?1",
+            params![id],
+            |r| r.get::<_, i64>(0),
+        )? as usize;
+        let events_truncated = total > events.len();
         Ok(ItemDetail {
             item,
             requires,
             refs,
             events,
+            events_truncated,
+            events_total: events_truncated.then_some(total),
         })
+    }
+
+    /// The items whose `record` refs name one of these record pointers, or
+    /// a chunk or range of one — the row → record backlinks (§8.3).
+    pub fn citing_items(&self, records: &[String]) -> Result<Vec<i64>> {
+        let conn = self.p.conn();
+        // `'$'` follows `'#'`, so the range holds exactly `<ref>#…`, and
+        // both halves of the match use the index on `ref`.
+        let mut stmt = conn.prepare(
+            "SELECT item_id FROM item_refs WHERE ref_type = 'record'
+             AND (ref = ?1 OR (ref >= ?1 || '#' AND ref < ?1 || '$'))",
+        )?;
+        let mut ids = std::collections::BTreeSet::new();
+        for record in records {
+            for id in stmt.query_map(params![record], |r| r.get::<_, i64>(0))? {
+                ids.insert(id?);
+            }
+        }
+        Ok(ids.into_iter().collect())
     }
 
     pub fn list(&self, f: &ItemFilter) -> Result<Vec<Item>> {
@@ -1160,8 +1289,9 @@ impl Ledger<'_> {
     }
 
     /// [`Ledger::transition_guarded`] plus the [`DocketExtras`] that
-    /// ride the same transaction: the propose epoch check, and the
-    /// replace-all checklist of a claim or propose.
+    /// ride the same transaction: the propose epoch check, the
+    /// replace-all checklist of a claim or propose, and the caller's
+    /// note.
     #[allow(clippy::too_many_arguments)]
     pub fn transition_with(
         &self,
@@ -1281,12 +1411,10 @@ impl Ledger<'_> {
                         max: guards.max_hops,
                     });
                 }
-                let held: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM items
-                     WHERE status = 'in_progress' AND claim_agent_id = ?1",
-                    params![agent_id],
-                    |r| r.get(0),
-                )?;
+                let held = live_claims_tx(&tx, now_ts)?
+                    .iter()
+                    .filter(|c| c.claim_agent_id.as_deref() == Some(agent_id.as_str()))
+                    .count() as i64;
                 if held >= guards.max_claims_per_agent {
                     return Err(StoreError::SlotLimit {
                         agent: agent_id.clone(),
@@ -1301,27 +1429,7 @@ impl Ledger<'_> {
                             reason: "an edit claim requires a worktree".into(),
                         });
                     };
-                    // Only EDIT claims own a worktree (item 64 F12):
-                    // a read/ask holder that happens to name the same
-                    // path (including rows stored before this rule)
-                    // never excludes an editor.
-                    let holder: Option<i64> = tx
-                        .query_row(
-                            "SELECT id FROM items
-                             WHERE status = 'in_progress' AND mode = 'edit'
-                               AND worktree = ?1 AND id <> ?2
-                             ORDER BY id LIMIT 1",
-                            params![wt, id],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    if let Some(held_by) = holder {
-                        return Err(StoreError::WorktreeHeld {
-                            id,
-                            worktree: wt.to_string(),
-                            held_by,
-                        });
-                    }
+                    check_worktree_free_tx(&tx, id, wt, now_ts)?;
                 }
                 // read/ask claims ignore worktree entirely: none is
                 // stored (item 64 F12), so they never appear as an
@@ -1363,6 +1471,7 @@ impl Ledger<'_> {
                 Some(("status = 'blocked'", vec![]))
             }
             (Transition::Unblock, "blocked") => {
+                check_resumed_claim_tx(&tx, &current, now_ts)?;
                 tx.execute(
                     "UPDATE item_blockers SET resolved = 1 WHERE item_id = ?1 AND resolved = 0",
                     params![id],
@@ -1501,10 +1610,14 @@ impl Ledger<'_> {
                 });
             }
         }
+        let event_note = match &extras.note {
+            Some(note) => format!("{}: {note}", t.name()),
+            None => t.name().to_string(),
+        };
         tx.execute(
             "INSERT INTO item_events (item_id, at, actor, from_status, to_status, note)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, now, actor, current.status, t.target(), t.name()],
+            params![id, now, actor, current.status, t.target(), event_note],
         )?;
         // A claim's initial checklist lands once the claim holds —
         // in this same tx, so a claim never commits half-initialized.
@@ -1674,6 +1787,31 @@ mod tests {
             )
             .unwrap();
         assert!(reproject);
+    }
+
+    #[test]
+    fn a_note_without_a_status_change_is_appended_to_the_history() {
+        let (_d, p) = partition();
+        let a = add_task(&p, "reviewed");
+        for status in [None, Some("open".to_string())] {
+            p.ledger()
+                .update(
+                    a.id,
+                    &ItemUpdate {
+                        status: status.clone(),
+                        note: Some(format!("verdict with status {status:?}")),
+                        actor: "reviewer".into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let latest = p.ledger().get(a.id).unwrap().events.remove(0);
+            assert_eq!(latest.note, Some(format!("verdict with status {status:?}")));
+            assert_eq!(latest.actor, "reviewer");
+            assert_eq!(latest.from_status.as_deref(), Some("open"));
+            assert_eq!(latest.to_status.as_deref(), Some("open"));
+        }
+        assert_eq!(p.ledger().get(a.id).unwrap().events.len(), 3);
     }
 
     #[test]
@@ -2810,6 +2948,206 @@ mod tests {
         assert_eq!(p.ledger().get(r1.id).unwrap().item.worktree, None);
     }
 
+    fn edit(p: &Partition, id: i64, agent: &str) -> Result<Item> {
+        claim_as(p, id, agent, Some("edit"), Some("/wt/shared".into()), None)
+    }
+
+    /// A plain status update by the claim holder `agent`.
+    fn set_status(p: &Partition, id: i64, agent: &str, status: &str) -> Result<(Item, bool)> {
+        p.ledger().update(
+            id,
+            &ItemUpdate {
+                status: Some(status.into()),
+                actor: agent.into(),
+                holder_agent_id: Some(agent.into()),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn editors_of_shared(p: &Partition) -> i64 {
+        p.conn()
+            .query_row(
+                "SELECT COUNT(*) FROM items WHERE status = 'in_progress' \
+                 AND mode = 'edit' AND worktree = '/wt/shared'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    // A claim that is paused or under review still owns its worktree:
+    // its holder resumes (or the gate rejects) without re-claiming.
+    #[test]
+    fn paused_and_proposed_edit_claims_keep_their_worktree() {
+        for pause in ["blocked", "awaiting_review"] {
+            let (_d, p) = partition();
+            let (a, b) = (add_task(&p, "first"), add_task(&p, "second"));
+            // A lease far beyond the wall clock `update` reads.
+            p.ledger()
+                .transition(
+                    a.id,
+                    Transition::Claim {
+                        agent_id: "agent-1".into(),
+                        lease_until: "2999-01-01T00:00:00Z".into(),
+                        mode: Some("edit".into()),
+                        gate_agent_id: None,
+                        worktree: Some("/wt/shared".into()),
+                        expected_epoch: None,
+                    },
+                    "agent-1",
+                    T0,
+                )
+                .unwrap();
+            if pause == "blocked" {
+                set_status(&p, a.id, "agent-1", "blocked").unwrap();
+            } else {
+                propose(&p, a.id, "agent-1").unwrap();
+            }
+            let err = edit(&p, b.id, "agent-2").unwrap_err();
+            assert!(
+                matches!(err, StoreError::WorktreeHeld { held_by, .. } if held_by == a.id),
+                "{pause}: {err}"
+            );
+            if pause == "blocked" {
+                set_status(&p, a.id, "agent-1", "in_progress").unwrap();
+            } else {
+                p.ledger()
+                    .transition(a.id, Transition::Reject, "gate-1", T0)
+                    .unwrap();
+            }
+            assert_eq!(editors_of_shared(&p), 1, "{pause}");
+        }
+    }
+
+    // A lapsed blocked claim no longer holds its worktree, so it
+    // cannot come back over the editor who took it.
+    #[test]
+    fn lapsed_blocked_claim_frees_its_worktree_and_cannot_unblock_over_it() {
+        let (_d, p) = partition();
+        let (a, b) = (add_task(&p, "lapsed"), add_task(&p, "successor"));
+        edit(&p, a.id, "agent-1").unwrap();
+        p.ledger()
+            .transition(a.id, Transition::Block { event_id: None }, "agent-1", T0)
+            .unwrap();
+        p.ledger()
+            .transition(
+                b.id,
+                Transition::Claim {
+                    agent_id: "agent-2".into(),
+                    lease_until: "2999-01-01T00:00:00Z".into(),
+                    mode: Some("edit".into()),
+                    gate_agent_id: None,
+                    worktree: Some("/wt/shared".into()),
+                    expected_epoch: None,
+                },
+                "agent-2",
+                T_PAST,
+            )
+            .unwrap();
+        let err = p
+            .ledger()
+            .transition(a.id, Transition::Unblock, "orch", T_PAST)
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::WorktreeHeld { held_by, .. } if held_by == b.id),
+            "{err}"
+        );
+        assert_eq!(editors_of_shared(&p), 1);
+    }
+
+    // A finished item keeps its claim columns, so reopening it by
+    // plain update takes the worktree back and meets the same guard.
+    #[test]
+    fn reopening_a_finished_edit_claim_respects_the_worktree_holder() {
+        let (_d, p) = partition();
+        let (a, b) = (add_task(&p, "done"), add_task(&p, "next"));
+        edit(&p, a.id, "agent-1").unwrap();
+        propose(&p, a.id, "agent-1").unwrap();
+        p.ledger()
+            .transition(a.id, Transition::Accept, "gate-1", T0)
+            .unwrap();
+        edit(&p, b.id, "agent-2").unwrap();
+        for status in ["in_progress", "blocked"] {
+            let err = set_status(&p, a.id, "agent-1", status).unwrap_err();
+            assert!(
+                matches!(err, StoreError::WorktreeHeld { held_by, .. } if held_by == b.id),
+                "{status}: {err}"
+            );
+        }
+        assert_eq!(p.ledger().get(a.id).unwrap().item.status, "done");
+        assert_eq!(editors_of_shared(&p), 1);
+    }
+
+    // Release ends the claim: the mode and worktree it leaves on the
+    // row hold nothing, whatever status the item is given next.
+    #[test]
+    fn a_released_claim_holds_no_worktree() {
+        let (_d, p) = partition();
+        for status in ["in_progress", "blocked"] {
+            let (a, b) = (add_task(&p, "released"), add_task(&p, "next"));
+            edit(&p, a.id, "agent-1").unwrap();
+            p.ledger()
+                .transition(a.id, Transition::Release, "agent-1", T0)
+                .unwrap();
+            set_status(&p, a.id, "agent-1", status).unwrap();
+            edit(&p, b.id, "agent-2").unwrap();
+            p.ledger()
+                .transition(b.id, Transition::Release, "agent-2", T0)
+                .unwrap();
+        }
+    }
+
+    // Paused and proposed claims still occupy their holder's slots.
+    #[test]
+    fn slot_limit_counts_paused_and_proposed_claims() {
+        let (_d, p) = partition();
+        let guards = DocketGuards {
+            max_hops: 5,
+            max_claims_per_agent: 2,
+        };
+        let claim = |id: i64| {
+            p.ledger().transition_guarded(
+                id,
+                Transition::Claim {
+                    agent_id: "agent-1".into(),
+                    lease_until: T_LEASE.into(),
+                    mode: Some("read".into()),
+                    gate_agent_id: None,
+                    worktree: None,
+                    expected_epoch: None,
+                },
+                "agent-1",
+                T0,
+                &guards,
+                None,
+            )
+        };
+        let (a, b, c) = (
+            add_task(&p, "blocked"),
+            add_task(&p, "proposed"),
+            add_task(&p, "third"),
+        );
+        claim(a.id).unwrap();
+        claim(b.id).unwrap();
+        p.ledger()
+            .transition(a.id, Transition::Block { event_id: None }, "agent-1", T0)
+            .unwrap();
+        propose(&p, b.id, "agent-1").unwrap();
+        let err = claim(c.id).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::SlotLimit {
+                    held: 2,
+                    max: 2,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+    }
+
     // F4: the epoch check, the checklist replacement and the proposal
     // are ONE transaction — a stale propose leaves the holder's
     // checklist and row untouched; a fresh one binds this checklist.
@@ -2834,6 +3172,7 @@ mod tests {
                 &DocketExtras {
                     checklist: Some(checklist),
                     expected_epoch: epoch,
+                    note: None,
                 },
             )
         };
@@ -2892,7 +3231,7 @@ mod tests {
                 None,
                 &DocketExtras {
                     checklist: Some(vec![(format!("{agent}-step"), false)]),
-                    expected_epoch: None,
+                    ..Default::default()
                 },
             )
         };

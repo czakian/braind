@@ -50,7 +50,7 @@ struct PlanArgs {
     /// [type, ref] pairs for the task.
     add_refs: Vec<(String, String)>,
     #[serde(default)]
-    /// Note on a status change.
+    /// update/docket ops: history note.
     note: Option<String>,
     #[serde(default)]
     /// CAS guard: current status must match.
@@ -111,9 +111,70 @@ struct ChecklistArg {
     done: bool,
 }
 
+/// The ops of the one verb.
+const OPS: [&str; 10] = [
+    "add", "update", "get", "list", "link", "claim", "release", "propose", "accept", "reject",
+];
+
+/// Every argument is loud on the ops that do not consume it, never
+/// silently ignored: the ops share one argument struct, so each row
+/// here names the ops that read that field. An unknown op is left to
+/// the dispatch, which names the list.
+fn check_arguments(a: &PlanArgs) -> Result<()> {
+    let op = a.op.as_str();
+    if !OPS.contains(&op) {
+        return Ok(());
+    }
+    let arguments: &[(&str, bool, &[&str])] = &[
+        ("item_type", a.item_type.is_some(), &["add", "list"]),
+        ("title", a.title.is_some(), &["add", "update"]),
+        ("description", a.description.is_some(), &["add", "update"]),
+        ("priority", a.priority.is_some(), &["add", "update"]),
+        ("requires", !a.requires.is_empty(), &["add", "link"]),
+        ("data", a.data.is_some(), &["add", "update"]),
+        (
+            "id",
+            a.id.is_some(),
+            &[
+                "update", "get", "link", "claim", "release", "propose", "accept", "reject",
+            ],
+        ),
+        ("status", a.status.is_some(), &["update", "list"]),
+        ("add_refs", !a.add_refs.is_empty(), &["update"]),
+        (
+            "note",
+            a.note.is_some(),
+            &["update", "claim", "release", "propose", "accept", "reject"],
+        ),
+        ("expect_status", a.expect_status.is_some(), &["update"]),
+        ("ready", a.ready.is_some(), &["list"]),
+        ("related", a.related.is_some(), &["get"]),
+        ("brains", !a.brains.is_empty(), &["get"]),
+        ("mode", a.mode.is_some(), &["claim"]),
+        ("gate_agent_id", a.gate_agent_id.is_some(), &["claim"]),
+        ("worktree", a.worktree.is_some(), &["claim"]),
+        ("lease_secs", a.lease_secs.is_some(), &["claim"]),
+        ("evidence", !a.evidence.is_empty(), &["propose"]),
+        ("checklist", a.checklist.is_some(), &["claim", "propose"]),
+        (
+            "expected_epoch",
+            a.expected_epoch.is_some(),
+            &["claim", "propose"],
+        ),
+    ];
+    for (field, present, ops) in arguments {
+        if *present && !ops.contains(&op) {
+            return Err(refuse(format!(
+                "plan {op} does not take {field} (only {})",
+                ops.join(" | ")
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Pointers in a `related` block.
 const RELATED_N: usize = 5;
-const RELATED_BUDGET: usize = 2048;
 
 /// `plan get {related}` (§8.3): the records and rows near a task arrive
 /// with it, so a dispatched agent starts from the knowledge grounding its
@@ -155,8 +216,13 @@ async fn related(
             &super::descriptors::DaemonViews(state),
             &SearchArgs {
                 query: format!("{}\n{}", item.title, item.description),
+                // The item's own row is usually the best hit for its own
+                // text, so ask for one more than is returned.
                 n: Some(RELATED_N + 1),
-                budget_tokens: Some(RELATED_BUDGET),
+                // No text budget: only pointers leave this function, and
+                // envelope text that is dropped here must not crowd them
+                // out. `n` alone bounds the list.
+                budget_tokens: Some(usize::MAX),
                 ..Default::default()
             },
         )
@@ -234,6 +300,54 @@ fn with_projection(item: &brain_store::Item, projection: &str) -> Result<Value> 
     Ok(v)
 }
 
+/// `record` refs naming a record or a chunk of one are stored under its
+/// brain's canonical name (§2) and resolved entity id, one spelling per
+/// target, so that the record can list the items citing it. A row pointer,
+/// or a brain this host does not know, is stored as written; text that is
+/// not a pointer is refused. The record need not exist yet.
+async fn canonical_item_refs(
+    state: &AppState,
+    refs: Vec<(String, String)>,
+) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::with_capacity(refs.len());
+    for (i, (ref_type, target)) in refs.into_iter().enumerate() {
+        if ref_type != "record" {
+            out.push((ref_type, target));
+            continue;
+        }
+        let bad = |e: String| refuse(format!("add_refs[{i}] {target:?}: {e}"));
+        let pointer = parse_ref(state, &target).map_err(|e| bad(e.to_string()))?;
+        let entry = match &pointer {
+            Pointer::Row { .. } => None,
+            _ => state.catalog.get(pointer.brain())?,
+        };
+        let Some(entry) = entry else {
+            out.push((ref_type, target));
+            continue;
+        };
+        let canonical = pointer
+            .brain()
+            .canonical(&entry.origin)
+            .map_err(|e| bad(e.to_string()))?;
+        let brain = state.brain(pointer.brain()).await?;
+        let resolved = |entity: &str| -> Result<String> {
+            Ok(brain
+                .partition
+                .resolve(entity)?
+                .map_or_else(|| entity.to_string(), |s| s.entity_id))
+        };
+        let stored = match &pointer {
+            Pointer::Chunk { entity, range, .. } => {
+                Pointer::chunk(canonical, resolved(entity)?, *range)
+            }
+            Pointer::Record { entity, .. } => Pointer::record(canonical, resolved(entity)?),
+            Pointer::Row { .. } => pointer.clone(),
+        };
+        out.push((ref_type, stored.to_string()));
+    }
+    Ok(out)
+}
+
 pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Value> {
     let a: PlanArgs = parse_args(args)?;
     // The ledger actor exists only for the ops that stamp one (add,
@@ -243,33 +357,7 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
     // the request-time one, taken before the brain open and the write
     // lock, so an expiry or refresh while the write waits cannot lose
     // or swap the writer.
-    // The docket-only fields are loud on the ops that do not consume
-    // them (never silently ignored): they exist only for these rows
-    // of the transition table. Legacy calls never carry them.
-    {
-        let docket_only: &[(&str, bool, &[&str])] = &[
-            ("mode", a.mode.is_some(), &["claim"]),
-            ("gate_agent_id", a.gate_agent_id.is_some(), &["claim"]),
-            ("worktree", a.worktree.is_some(), &["claim"]),
-            ("lease_secs", a.lease_secs.is_some(), &["claim"]),
-            ("evidence", !a.evidence.is_empty(), &["propose"]),
-            ("checklist", a.checklist.is_some(), &["claim", "propose"]),
-            (
-                "expected_epoch",
-                a.expected_epoch.is_some(),
-                &["claim", "propose"],
-            ),
-        ];
-        for (field, present, ops) in docket_only {
-            if *present && !ops.contains(&a.op.as_str()) {
-                return Err(refuse(format!(
-                    "plan {} does not take {field} (only {})",
-                    a.op,
-                    ops.join(" | ")
-                )));
-            }
-        }
-    }
+    check_arguments(&a)?;
     let actor = matches!(
         a.op.as_str(),
         "add" | "update" | "claim" | "release" | "propose" | "accept" | "reject"
@@ -333,6 +421,8 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
         }
         "update" => {
             let id = require(a.id, "id", "update")?;
+            // Before the lock: a ref may name another brain, which opens it.
+            let add_refs = canonical_item_refs(state, a.add_refs).await?;
             let _guard = brain.write_lock().await;
             reconcile_if_dirty(state, &brain).await;
             // E3 closed list: status -> done and -> blocked emit. The
@@ -363,7 +453,7 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
                     description: a.description,
                     priority: a.priority,
                     data: a.data.map(|d| d.to_string()),
-                    add_refs: a.add_refs,
+                    add_refs,
                     note: a.note,
                     expect_status: a.expect_status,
                     actor: actor_str,
@@ -499,6 +589,7 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
                         .collect::<Vec<_>>()
                 }),
                 expected_epoch: (op == "propose").then_some(a.expected_epoch).flatten(),
+                note: a.note.clone(),
             };
             let transition = match op {
                 "claim" => {

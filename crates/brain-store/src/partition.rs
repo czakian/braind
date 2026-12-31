@@ -9,7 +9,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -22,6 +22,9 @@ use crate::schema;
 
 pub const STATE_DB: &str = "state.sqlite";
 pub const LANCE_DIR: &str = "knowledge.lance";
+/// Tables `braind reembed` builds beside the live ones: a disposable copy of
+/// every record until they are swapped in.
+pub(crate) const LANCE_STAGING_DIR: &str = "knowledge.lance.reembed-new";
 
 /// The directory name every catalog identity is measured from: a
 /// partition at `<home>/brains/<name>` IS the brain `<name>`
@@ -812,21 +815,21 @@ pub struct RebuildStats {
 /// write mutex, one level up).
 pub struct Partition {
     dir: PathBuf,
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
     /// The read-only query surface (§6): a second connection opened
     /// read-only with `query_only` and an authorizer allowing only
     /// SELECT/READ/FUNCTION — safe by construction, not by gating.
-    ro: Mutex<Connection>,
+    ro: Arc<Mutex<Connection>>,
     /// Set when a post-publication failure could not be healed inline
     /// (DESIGN-v1 §8): further writes refuse until the partition is
     /// reopened, so a duplicate `rev` can never be minted on top of an
     /// unknown state. Reads stay available.
-    poisoned: std::sync::atomic::AtomicBool,
+    poisoned: Arc<std::sync::atomic::AtomicBool>,
     /// The authoritative source name recorded at open/create (the
     /// full catalog-relative directory path under a `brains/` root)
     /// or supplied later by a caller that knows it — see
     /// [`Partition::source_name`].
-    source_name: Mutex<SourceIdentity>,
+    source_name: Arc<Mutex<SourceIdentity>>,
 }
 
 /// The read-only connection: refuses every statement but SELECT at the
@@ -1027,15 +1030,15 @@ impl Partition {
         schema::init_state(&conn, &state_path.display().to_string())?;
         let p = Partition {
             dir: io_dir.to_path_buf(),
-            conn: Mutex::new(conn),
-            ro: Mutex::new(open_readonly(&state_path)?),
-            poisoned: std::sync::atomic::AtomicBool::new(false),
-            source_name: Mutex::new(plain_source_identity(
+            conn: Arc::new(Mutex::new(conn)),
+            ro: Arc::new(Mutex::new(open_readonly(&state_path)?)),
+            poisoned: Arc::default(),
+            source_name: Arc::new(Mutex::new(plain_source_identity(
                 spelling,
                 cwd,
                 io_dir,
                 &manifest.brain,
-            )),
+            ))),
         };
         p.write_manifest(manifest)?;
         // The bus source incarnation (see `bus_source_id`): a fresh
@@ -1138,11 +1141,11 @@ impl Partition {
             });
         }
         let probe = Partition {
-            source_name: Mutex::new(SourceIdentity::Unknown),
+            source_name: Arc::new(Mutex::new(SourceIdentity::Unknown)),
             dir: dir.to_path_buf(),
-            conn: Mutex::new(conn),
-            ro: Mutex::new(open_readonly(&state_path)?),
-            poisoned: std::sync::atomic::AtomicBool::new(false),
+            conn: Arc::new(Mutex::new(conn)),
+            ro: Arc::new(Mutex::new(open_readonly(&state_path)?)),
+            poisoned: Arc::default(),
         };
         probe.manifest()?;
         Ok(probe)
@@ -1194,11 +1197,11 @@ impl Partition {
         let p = Partition {
             // Placeholder until the manifest validates below; the
             // real identity derives from it in the same step.
-            source_name: Mutex::new(SourceIdentity::Unknown),
+            source_name: Arc::new(Mutex::new(SourceIdentity::Unknown)),
             dir: io_dir.to_path_buf(),
-            conn: Mutex::new(conn),
-            ro: Mutex::new(open_readonly(&state_path)?),
-            poisoned: std::sync::atomic::AtomicBool::new(false),
+            conn: Arc::new(Mutex::new(conn)),
+            ro: Arc::new(Mutex::new(open_readonly(&state_path)?)),
+            poisoned: Arc::default(),
         };
         let manifest = p.manifest()?; // validate completeness on open — refuse a hollow partition loudly
         *p.source_name.lock().unwrap() =
@@ -1256,6 +1259,18 @@ impl Partition {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Another handle onto this open partition — same connections, poison
+    /// flag and source name — for a write that runs in its own task.
+    pub(crate) fn handle(&self) -> Partition {
+        Partition {
+            dir: self.dir.clone(),
+            conn: self.conn.clone(),
+            ro: self.ro.clone(),
+            poisoned: self.poisoned.clone(),
+            source_name: self.source_name.clone(),
+        }
     }
 
     /// Record the authoritative source name from a caller that knows
@@ -2216,8 +2231,8 @@ impl Partition {
             .map_err(|e| self.invalid(format!("index_format: {e}")))
     }
 
-    /// Record a durable hard-forget intent (§8): compaction performs the
-    /// physical drop and clears the marker.
+    /// Record a durable hard-forget intent (§8): the physical removal clears
+    /// it, and [`crate::knowledge::heal`] completes any it finds.
     pub fn mark_hard_forget(&self, entity_id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -2235,12 +2250,75 @@ impl Partition {
         rows.map(|r| Ok(r?)).collect()
     }
 
+    /// [`Partition::mark_hard_forget`], keeping the reason so a removal
+    /// completed after a crash records it on the tombstone.
+    pub(crate) fn mark_hard_forget_because(&self, entity_id: &str, reason: &str) -> Result<()> {
+        self.manifest_set(&hard_forget_reason_key(entity_id), reason)?;
+        self.mark_hard_forget(entity_id)
+    }
+
+    pub(crate) fn hard_forget_reason(&self, entity_id: &str) -> Result<Option<String>> {
+        self.manifest_get(&hard_forget_reason_key(entity_id))
+    }
+
     pub fn clear_hard_forget(&self, entity_id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "DELETE FROM pending_hard_forgets WHERE entity_id = ?1",
             params![entity_id],
         )?;
+        conn.execute(
+            "DELETE FROM manifest WHERE key = ?1",
+            params![hard_forget_reason_key(entity_id)],
+        )?;
+        Ok(())
+    }
+
+    /// Delete what a hard-forgotten entity leaves in the exact plane besides
+    /// its shadow entry, which names the content-free tombstone.
+    pub(crate) fn purge_forgotten(&self, entity_id: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for sql in [
+            "DELETE FROM feedback WHERE entity_id = ?1",
+            "DELETE FROM link_index WHERE from_entity = ?1",
+            "DELETE FROM topic_index WHERE entity_id = ?1",
+            "DELETE FROM pending_writes WHERE entity_id = ?1",
+            "DELETE FROM pending_emissions WHERE entity_id = ?1",
+        ] {
+            tx.execute(sql, params![entity_id])?;
+        }
+        // A ULID alias is opaque and keeps an old ref answering; any other
+        // spelling could carry content.
+        let aliases: Vec<String> = tx
+            .prepare("SELECT old_id FROM aliases WHERE entity_id = ?1")?
+            .query_map(params![entity_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for old_id in aliases {
+            if ulid::Ulid::from_string(&old_id).is_err() {
+                tx.execute("DELETE FROM aliases WHERE old_id = ?1", params![old_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Rewrite the database file and truncate the WAL, so that deleted rows
+    /// survive neither in free pages nor in old frames.
+    pub(crate) fn scrub(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("VACUUM")?;
+        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        if busy != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!(
+                    "{}: a reader kept the write-ahead log from being truncated",
+                    self.dir.display()
+                ),
+            )
+            .into());
+        }
         Ok(())
     }
 
@@ -2290,6 +2368,10 @@ impl Partition {
         }
         Ok(sum.tanh())
     }
+}
+
+fn hard_forget_reason_key(entity_id: &str) -> String {
+    format!("hard_forget_reason:{entity_id}")
 }
 
 fn shadow_get(conn: &Connection, entity_id: &str) -> Result<Option<ShadowEntry>> {

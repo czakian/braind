@@ -9,6 +9,7 @@
 //! lexicographic string comparison equals chronological comparison and
 //! window predicates push down as plain string comparisons.
 
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -19,7 +20,7 @@ use lancedb::arrow::arrow_array::builder::{
 };
 use lancedb::arrow::arrow_array::{
     Array, BooleanArray, FixedSizeListArray, Float32Array, Int64Array, ListArray, RecordBatch,
-    StringArray,
+    RecordBatchIterator, StringArray,
 };
 use lancedb::arrow::arrow_schema::{DataType, Field, Schema};
 use lancedb::query::{ExecutableQuery, QueryBase, Select};
@@ -29,7 +30,13 @@ use crate::error::{Result, StoreError};
 use crate::partition::{Edge, Partition, VersionMeta};
 use brain_core::BrainName;
 
+mod maintenance;
 mod write_lookup;
+
+pub use maintenance::{
+    hard_forget, maintain, maintain_at, Footprint, HardForget, MaintenanceReport, TableFootprint,
+    MAINTENANCE_FRAGMENT_THRESHOLD,
+};
 
 /// Knowledge format (stamped in the manifest): bump whenever the pushdown
 /// denorm changes shape (v2 = ancestor-expanded topics) or the meaning of
@@ -70,6 +77,37 @@ pub struct RecordRow {
 }
 
 impl RecordRow {
+    /// The tombstone a hard forget leaves: identity, kind, tier, reason and
+    /// timestamps, and nothing the record said. Its origin is flagged so
+    /// read paths can tell it from a soft tombstone.
+    fn forgotten(mut self) -> RecordRow {
+        let mut origin: serde_json::Value = serde_json::from_str(&self.origin).unwrap_or_default();
+        if !origin.is_object() {
+            origin = serde_json::json!({});
+        }
+        origin[FORGOTTEN] = true.into();
+        self.origin = origin.to_string();
+        self.tombstone = true;
+        self.title.clear();
+        self.body.clear();
+        self.topics.clear();
+        self.tags.clear();
+        self.links.clear();
+        self.evidence = "[]".into();
+        self.confidence = 0.0;
+        self.needs_evidence = false;
+        self.query = None;
+        self
+    }
+
+    /// Whether this version is a hard forget's tombstone: the entity has no
+    /// content to show, at any point in time.
+    pub fn is_forgotten(&self) -> bool {
+        self.tombstone
+            && serde_json::from_str::<serde_json::Value>(&self.origin)
+                .is_ok_and(|o| o[FORGOTTEN] == true)
+    }
+
     pub fn version_meta(&self) -> VersionMeta {
         VersionMeta {
             entity_id: self.entity_id.clone(),
@@ -81,6 +119,9 @@ impl RecordRow {
         }
     }
 }
+
+/// The origin flag of a hard forget's tombstone.
+const FORGOTTEN: &str = "forgotten";
 
 /// The rel under which a `record` evidence citation enters the link index.
 pub const CITES: &str = "cites";
@@ -199,6 +240,27 @@ pub struct ChunkText {
     pub chunk_index: i32,
     pub breadcrumb: String,
     pub text: String,
+}
+
+/// One stored chunk with its dense vector, without the matrix.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChunkVector {
+    pub version_id: String,
+    pub chunk_index: i32,
+    pub breadcrumb: String,
+    pub text: String,
+    pub dense: Option<Vec<f32>>,
+}
+
+/// A chunk row stored without a dense vector, as the repair reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnembeddedChunk {
+    pub version_id: String,
+    pub chunk_index: i32,
+    pub breadcrumb: String,
+    pub text: String,
+    pub colbert: Option<Vec<u8>>,
+    pub colbert_tokens: i32,
 }
 
 /// One state-index search hit.
@@ -598,7 +660,13 @@ pub struct Knowledge {
     chunks: Table,
     state_index: Table,
     dim: usize,
-    write_lookup: tokio::sync::Mutex<write_lookup::Lookup>,
+    write_lookup: Arc<tokio::sync::Mutex<write_lookup::Lookup>>,
+    /// Reads hold this shared; maintenance holds it exclusive while it
+    /// deletes files, so no scan loses a file under it.
+    files: Arc<tokio::sync::RwLock<()>>,
+    /// Held by a write sequence for as long as its task runs, which can
+    /// outlast the request that started it.
+    writing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for Knowledge {
@@ -644,7 +712,30 @@ impl Knowledge {
             state_index,
             dim,
             write_lookup: Default::default(),
+            files: Default::default(),
+            writing: Default::default(),
         })
+    }
+
+    /// Another handle onto the same open tables, for a write that runs in
+    /// its own task.
+    fn handle(&self) -> Knowledge {
+        Knowledge {
+            records: self.records.clone(),
+            chunks: self.chunks.clone(),
+            state_index: self.state_index.clone(),
+            dim: self.dim,
+            write_lookup: self.write_lookup.clone(),
+            files: self.files.clone(),
+            writing: self.writing.clone(),
+        }
+    }
+
+    /// Wait for a write sequence whose caller stopped waiting for it. The
+    /// holder of the brain's write lock calls this before reading what it
+    /// is about to change.
+    pub async fn settled(&self) {
+        drop(self.writing.lock().await);
     }
 
     pub fn dim(&self) -> usize {
@@ -675,6 +766,7 @@ impl Knowledge {
             return Ok(rev);
         }
         drop(lookup);
+        let _files = self.files.read().await;
         let mut stream = self
             .records
             .query()
@@ -697,6 +789,7 @@ impl Knowledge {
     /// `chain` follow view read. Empty for an unknown entity.
     pub async fn entity_versions(&self, entity_id: &str) -> Result<Vec<RecordRow>> {
         let pred = format!("entity_id = '{}'", safe_id(entity_id)?);
+        let _files = self.files.read().await;
         let mut stream = self.records.query().only_if(pred).execute().await?;
         let mut out = Vec::new();
         while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
@@ -709,6 +802,7 @@ impl Knowledge {
     /// M9: every record version in the partition (append-only history,
     /// shadowed and tombstoned included), rev-ascending per entity.
     pub async fn scan_records(&self) -> Result<Vec<RecordRow>> {
+        let _files = self.files.read().await;
         let mut stream = self.records.query().execute().await?;
         let mut out = Vec::new();
         while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
@@ -772,11 +866,126 @@ impl Knowledge {
     }
 
     pub async fn chunk_count(&self, filter: Option<String>) -> Result<usize> {
+        let _files = self.files.read().await;
         Ok(self.chunks.count_rows(filter).await?)
     }
 
     pub async fn record_count(&self) -> Result<usize> {
+        let _files = self.files.read().await;
         Ok(self.records.count_rows(None).await?)
+    }
+
+    /// Every stored chunk with its dense vector: what a point-in-time search
+    /// scores for the versions that are still current.
+    pub async fn chunk_vectors(&self) -> Result<Vec<ChunkVector>> {
+        let _files = self.files.read().await;
+        let mut stream = self
+            .chunks
+            .query()
+            .select(Select::columns(&[
+                "version_id",
+                "chunk_index",
+                "breadcrumb",
+                "text",
+                "dense",
+            ]))
+            .execute()
+            .await?;
+        let mut out = Vec::new();
+        while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
+            let version = column::<StringArray>(&batch, "version_id")?;
+            let idx = column::<lancedb::arrow::arrow_array::Int32Array>(&batch, "chunk_index")?;
+            let breadcrumb = column::<StringArray>(&batch, "breadcrumb")?;
+            let text = column::<StringArray>(&batch, "text")?;
+            let dense = column::<FixedSizeListArray>(&batch, "dense")?;
+            for i in 0..batch.num_rows() {
+                let vector = if dense.is_null(i) {
+                    None
+                } else {
+                    let values = dense.value(i);
+                    let values = values
+                        .as_any()
+                        .downcast_ref::<Float32Array>()
+                        .ok_or_else(|| arrow_err("dense is not a float32 list"))?;
+                    Some(values.values().to_vec())
+                };
+                out.push(ChunkVector {
+                    version_id: version.value(i).to_string(),
+                    chunk_index: idx.value(i),
+                    breadcrumb: breadcrumb.value(i).to_string(),
+                    text: text.value(i).to_string(),
+                    dense: vector,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Chunk rows whose embedding failed: stage-1 search cannot find them
+    /// until they are re-embedded.
+    pub async fn unembedded_chunks(&self) -> Result<Vec<UnembeddedChunk>> {
+        let _files = self.files.read().await;
+        let mut stream = self
+            .chunks
+            .query()
+            .only_if("dense IS NULL")
+            .select(Select::columns(&[
+                "version_id",
+                "chunk_index",
+                "breadcrumb",
+                "text",
+                "colbert",
+                "colbert_tokens",
+            ]))
+            .execute()
+            .await?;
+        let mut out = Vec::new();
+        while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
+            let version = column::<StringArray>(&batch, "version_id")?;
+            let idx = column::<lancedb::arrow::arrow_array::Int32Array>(&batch, "chunk_index")?;
+            let breadcrumb = column::<StringArray>(&batch, "breadcrumb")?;
+            let text = column::<StringArray>(&batch, "text")?;
+            let colbert = column::<lancedb::arrow::arrow_array::BinaryArray>(&batch, "colbert")?;
+            let tokens =
+                column::<lancedb::arrow::arrow_array::Int32Array>(&batch, "colbert_tokens")?;
+            for i in 0..batch.num_rows() {
+                out.push(UnembeddedChunk {
+                    version_id: version.value(i).to_string(),
+                    chunk_index: idx.value(i),
+                    breadcrumb: breadcrumb.value(i).to_string(),
+                    text: text.value(i).to_string(),
+                    colbert: (!colbert.is_null(i)).then(|| colbert.value(i).to_vec()),
+                    colbert_tokens: tokens.value(i),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// How many of one version's chunks stage-1 search can find.
+    pub async fn searchable_chunk_count(&self, version_id: &str) -> Result<usize> {
+        self.chunk_count(Some(format!(
+            "version_id = '{}' AND dense IS NOT NULL",
+            safe_id(version_id)?
+        )))
+        .await
+    }
+
+    /// Overwrite stored chunk rows in one commit, matched on (version_id,
+    /// chunk_index). A row that matches nothing is dropped: its version was
+    /// superseded or forgotten, and must not come back.
+    pub async fn replace_chunks(&self, rows: &[ChunkRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let batch = chunks_batch(rows, self.dim)?;
+        let schema = batch.schema();
+        let mut merge = self.chunks.merge_insert(&["version_id", "chunk_index"]);
+        merge.when_matched_update_all(None);
+        merge
+            .execute(Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema)))
+            .await?;
+        Ok(())
     }
 
     /// Index-relevant fields of one version, if it was published.
@@ -793,6 +1002,7 @@ impl Knowledge {
     }
 
     async fn scan_meta_filtered(&self, pred: Option<String>) -> Result<Vec<VersionMeta>> {
+        let _files = self.files.read().await;
         let mut query = self.records.query().select(Select::columns(&[
             "entity_id",
             "version_id",
@@ -845,6 +1055,9 @@ pub struct SearchSpec {
     /// A kind this search must NOT return — how two bridges share the
     /// chunks table without finding the same row twice (views, §9).
     pub exclude_kind: Option<String>,
+    /// Entities a chunk search must NOT return — how a caller that already
+    /// holds some records asks for the next nearest ones.
+    pub exclude_entities: Vec<String>,
     /// Any-of matches over the denormalized list columns.
     pub topics: Vec<String>,
     pub tags: Vec<String>,
@@ -904,6 +1117,14 @@ fn build_predicate(spec: &SearchSpec) -> Result<Option<String>> {
     }
     if let Some(kind) = &spec.exclude_kind {
         clauses.push(format!("kind <> '{}'", safe_literal(kind)?));
+    }
+    if !spec.exclude_entities.is_empty() {
+        let ids: Vec<String> = spec
+            .exclude_entities
+            .iter()
+            .map(|e| Ok(format!("'{}'", escape_literal(e)?)))
+            .collect::<Result<_>>()?;
+        clauses.push(format!("entity_id NOT IN ({})", ids.join(", ")));
     }
     if let Some(min) = spec.min_confidence {
         if !min.is_finite() {
@@ -1028,7 +1249,15 @@ impl Knowledge {
         for name in &names {
             self.chunks.drop_index(name).await?;
         }
-        self.build_vector_index().await?;
+        // IVF training needs vectors; without any the flat scan serves.
+        if self
+            .chunks
+            .count_rows(Some("dense IS NOT NULL".into()))
+            .await?
+            > 0
+        {
+            self.build_vector_index().await?;
+        }
         Ok(true)
     }
 
@@ -1070,6 +1299,7 @@ impl Knowledge {
                 self.dim
             )));
         }
+        let _files = self.files.read().await;
         let mut q = self.chunks.query();
         if let Some(pred) = build_predicate(spec)? {
             q = q.only_if(pred);
@@ -1175,6 +1405,7 @@ impl Knowledge {
                 self.dim
             )));
         }
+        let _files = self.files.read().await;
         let has_index = self.has_vector_index().await?;
         let mut q = self
             .chunks
@@ -1232,6 +1463,7 @@ impl Knowledge {
     /// vector payloads, plus a targeted batch loader for the winning top-k
     /// ColBERT matrices.
     pub async fn scan_chunks_lexical(&self, spec: &SearchSpec) -> Result<Vec<ChunkHit>> {
+        let _files = self.files.read().await;
         let mut q = self.chunks.query().select(Select::columns(&[
             "entity_id",
             "version_id",
@@ -1291,6 +1523,7 @@ impl Knowledge {
         if keys.is_empty() {
             return Ok(out);
         }
+        let _files = self.files.read().await;
         let wanted: std::collections::HashSet<(String, i32)> = keys.iter().cloned().collect();
         let mut version_ids: Vec<&str> = keys.iter().map(|(v, _)| v.as_str()).collect();
         version_ids.sort_unstable();
@@ -1332,6 +1565,7 @@ impl Knowledge {
     /// text. `distance` is set to 2.0 (worse than any cosine hit) so a
     /// lexical-only candidate never masquerades as a dense hit.
     pub async fn scan_chunks(&self, spec: &SearchSpec) -> Result<Vec<ChunkHit>> {
+        let _files = self.files.read().await;
         let mut q = self.chunks.query();
         if let Some(pred) = build_predicate(spec)? {
             q = q.only_if(pred);
@@ -1389,6 +1623,7 @@ impl Knowledge {
 
     /// How many rows the projection index holds.
     pub async fn state_count(&self) -> Result<usize> {
+        let _files = self.files.read().await;
         Ok(self.state_index.count_rows(None).await?)
     }
 
@@ -1403,6 +1638,7 @@ impl Knowledge {
     /// side of the reconcile: a projection whose hash differs from the
     /// live row's description (or has no row) is stale and gets rebuilt.
     pub async fn state_projections(&self) -> Result<Vec<(String, String)>> {
+        let _files = self.files.read().await;
         let mut stream = self
             .state_index
             .query()
@@ -1441,6 +1677,7 @@ impl Knowledge {
                 self.dim
             )));
         }
+        let _files = self.files.read().await;
         let mut q = self
             .state_index
             .query()
@@ -1488,6 +1725,7 @@ impl Knowledge {
     /// index behind `outline` / `context` / `section` (§8.5).
     pub async fn version_chunks(&self, version_id: &str) -> Result<Vec<ChunkText>> {
         let pred = format!("version_id = '{}'", safe_id(version_id)?);
+        let _files = self.files.read().await;
         let mut stream = self
             .chunks
             .query()
@@ -1527,6 +1765,7 @@ impl Knowledge {
         if versions.is_empty() {
             return Ok(counts);
         }
+        let _files = self.files.read().await;
         let mut rows = self
             .chunks
             .query()
@@ -1547,6 +1786,7 @@ impl Knowledge {
     /// the learn dup-gate resolves which of those are CURRENT via shadow.
     pub async fn find_by_title(&self, title: &str) -> Result<Vec<(String, String)>> {
         let pred = format!("title = '{}'", escape_literal(title)?);
+        let _files = self.files.read().await;
         if let Some(matches) = self.write_lookup.lock().await.find(self, title).await? {
             return Ok(matches);
         }
@@ -1574,6 +1814,7 @@ impl Knowledge {
             return Ok(Vec::new());
         }
         let pred = version_predicate(version_ids)?;
+        let _files = self.files.read().await;
         let mut stream = self.records.query().only_if(pred).execute().await?;
         let mut out = Vec::new();
         while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
@@ -1683,16 +1924,44 @@ pub fn denormalize(record: &RecordRow, chunks: &mut [ChunkRow]) {
     }
 }
 
+/// Run a write sequence in its own task, so that a caller dropping its
+/// future (a disconnected client) cannot leave it half done. Sequences run
+/// one at a time per partition; [`Knowledge::settled`] waits for one.
+async fn detached<T, F, Fut>(partition: &Partition, knowledge: &Knowledge, write: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(Partition, Knowledge) -> Fut,
+    Fut: Future<Output = Result<T>> + Send + 'static,
+{
+    let writing = knowledge.writing.clone().lock_owned().await;
+    let write = write(partition.handle(), knowledge.handle());
+    let task = tokio::spawn(async move {
+        let _writing = writing;
+        write.await
+    });
+    match task.await {
+        Ok(result) => result,
+        Err(e) => match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(e) => Err(std::io::Error::other(e).into()),
+        },
+    }
+}
+
 /// The ordered write pipeline (DESIGN-v1 §8): the `records` append is the
 /// publication point; the intent marker makes every crash window exactly
-/// recoverable. The caller (daemon) holds the brain's write mutex.
+/// recoverable. The caller (daemon) holds the brain's write mutex. Once
+/// started it runs to completion even if this future is dropped.
 pub async fn publish(
     partition: &Partition,
     knowledge: &Knowledge,
     record: RecordRow,
     chunks: Vec<ChunkRow>,
 ) -> Result<VersionMeta> {
-    publish_inner(partition, knowledge, record, chunks, true).await
+    detached(partition, knowledge, |p, k| async move {
+        publish_inner(&p, &k, record, chunks, true).await
+    })
+    .await
 }
 
 /// The historical-import seam (E3 review): the identical ordered
@@ -1708,7 +1977,10 @@ pub async fn publish_historical(
     record: RecordRow,
     chunks: Vec<ChunkRow>,
 ) -> Result<VersionMeta> {
-    publish_inner(partition, knowledge, record, chunks, false).await
+    detached(partition, knowledge, |p, k| async move {
+        publish_inner(&p, &k, record, chunks, false).await
+    })
+    .await
 }
 
 async fn publish_inner(
@@ -1782,12 +2054,16 @@ async fn publish_inner(
     Ok(meta)
 }
 
-/// Crash/error recovery (DESIGN-v1 §8), run at open and after a failed
-/// post-publication step. A pending intent is NOT assumed to be an orphan:
-/// the authoritative records table decides — a published version has its
-/// publication completed; only an unpublished one has its chunks deleted.
+/// Recovery at open (DESIGN-v1 §8). A pending write intent is NOT assumed
+/// to be an orphan: the authoritative records table decides — a published
+/// version has its publication completed; only an unpublished one has its
+/// chunks deleted. Then every pending hard forget is completed, and a
+/// fragmented semantic plane is compacted.
 pub async fn heal(partition: &Partition, knowledge: &Knowledge) -> Result<()> {
-    heal_inner(partition, knowledge, true).await
+    heal_inner(partition, knowledge, true).await?;
+    maintenance::finish_hard_forgets(partition, knowledge).await?;
+    maintenance::compact_if_fragmented(partition, knowledge).await;
+    Ok(())
 }
 
 /// Reconcile every surviving write intent against the
@@ -1922,13 +2198,21 @@ async fn reconcile_pending_writes_inner(
     Ok(())
 }
 
+/// The indexing half of [`heal`], also run inline after a failed
+/// publication step.
 async fn heal_inner(partition: &Partition, knowledge: &Knowledge, live: bool) -> Result<()> {
+    // Freshness is judged on what was found: reconciling stamps the current
+    // records version after folding in only the pending versions.
+    let stale = partition.lance_version()? != Some(knowledge.records_version().await?);
     reconcile_pending_writes_inner(partition, knowledge, live).await?;
 
     // Freshness: derived indexes must match the records-table version AND
     // this build's derivation of them.
     let lv = knowledge.records_version().await?;
-    if partition.lance_version()? != Some(lv) || partition.index_format()? != Some(INDEX_FORMAT) {
+    if stale
+        || partition.lance_version()? != Some(lv)
+        || partition.index_format()? != Some(INDEX_FORMAT)
+    {
         let scan = knowledge.scan_version_meta().await?;
         partition.rebuild_indexes(scan, Some(lv))?;
     }
@@ -1946,21 +2230,6 @@ async fn heal_inner(partition: &Partition, knowledge: &Knowledge, live: bool) ->
             .chunks
             .delete(format!("entity_id IN ({})", ids.join(", ")).as_str())
             .await?;
-    }
-
-    // Hard-forget intents are marked BEFORE the tombstone publishes (so a
-    // crash between the two can't lose the intent); one whose entity is
-    // still live is the other half of that window — the forget never
-    // landed — and is rolled back, never acted on.
-    for entity in partition.hard_forgets()? {
-        let live = !matches!(partition.resolve(&entity)?, Some(s) if s.tombstoned);
-        if live {
-            tracing::warn!(
-                entity,
-                "clearing hard-forget intent on a live entity (forget never published)"
-            );
-            partition.clear_hard_forget(&entity)?;
-        }
     }
 
     // Chunk denorm format: a fresh partition (empty records) is stamped
@@ -3092,6 +3361,22 @@ mod tests {
         assert_eq!(hits[0].entity_id, "e1");
         assert!(hits[0].distance <= hits[1].distance);
 
+        // Excluded entities never occupy a slot: the next nearest does.
+        let hits = k
+            .search_chunks(
+                &unit(0),
+                &SearchSpec {
+                    k: 2,
+                    exclude_entities: vec!["e1".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut ids: Vec<&str> = hits.iter().map(|h| h.entity_id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["e2", "e3"]);
+
         // kind filter.
         let hits = k
             .search_chunks(
@@ -3219,6 +3504,35 @@ mod tests {
             hits.is_empty(),
             "embed-failure chunks are stored but unsearchable"
         );
+    }
+
+    // A repair rewrites stored rows in place; a row whose version has been
+    // superseded since it was read must not come back.
+    #[tokio::test]
+    async fn replacing_chunks_rewrites_stored_rows_and_inserts_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let mut unembedded = chunk("e1", "v1", 0);
+        unembedded.dense = None;
+        publish(&p, &k, record("e1", "v1", "late"), vec![unembedded])
+            .await
+            .unwrap();
+        let missing = k.unembedded_chunks().await.unwrap();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(
+            (missing[0].version_id.as_str(), missing[0].chunk_index),
+            ("v1", 0)
+        );
+        assert_eq!(k.searchable_chunk_count("v1").await.unwrap(), 0);
+
+        k.replace_chunks(&[chunk("e1", "v1", 0), chunk("e1", "gone", 0)])
+            .await
+            .unwrap();
+        assert!(k.unembedded_chunks().await.unwrap().is_empty());
+        assert_eq!(k.searchable_chunk_count("v1").await.unwrap(), 1);
+        assert_eq!(k.chunk_count(None).await.unwrap(), 1);
+        let vectors = k.chunk_vectors().await.unwrap();
+        assert_eq!(vectors[0].dense, chunk("e1", "v1", 0).dense);
     }
 
     #[tokio::test]
@@ -3380,7 +3694,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn heal_rolls_back_hard_forget_intents_on_live_entities() {
+    async fn heal_completes_pending_hard_forgets() {
         let dir = tempfile::tempdir().unwrap();
         let (p, k) = setup(&dir.path().join("b")).await;
         publish(&p, &k, record("e1", "v1", "a"), vec![chunk("e1", "v1", 0)])
@@ -3389,20 +3703,57 @@ mod tests {
         publish(&p, &k, record("e2", "w1", "b"), vec![chunk("e2", "w1", 0)])
             .await
             .unwrap();
+        publish(&p, &k, record("e3", "x1", "c"), vec![chunk("e3", "x1", 0)])
+            .await
+            .unwrap();
         let mut tomb = record("e2", "w2", "gone");
         tomb.tombstone = true;
+        tomb.reason = Some("retired".into());
         tomb.links = vec![];
         publish(&p, &k, tomb, vec![]).await.unwrap();
+        p.add_alias("secret-name", "e1").unwrap();
+        p.record_feedback("e1", crate::Outcome::Used, "me", Some("note"))
+            .unwrap();
 
         // e1: intent marked, tombstone never published (crash window).
-        // e2: intent marked on a tombstoned entity — a real pending drop.
-        p.mark_hard_forget("e1").unwrap();
+        // e2: intent marked on a soft tombstone. e4: never published.
+        p.mark_hard_forget_because("e1", "leaked").unwrap();
         p.mark_hard_forget("e2").unwrap();
+        p.mark_hard_forget("e4").unwrap();
         heal(&p, &k).await.unwrap();
-        assert_eq!(p.hard_forgets().unwrap(), vec!["e2".to_string()]);
-        assert!(
-            !p.resolve("e1").unwrap().unwrap().tombstoned,
-            "heal never acts on an orphan intent"
+
+        assert!(p.hard_forgets().unwrap().is_empty());
+        for (entity, reason) in [("e1", "leaked"), ("e2", "retired")] {
+            let versions = k.entity_versions(entity).await.unwrap();
+            assert_eq!(versions.len(), 1, "{entity}");
+            let tomb = &versions[0];
+            assert!(tomb.is_forgotten(), "{tomb:?}");
+            assert_eq!(tomb.reason.as_deref(), Some(reason));
+            assert_eq!(
+                (tomb.title.as_str(), tomb.body.as_str()),
+                ("", ""),
+                "{entity}"
+            );
+            assert!(tomb.topics.is_empty() && tomb.tags.is_empty());
+            assert_eq!(tomb.evidence, "[]");
+            let shadow = p.resolve(entity).unwrap().unwrap();
+            assert!(shadow.tombstoned);
+            assert_eq!(shadow.current_version_id, tomb.version_id);
+            assert_eq!(
+                k.chunk_count(Some(format!("entity_id = '{entity}'")))
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+        assert!(p.resolve("secret-name").unwrap().is_none());
+        assert_eq!(p.utility("e1").unwrap(), 0.0);
+        // The entity nobody asked about is untouched.
+        assert!(!p.resolve("e3").unwrap().unwrap().tombstoned);
+        assert_eq!(k.version_chunk_count("x1").await.unwrap(), 1);
+        assert_eq!(
+            p.lance_version().unwrap(),
+            Some(k.records_version().await.unwrap())
         );
     }
 
@@ -3587,5 +3938,294 @@ mod tests {
         );
         k.delete_state_projection("items:2").await.unwrap();
         assert_eq!(k.state_projections().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn heal_rebuilds_a_stale_shadow_even_when_a_published_intent_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        publish(&p, &k, record("e1", "v1", "a"), vec![chunk("e1", "v1", 0)])
+            .await
+            .unwrap();
+
+        // A published version whose indexes were never folded, followed by a
+        // publication whose exact-plane commits were lost altogether.
+        p.begin_pending("w1", "e2").unwrap();
+        k.append_chunks(&[chunk("e2", "w1", 0)]).await.unwrap();
+        let mut second = record("e2", "w1", "b");
+        second.rev = 1;
+        k.append_record(&second).await.unwrap();
+        let mut lost = record("e3", "x1", "c");
+        lost.rev = 1;
+        k.append_record(&lost).await.unwrap();
+
+        heal(&p, &k).await.unwrap();
+        assert_eq!(p.resolve("e2").unwrap().unwrap().current_version_id, "w1");
+        assert_eq!(
+            p.resolve("e3").unwrap().map(|s| s.current_version_id),
+            Some("x1".to_string())
+        );
+        assert_eq!(
+            p.lance_version().unwrap(),
+            Some(k.records_version().await.unwrap())
+        );
+    }
+
+    /// Drop a publish after `n` polls, for every `n` up to completion: what
+    /// reached the records table must be what the indexes name.
+    #[tokio::test]
+    async fn a_dropped_publish_never_strands_a_committed_version() {
+        for polls in 1.. {
+            let dir = tempfile::tempdir().unwrap();
+            let (p, k) = setup(&dir.path().join("b")).await;
+            publish(&p, &k, record("e1", "v1", "a"), vec![chunk("e1", "v1", 0)])
+                .await
+                .unwrap();
+
+            let mut publishing = Box::pin(publish(
+                &p,
+                &k,
+                record("e1", "v2", "a"),
+                vec![chunk("e1", "v2", 0)],
+            ));
+            let mut finished = false;
+            for _ in 0..polls {
+                if futures::poll!(publishing.as_mut()).is_ready() {
+                    finished = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            drop(publishing);
+
+            // The next write on the same handle.
+            publish(&p, &k, record("e2", "w1", "b"), vec![chunk("e2", "w1", 0)])
+                .await
+                .unwrap();
+
+            let committed = k.entity_versions("e1").await.unwrap().pop().unwrap();
+            assert_eq!(
+                p.resolve("e1").unwrap().unwrap().current_version_id,
+                committed.version_id,
+                "dropped after {polls} polls"
+            );
+            assert!(p.pending_writes().unwrap().is_empty(), "{polls} polls");
+            assert_eq!(
+                k.version_chunk_count(&committed.version_id).await.unwrap(),
+                1,
+                "dropped after {polls} polls"
+            );
+            if finished {
+                break;
+            }
+        }
+    }
+
+    /// Files in one directory of one Lance table, or — for `_indices` — the
+    /// index directories that still hold one.
+    fn table_files(p: &Partition, table: &str, sub: &str) -> usize {
+        let dir = p.lance_dir().join(format!("{table}.lance")).join(sub);
+        std::fs::read_dir(dir).map_or(0, |entries| {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|path| {
+                    if path.is_dir() {
+                        std::fs::read_dir(path).is_ok_and(|mut d| d.next().is_some())
+                    } else {
+                        // `_versions` also holds a small latest-version hint.
+                        path.extension().is_none_or(|x| x != "json")
+                    }
+                })
+                .count()
+        })
+    }
+
+    #[tokio::test]
+    async fn open_compacts_a_fragmented_partition() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        heal(&p, &k).await.unwrap(); // stamps the empty partition's format
+        for i in 0..140 {
+            let (entity, version) = (format!("e{i}"), format!("v{i}"));
+            let mut row = record(&entity, &version, &entity);
+            row.rev = 1;
+            k.append_chunks(&[chunk(&entity, &version, 0)])
+                .await
+                .unwrap();
+            k.append_record(&row).await.unwrap();
+        }
+        assert_eq!(table_files(&p, "records", "data"), 140);
+
+        heal(&p, &k).await.unwrap();
+        for table in ["records", "chunks"] {
+            assert_eq!(table_files(&p, table, "data"), 1, "{table}");
+            assert_eq!(table_files(&p, table, "_versions"), 1, "{table}");
+        }
+        assert_eq!(k.record_count().await.unwrap(), 140);
+        assert_eq!(
+            p.lance_version().unwrap(),
+            Some(k.records_version().await.unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn maintain_compacts_and_prunes_without_changing_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let vector = |i: usize| {
+            let mut v = vec![0.01 * i as f32; DIM];
+            v[i % DIM] = 1.0;
+            v
+        };
+        for i in 0..12 {
+            // Every revision leaves a deleted chunk behind.
+            let entity = format!("e{}", i % 8);
+            let version = format!("v{i}");
+            let mut c = chunk(&entity, &version, 0);
+            c.dense = Some(vector(i));
+            publish(&p, &k, record(&entity, &version, &entity), vec![c])
+                .await
+                .unwrap();
+            k.upsert_state_projection(&StateRow {
+                row_ref: format!("items:{}", i % 4),
+                text: format!("item {i}"),
+                dense: Some(vector(i)),
+                colbert: None,
+                colbert_tokens: 0,
+                description_hash: "h".into(),
+                embedded_at: now_ts(),
+            })
+            .await
+            .unwrap();
+        }
+        let spec = SearchSpec {
+            k: 20,
+            ..Default::default()
+        };
+        let answers = || async {
+            let mut chunks: Vec<(String, String)> = k
+                .search_chunks(&vector(1), &spec)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|h| (h.version_id, format!("{:.6}", h.distance)))
+                .collect();
+            chunks.sort();
+            let mut rows = k.state_projections().await.unwrap();
+            rows.sort();
+            let mut records: Vec<String> = k
+                .scan_records()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| format!("{r:?}"))
+                .collect();
+            records.sort();
+            (chunks, rows, records)
+        };
+        let before = answers().await;
+
+        let report = maintain(&p, &k).await.unwrap();
+        for (was, is) in [
+            (report.before.records, report.after.records),
+            (report.before.chunks, report.after.chunks),
+            (report.before.state_index, report.after.state_index),
+        ] {
+            assert!(was.fragments > 1 && was.versions > 1, "{report:?}");
+            assert_eq!((is.fragments, is.versions), (1, 1), "{report:?}");
+        }
+        assert_eq!(k.footprint().await.unwrap(), report.after);
+        assert_eq!(answers().await, before);
+        assert_eq!(
+            p.lance_version().unwrap(),
+            Some(k.records_version().await.unwrap())
+        );
+        // The handles keep writing after the rewrite.
+        publish(
+            &p,
+            &k,
+            record("e0", "v99", "e0"),
+            vec![chunk("e0", "v99", 0)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(p.resolve("e0").unwrap().unwrap().current_version_id, "v99");
+
+        // Indexes already behind the records table stay marked stale.
+        p.set_lance_version(0).unwrap();
+        maintain(&p, &k).await.unwrap();
+        assert_eq!(p.lance_version().unwrap(), Some(0));
+        drop((p, k));
+
+        // Offline, recovery runs first and rebuilds them; a partition caught
+        // mid-swap by reembed is left alone.
+        let brain = dir.path().join("b");
+        let report = maintain_at(dir.path(), &brain).await.unwrap();
+        assert_eq!(report.after.records.fragments, 1);
+        assert_ne!(
+            Partition::open(&brain).unwrap().lance_version().unwrap(),
+            Some(0)
+        );
+        std::fs::create_dir(brain.join("knowledge.lance.reembed-old")).unwrap();
+        let refused = maintain_at(dir.path(), &brain).await.unwrap_err();
+        assert!(refused.to_string().contains("reembed"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn hard_forget_retrains_the_dense_index_without_the_removed_vectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        for i in 0..4 {
+            let (entity, version) = (format!("e{i}"), format!("v{i}"));
+            let mut c = chunk(&entity, &version, 0);
+            let mut vector = vec![0.01; DIM];
+            vector[i] = 1.0;
+            c.dense = Some(vector);
+            publish(&p, &k, record(&entity, &version, &entity), vec![c])
+                .await
+                .unwrap();
+        }
+        k.build_vector_index().await.unwrap();
+        maintain(&p, &k).await.unwrap(); // the index survives compaction
+        assert!(k.has_vector_index().await.unwrap());
+
+        let mut tomb = record("e1", "gone", "e1");
+        tomb.tombstone = true;
+        let outcome = hard_forget(&p, &k, tomb).await.unwrap();
+        assert!(matches!(outcome, HardForget::Removed), "{outcome:?}");
+
+        assert!(k.has_vector_index().await.unwrap());
+        // Only the index trained after the delete remains on disk.
+        assert_eq!(table_files(&p, "chunks", "_indices"), 1);
+        let spec = SearchSpec {
+            k: 10,
+            ..Default::default()
+        };
+        let mut found: Vec<String> = k
+            .search_chunks(&[0.5; DIM], &spec)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| h.entity_id)
+            .collect();
+        found.sort();
+        assert_eq!(found, ["e0", "e2", "e3"]);
+
+        // Removing the last vectors leaves nothing to train an index on.
+        for entity in ["e0", "e2", "e3"] {
+            let mut tomb = record(entity, &format!("gone-{entity}"), entity);
+            tomb.tombstone = true;
+            let outcome = hard_forget(&p, &k, tomb).await.unwrap();
+            assert!(matches!(outcome, HardForget::Removed), "{outcome:?}");
+        }
+        assert!(!k.has_vector_index().await.unwrap());
+        assert_eq!(table_files(&p, "chunks", "_indices"), 0);
+        assert!(k
+            .search_chunks(&[0.5; DIM], &spec)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(p.hard_forgets().unwrap().is_empty());
     }
 }

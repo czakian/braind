@@ -207,3 +207,32 @@ fn rustc_dependencies_match_the_proof_snapshot() {
         "align copy_sources with the actual Rust extraction inputs"
     );
 }
+
+/// A kernel without a negative control has no evidence that its proofs can
+/// fail. Every Rust input apart from the extraction entry point is a kernel.
+#[test]
+fn every_verification_kernel_has_a_negative_control() {
+    use brain_verify::VerifyManifest;
+    use std::path::Path;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let (manifest, _, _) =
+        VerifyManifest::load(&root.join("verification/verify.toml"), &root).unwrap();
+    let entry = manifest
+        .work_subdir
+        .unwrap()
+        .join(manifest.rust_extract.unwrap().entry);
+    let uncontrolled: Vec<_> = manifest
+        .copy_sources
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "rs") && **p != entry)
+        .filter(|p| !manifest.negatives.iter().any(|neg| neg.file == **p))
+        .collect();
+    assert!(
+        uncontrolled.is_empty(),
+        "kernels without a negative control: {uncontrolled:?}"
+    );
+}

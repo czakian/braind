@@ -114,7 +114,7 @@ has "fresh 5-harness: agy braind-decide" "agy mcp add --env BRAIND_HOME=$BH1 bra
 has "fresh 5-harness: agy braind-prove-rs" "agy mcp add --env BRAIND_HOME=$BH1 braind-prove-rs -- $P1/bin/braind-prove-rs" "$L1"
 has "fresh 5-harness: agy braind-artifacts" "agy mcp add --env BRAIND_HOME=$BH1 braind-artifacts -- $P1/bin/braind-artifacts" "$L1"
 has "fresh 5-harness: agy lean4" "agy mcp add lean4 -- $BEAM1" "$L1"
-has "fresh 5-harness: muse brains" "muse mcp add brains --user -e BRAIND_HOME=$BH1 -- $P1/bin/braind connect" "$L1"
+has "fresh 5-harness: muse brains" "muse mcp add brains --user -e BRAIND_HOME=$BH1 -- $P1/bin/braind shim --harness muse" "$L1"
 has "fresh 5-harness: muse braind-decide" "muse mcp add braind-decide --user -e BRAIND_HOME=$BH1 -- $P1/bin/braind-decide" "$L1"
 has "fresh 5-harness: muse braind-prove-rs" "muse mcp add braind-prove-rs --user -e BRAIND_HOME=$BH1 -- $P1/bin/braind-prove-rs" "$L1"
 has "fresh 5-harness: muse braind-artifacts" "muse mcp add braind-artifacts --user -e BRAIND_HOME=$BH1 -- $P1/bin/braind-artifacts" "$L1"
@@ -154,6 +154,27 @@ has "existing hostname preserved" "https://previews.example.org" "$HA/.braind/ar
 run_artifact_fixture --no-mcp
 check "reinstall with saved hostname" "$?" 0
 has "saved hostname survives reinstall" "https://previews.example.org" "$HA/.braind/artifacts.json"
+
+# 1b. Claude Code ends up with one braind knowledge server: the installer's
+#     user-scope stdio shim. The plugin declares none of its own.
+check "one brains server: claude registrations from the installer" \
+  "$(grep -c '^claude mcp add -s user brains ' "$L1")" 1
+plugin_servers="$(python3 - "$REPO" <<'EOF'
+import json, pathlib, sys
+repo = pathlib.Path(sys.argv[1])
+plugin = repo / "clients" / "claude-code"
+declared = []
+if (plugin / ".mcp.json").exists():
+    declared += json.loads((plugin / ".mcp.json").read_text()).get("mcpServers", {})
+manifest = json.loads((plugin / ".claude-plugin" / "plugin.json").read_text())
+market = json.loads((repo / ".claude-plugin" / "marketplace.json").read_text())
+for doc in [manifest, *market["plugins"]]:
+    if "mcpServers" in doc:
+        declared.append("mcpServers")
+print(" ".join(declared) or "none")
+EOF
+)"
+check "one brains server: the plugin declares no MCP server" "$plugin_servers" none
 
 # 2. Idempotent rerun including Muse [REDACTED] verified against settings.json.
 H2="$SCRATCH/h2"; S2="$SCRATCH/s2"; L2="$SCRATCH/l2.log"
@@ -255,6 +276,100 @@ rc="$(PATH="$SCO:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HO
 check "client-only --replace migrates connect: exit 0" "$rc" 0
 has "client-only --replace: removed old" "claude mcp remove -s user brains" "$LCO"
 has "client-only --replace: added shim" "claude mcp add -s user brains -e BRAIND_HOME=$BHCO -- $PCO/bin/braind shim --harness claude" "$LCO"
+
+# 4b. A local install keeps an existing Muse `connect` entry for the same
+#     daemon, and --replace migrates it to `shim --harness muse`.
+HML="$SCRATCH/hml"; SML="$SCRATCH/sml"; LML="$SCRATCH/lml.log"
+make_home_with_harnesses "$HML" 0; make_stubs "$SML" "$LML"
+BHML="$HML/.braind"; PML="$HML/prefix"
+MUSE_LEGACY="{\"servers\":[{\"name\":\"brains\",\"command\":\"$PML/bin/braind\",\"args\":[\"connect\"],\"env\":{\"BRAIND_HOME\":\"$BHML\"}}]}"
+rc="$(MUSE_LIST_JSON="$MUSE_LEGACY" PATH="$SML:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOME="$HML" \
+  "$INSTALL" --home "$BHML" --prefix "$PML" --port 28999 >"$HML.out" 2>&1; echo $?)"
+check "local muse connect entry: accepted" "$rc" 0
+lacks "local muse connect entry: kept without --replace" "muse mcp remove brains" "$LML"
+lacks "local muse connect entry: no second add" "muse mcp add brains " "$LML"
+has "local muse connect entry: names the migration" "rerun with --replace to register shim --harness muse" "$HML.out"
+rc="$(MUSE_LIST_JSON="$MUSE_LEGACY" PATH="$SML:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOME="$HML" \
+  "$INSTALL" --home "$BHML" --prefix "$PML" --port 28999 --replace >"$HML.rep.out" 2>&1; echo $?)"
+check "local muse connect --replace: exit 0" "$rc" 0
+has "local muse connect --replace: removed old" "muse mcp remove brains --user" "$LML"
+has "local muse connect --replace: added shim" "muse mcp add brains --user -e BRAIND_HOME=$BHML -- $PML/bin/braind shim --harness muse" "$LML"
+
+# 4c. A side-by-side local install writes its own [grpc] port, preflights it,
+#     and registers harnesses against that home, so its shim dials its daemon.
+toml_port() { # <config.toml> <table> -> the table's port, or "unset"
+  python3 -c 'import sys, tomllib
+print(tomllib.load(open(sys.argv[1], "rb")).get(sys.argv[2], {}).get("port", "unset"))' "$1" "$2" 2>/dev/null
+}
+listening_ss() { # <stubdir> <port>: an ss that reports a listener on <port>
+  cat >"$1/ss" <<EOF
+#!/bin/sh
+case "\$*" in *":$2") echo "LISTEN 0 128 127.0.0.1:$2" ;; esac
+exit 0
+EOF
+}
+HSS="$SCRATCH/hss"; SSS="$SCRATCH/sss"; LSS="$SCRATCH/lss.log"
+make_home_with_harnesses "$HSS" 0; make_stubs "$SSS" "$LSS"
+PSS="$HSS/prefix"
+run_side() { # <fake-HOME> <stubdir> <output> [installer args...]
+  local home="$1" stubs="$2" out="$3"; shift 3
+  PATH="$stubs:$PATH" CARGO_TARGET_DIR="$SCRATCH/target" env -u BRAIND_HOME HOME="$home" \
+    "$INSTALL" --prefix "$home/prefix" "$@" >"$out" 2>&1; echo $?
+}
+check "side-by-side: default daemon install" "$(run_side "$HSS" "$SSS" "$HSS.out")" 0
+check "side-by-side: default [grpc] port" "$(toml_port "$HSS/.braind/config.toml" grpc)" 27247
+check "side-by-side: documented example exit 0" \
+  "$(run_side "$HSS" "$SSS" "$HSS.v1.out" --name braind-v1 --home "$HSS/.braind-v1" --port 27346)" 0
+check "side-by-side: its HTTP port" "$(toml_port "$HSS/.braind-v1/config.toml" daemon)" 27346
+check "side-by-side: its derived [grpc] port" "$(toml_port "$HSS/.braind-v1/config.toml" grpc)" 27347
+has "side-by-side: claude dials its home" "claude mcp add -s user braind-v1 -e BRAIND_HOME=$HSS/.braind-v1 -- $PSS/bin/braind-v1 shim --harness claude" "$LSS"
+has "side-by-side: muse dials its home" "muse mcp add braind-v1 --user -e BRAIND_HOME=$HSS/.braind-v1 -- $PSS/bin/braind-v1 shim --harness muse" "$LSS"
+check "side-by-side --grpc-port: exit 0" \
+  "$(run_side "$HSS" "$SSS" "$HSS.v2.out" --name braind-v2 --home "$HSS/.braind-v2" --port 27446 --grpc-port 30123)" 0
+check "side-by-side --grpc-port: written" "$(toml_port "$HSS/.braind-v2/config.toml" grpc)" 30123
+has "side-by-side: plan names both ports" ", port 27446, grpc port 30123, " "$HSS.v2.out"
+
+# The gRPC port is preflighted before anything is written or built.
+for pre in derived flag kept; do
+  HP="$SCRATCH/hp_$pre"; SP="$SCRATCH/sp_$pre"; LP="$SCRATCH/lp_$pre.log"
+  make_home_with_harnesses "$HP" 0; make_stubs "$SP" "$LP"; listening_ss "$SP" 29555
+  case "$pre" in
+    derived) args=(--port 29554) ;;
+    flag) args=(--port 28999 --grpc-port 29555) ;;
+    kept) mkdir -p "$HP/.braind"; printf '[daemon]\nport = 28999\n[grpc]\nport = 29555\n' >"$HP/.braind/config.toml"; args=() ;;
+  esac
+  check_ne "grpc port busy ($pre): refused" "$(run_side "$HP" "$SP" "$HP.out" "${args[@]}")" 0
+  has "grpc port busy ($pre): names the port" "gRPC port 29555 is in use by another process" "$HP.out"
+  [ ! -e "$HP/.agents/AGENTS.md" ] && ok "grpc port busy ($pre): AGENTS untouched" || bad "grpc port busy ($pre): AGENTS untouched"
+  lacks "grpc port busy ($pre): cargo untouched" "cargo " "$LP"
+done
+
+# A disabled listener is not preflighted; contradictions are refused.
+HGC="$SCRATCH/hgc"; SGC="$SCRATCH/sgc"; LGC="$SCRATCH/lgc.log"
+make_home_with_harnesses "$HGC" 0; make_stubs "$SGC" "$LGC"; listening_ss "$SGC" 27247
+mkdir -p "$HGC/.braind"
+printf '[daemon]\nport = 28999\n[grpc]\nenabled = false\n' >"$HGC/.braind/config.toml"
+check "grpc disabled: busy default port ignored" "$(run_side "$HGC" "$SGC" "$HGC.off.out")" 0
+printf '[daemon]\nport = 28999\n' >"$HGC/.braind/config.toml"
+check_ne "kept config without [grpc] port: busy 27247 refused" "$(run_side "$HGC" "$SGC" "$HGC.busy.out")" 0
+has "kept config without [grpc] port: says how to set it" "[grpc] port" "$HGC.busy.out"
+check_ne "kept config without [grpc] port: other --grpc-port refused" \
+  "$(run_side "$HGC" "$SGC" "$HGC.flag.out" --grpc-port 30001)" 0
+has "kept config without [grpc] port: names the listening port" "listens on gRPC port 27247, not 30001" "$HGC.flag.out"
+printf '[daemon]\nport = 28999\n[grpc]\nport = 30002\n' >"$HGC/.braind/config.toml"
+check_ne "kept [grpc] port: contradicting --grpc-port refused" \
+  "$(run_side "$HGC" "$SGC" "$HGC.contra.out" --grpc-port 30001)" 0
+check "kept [grpc] port: matching --grpc-port accepted" \
+  "$(run_side "$HGC" "$SGC" "$HGC.match.out" --grpc-port 30002)" 0
+rm -rf "$HGC/.braind"
+check_ne "--grpc-port equal to --port refused" \
+  "$(run_side "$HGC" "$SGC" "$HGC.same.out" --port 28999 --grpc-port 28999)" 0
+check_ne "--grpc-port out of range refused" \
+  "$(run_side "$HGC" "$SGC" "$HGC.range.out" --port 65535)" 0
+[ ! -e "$HGC/.braind/config.toml" ] && ok "refused ports: no config written" || bad "refused ports: no config written"
+check_ne "--client-only refuses --grpc-port" \
+  "$(run_side "$HGC" "$SGC" "$HGC.co.out" --client-only --remote http://127.0.0.1:27247 --grpc-port 30001)" 0
+has "--client-only refuses --grpc-port: says why" "--client-only does not use --grpc-port" "$HGC.co.out"
 
 # 5. Missing lean-beam-mcp still preflights conflicting lean4 when Lean setup is planned.
 HL="$SCRATCH/hl"; SL="$SCRATCH/sl"; LL="$SCRATCH/ll.log"

@@ -43,7 +43,7 @@ async fn raw_chunks(
 ) -> (Vec<ReplyChunk>, String) {
     let request_id = unique_request_id(verb);
     let req = || {
-        Request::new(VerbRequest {
+        authed(VerbRequest {
             session_id: session.to_string(),
             args_json: args_json.clone(),
             request_id: request_id.clone(),
@@ -94,6 +94,12 @@ async fn call_ok(client: &mut Client, session: &str, verb: &str, args: Value) ->
 }
 
 const HTTP_TOKEN: &str = "g1-http-token";
+const TOKEN: &str = "g1-grpc-token";
+
+/// One request carrying the daemon's bearer token.
+fn authed<T>(message: T) -> Request<T> {
+    braind::grpc::attach_bearer(Request::new(message), Some(TOKEN)).unwrap()
+}
 
 /// One verb over the REAL `/mcp` HTTP socket (finding 1): returns the
 /// decoded `result.content[0].text` bytes and `result.isError`, the
@@ -146,7 +152,7 @@ async fn call_collect(
     verb: &str,
     args: Value,
 ) -> (Vec<u8>, bool) {
-    let req = Request::new(VerbRequest {
+    let req = authed(VerbRequest {
         session_id: session.to_string(),
         args_json: args.to_string(),
         request_id: unique_request_id(verb),
@@ -299,6 +305,7 @@ async fn native_g1_scripted_sequence_matches_dispatch() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let serve_state = state.clone();
+    std::fs::write(serve_state.home.token_path(), TOKEN).unwrap();
     tokio::spawn(async move { serve_with(serve_state, listener, BUDGET).await.unwrap() });
     // Finding 1: the /mcp HTTP router over the SAME AppState, on a real
     // socket, so each fixture reads through BOTH adapters. The same
@@ -431,7 +438,7 @@ async fn native_g1_scripted_sequence_matches_dispatch() {
     let mut replay_refs = Vec::new();
     for _ in 0..2 {
         let resp = client
-            .learn(Request::new(VerbRequest {
+            .learn(authed(VerbRequest {
                 session_id: s.into(),
                 args_json: replay_args.to_string(),
                 request_id: "g1-replay-learn".into(),
@@ -646,7 +653,7 @@ async fn native_g1_scripted_sequence_matches_dispatch() {
 
     // Malformed args_json never reaches dispatch: InvalidArgument status.
     let status = client
-        .think(Request::new(VerbRequest {
+        .think(authed(VerbRequest {
             session_id: s.into(),
             args_json: "not json".into(),
             request_id: "bad".into(),
@@ -663,7 +670,7 @@ async fn native_g1_scripted_sequence_matches_dispatch() {
     // whitespace-only payload is nonempty input for serde, and serde
     // refuses it; whitespace AROUND a valid object parses fine.
     let resp = client
-        .discover(Request::new(VerbRequest {
+        .discover(authed(VerbRequest {
             session_id: s.into(),
             args_json: String::new(),
             request_id: "empty-args".into(),
@@ -674,7 +681,7 @@ async fn native_g1_scripted_sequence_matches_dispatch() {
     assert!(!terminal.is_error, "empty args_json means {{}}");
 
     let status = client
-        .discover(Request::new(VerbRequest {
+        .discover(authed(VerbRequest {
             session_id: s.into(),
             args_json: "  \n\t ".into(),
             request_id: "ws-args".into(),
@@ -688,7 +695,7 @@ async fn native_g1_scripted_sequence_matches_dispatch() {
     );
 
     let resp = client
-        .discover(Request::new(VerbRequest {
+        .discover(authed(VerbRequest {
             session_id: s.into(),
             args_json: "  {}  ".into(),
             request_id: "ws-obj".into(),
@@ -710,7 +717,9 @@ async fn native_g1_scripted_sequence_matches_dispatch() {
 /// visibly unpublished). Each transport is compared BYTE FOR
 /// BYTE against a golden fixture derived from f6f7428 (the last
 /// pre-E3 commit): at that revision `learn` replies
-/// `{"ref","rev","version_id"}` (tools/learn.rs) and a plan
+/// `{"ref","rev","version_id"}` (tools/learn.rs), to which the
+/// reply has since added `needs_evidence`, `search` and
+/// `unembedded_chunks`, and a plan
 /// update replies the serialized `Item` plus `"projection"`
 /// (tools/plan.rs `with_projection` over ledger.rs `Item`), with
 /// serde_json's sorted object keys. Only the volatile GENERATED
@@ -729,6 +738,7 @@ async fn emitting_writes_keep_g1_bytes_while_delivery_fails() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let serve_state = state.clone();
+    std::fs::write(serve_state.home.token_path(), TOKEN).unwrap();
     tokio::spawn(async move { serve_with(serve_state, listener, BUDGET).await.unwrap() });
     let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_addr = http_listener.local_addr().unwrap();
@@ -813,8 +823,11 @@ async fn emitting_writes_keep_g1_bytes_while_delivery_fails() {
     }
     // The f6f7428 fixtures (see the test doc): learn's reply for
     // either transport's brain, and the plan ->done reply.
-    let learn_golden =
-        |kb: &str| format!(r#"{{"ref":"{kb}:<ULID>","rev":1,"version_id":"<ULID>"}}"#);
+    let learn_golden = |kb: &str| {
+        format!(
+            r#"{{"needs_evidence":false,"ref":"{kb}:<ULID>","rev":1,"search":"indexed","unembedded_chunks":0,"version_id":"<ULID>"}}"#
+        )
+    };
     const DONE_GOLDEN: &str = r#"{"created_at":"<TS>","data":{},"description":"","id":1,"item_type":"task","priority":0,"projection":"unchanged","status":"done","title":"g1 task","updated_at":"<TS>"}"#;
 
     // Tagged learn (an emitting knowledge write) on both transports.
@@ -927,6 +940,7 @@ async fn m4_delegated_walk_grpc_delegator_http_worker() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let serve_state = state.clone();
+    std::fs::write(serve_state.home.token_path(), TOKEN).unwrap();
     tokio::spawn(async move { serve_with(serve_state, listener, BUDGET).await.unwrap() });
     let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_addr = http_listener.local_addr().unwrap();
@@ -1093,6 +1107,7 @@ async fn start_daemon(home: &std::path::Path) -> Daemon {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let serve_state = state.clone();
+    std::fs::write(serve_state.home.token_path(), TOKEN).unwrap();
     let grpc_task =
         tokio::spawn(async move { serve_with(serve_state, listener, BUDGET).await.unwrap() });
     let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

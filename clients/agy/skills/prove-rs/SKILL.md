@@ -18,6 +18,8 @@ description: "Run spec-driven Rust IR inspection, VERIFY_RUBRIC_V2 triage, Kani 
   never proofs) -> `check_spec` (bounded Kani vacuity) -> interactive Lean 4
   (`lean4` MCP) -> `replay` (`brain-verify/manifest@2`, returns
   `receipt.proof_evidence_refs` for `brains.learn` `type: "proof"`) -> `freshness`.
+  The list is empty unless the claims are proved and every negative control
+  ran and passed.
 - **Security:** executing tools fail closed unless `repo_root` is under
   `$BRAIND_HOME/prove-rs.toml` `trusted_repo_roots` (empty by default). Child
   env clears API keys and `BRAIND_TOKEN`. Live triage requires a
@@ -30,7 +32,9 @@ description: "Run spec-driven Rust IR inspection, VERIFY_RUBRIC_V2 triage, Kani 
 
 Fetch the evolving procedure from `skills/braind`: `call_mcp_tool` with
 `ServerName: brains`, `ToolName: think`, arguments
-`{query: "procedure prove-rs VERIFY_RUBRIC_V2 ProofGoalSpec replay", brains: ["skills/braind"], filter: {kind: "skill"}}`.
+`{query: "procedure prove-rs VERIFY_RUBRIC_V2 ProofGoalSpec replay", brains: ["skills/braind"], filter: {kind: "skill"}}`,
+then follow the `Procedure — prove-rs` record (same tool, arguments
+`{ref, view: "record"}` for its full body).
 
 For iteration use `check` with the same root and manifest as `replay`. Read
 `profile.reused_receipt` and pass the inner `receipt` to `freshness`. Supply

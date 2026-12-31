@@ -11,7 +11,8 @@ summary is what an agent finds, the full text one follow away. From then
 on the brain is the source of truth: change how a persona behaves with
 `/relearn` against the live record; edit files here when reseeding or
 adding a starter role (`corpus import --update` revises the records whose
-titles already exist).
+titles already exist, and refuses a file whose `kind` or `tier` differs
+from the stored record).
 
 Frontmatter: `title`, `kind: persona`, `topics`, `summary` (required when
 the body is over the cap; one JSON string), and `see_also` / `role_type`

@@ -79,6 +79,11 @@ pub struct ComparisonSummary {
     pub agreement_rate: f64,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
+    /// Groups of profiles that resolve to the same model and endpoint.
+    /// Agreement inside a group is one backend asked more than once, not
+    /// independent corroboration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_backends: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -157,6 +162,26 @@ pub fn validate_profile_list(profiles: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn shared_backends(providers: &[Arc<dyn DecisionProvider>]) -> Vec<Vec<String>> {
+    let mut groups: Vec<((&str, Option<String>), Vec<String>)> = Vec::new();
+    for provider in providers {
+        // Parsing folds equivalent spellings of the scheme, host and port.
+        let endpoint = provider.endpoint().map(|raw| {
+            reqwest::Url::parse(raw).map_or_else(|_| raw.to_string(), |url| url.to_string())
+        });
+        let key = (provider.model(), endpoint);
+        let name = provider.name().to_string();
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, names)) => names.push(name),
+            None => groups.push((key, vec![name])),
+        }
+    }
+    groups
+        .into_iter()
+        .filter_map(|(_, names)| (names.len() > 1).then_some(names))
+        .collect()
+}
+
 /// Prepare every provider locally (validating requests, endpoints, headers,
 /// credentials, and coordinated budget reservations across shared scopes)
 /// before dispatching any request. If any provider fails preparation, earlier
@@ -178,6 +203,7 @@ pub async fn decide_many(
     }
     let profile_order: Vec<String> = providers.iter().map(|p| p.name().to_string()).collect();
     validate_profile_list(&profile_order)?;
+    let shared_backends = shared_backends(&providers);
 
     // Phase 1: Validate ALL providers (request compatibility, modalities,
     // endpoints, headers, credentials) BEFORE touching any budget guard.
@@ -487,6 +513,7 @@ pub async fn decide_many(
             agreement_rate,
             total_input_tokens,
             total_output_tokens,
+            shared_backends,
         },
     })
 }

@@ -487,49 +487,6 @@ impl TargetedAck {
             generation: None,
         }
     }
-    /// Resolve this ack against the live delivery identities for
-    /// its event_ids. Delegates the single rule to brain-store
-    /// [`brain_store::resolve_ack_target`]; no second ack rule here.
-    pub fn resolve(
-        &self,
-        candidates: &[brain_store::DeliveryIdentity],
-    ) -> Result<brain_store::DeliveryIdentity, BusError> {
-        let requested = match &self.target {
-            Some(t) => Some(
-                brain_store::SettlementTarget::parse(t)
-                    .map_err(|e| BusError::Internal(e.to_string()))?,
-            ),
-            None => None,
-        };
-        let identity = brain_store::resolve_ack_target(candidates, requested.as_ref()).map_err(
-            |e| match e {
-                brain_store::StoreError::AmbiguousAck(m) => BusError::AmbiguousAck(m),
-                brain_store::StoreError::StaleGeneration { .. } => {
-                    BusError::StaleGeneration(e.to_string())
-                }
-                other => BusError::Internal(other.to_string()),
-            },
-        )?;
-        // A generation-sensitive delivery cannot be settled by an
-        // ack that omits its generation (or names 0): never fall back
-        // to the server's current generation (A10).
-        if identity.generation.is_some() && self.generation.is_none_or(|g| g == 0) {
-            return Err(BusError::StaleGeneration(
-                "generation-sensitive delivery requires the assignment generation".into(),
-            ));
-        }
-        // A target-aware ack naming a generation must match it
-        // exactly; a mismatch is a stale-generation refusal (A10).
-        if let Some(gen) = self.generation {
-            if identity.generation != Some(gen) {
-                return Err(BusError::StaleGeneration(format!(
-                    "ack names generation {gen}, current is {:?}",
-                    identity.generation
-                )));
-            }
-        }
-        Ok(identity)
-    }
 }
 
 /// The contract epic 8 fills and the T3b stream service consumes.
@@ -610,9 +567,10 @@ pub trait EventSource: Send + Sync {
 // seqs of its source still refuses to ack across the gap — that is
 // the one cursor rule, not a second daemon rule.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use brain_core::name::HostOrigin;
 use brain_core::{BrainName, NameSpec};
 use brain_store::{Cursor, SentIds, SourcedEvent, StoreError};
 
@@ -634,6 +592,16 @@ impl InboxState {
             InboxState::Read => "read",
         }
     }
+}
+
+/// One inbox page and how much it left behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxPage {
+    pub items: Vec<InboxItem>,
+    /// Deliveries still owed to this session that are not on this
+    /// page: those past the limit, and group work queued behind the
+    /// current assignment. None of them was claimed or handed over.
+    pub remaining: usize,
 }
 
 /// One unacked inbox row (frozen E5 shape): the followable event
@@ -674,12 +642,16 @@ pub struct InboxItem {
 /// `min([bus] caps, seam cap)`, where priority previews take the
 /// capped slots first and chats truncate first. Items are always
 /// in priority order either way. An empty digest is the
-/// absent-digest contract (`is_empty`).
+/// absent-digest contract (`is_empty`); a digest that had to skip
+/// a source says so and is never empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboxDigest {
     counts: Vec<(EventClass, u64)>,
     items: Vec<InboxItem>,
     truncated: bool,
+    /// Whole lines rendered after the events: what this digest could
+    /// not cover.
+    notices: Vec<String>,
 }
 
 impl InboxDigest {
@@ -695,8 +667,12 @@ impl InboxDigest {
         self.truncated
     }
 
+    pub fn notices(&self) -> &[String] {
+        &self.notices
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.counts.is_empty() && self.items.is_empty()
+        self.counts.is_empty() && self.items.is_empty() && self.notices.is_empty()
     }
 }
 
@@ -773,10 +749,10 @@ pub const SEAM_POINTER_TEXT: &str = "braind bus: events may be queued durably; p
 /// inside [`SEAM_TOKEN_BUDGET`] (item 66, review
 /// codex-20261204-060313-9026 F1). Not the bare
 /// [`SEAM_POINTER_TEXT`]: every harness prepends its own
-/// think/learn pointer, and Claude Code and agy fire two hooks, so
-/// the worst full seam output across harnesses and branches (Muse,
-/// Codex startup/compact, agy's two hooks, Claude's two hooks) is
-/// what the envelope must leave room for. A test runs the shipped
+/// think/learn pointer, and agy fires two hooks, so the worst full
+/// seam output across harnesses and branches (Muse, Codex
+/// startup/compact, agy's two hooks, Claude's compiled hook or its
+/// plugin-less script) is what the envelope must leave room for. A test runs the shipped
 /// scripts, measures each harness's emitted text under the shared
 /// estimator and pins this reserve to the measured worst case
 /// (never below it, never loose by more than a few tokens), so a
@@ -824,6 +800,61 @@ fn class_rank(c: EventClass) -> u8 {
 const TRUNCATED_LINE: &str =
     "[braind-digest] truncated: more unacked events exist; pull the inbox for the rest";
 
+/// What marks an event line whose preview was cut.
+const ELISION: &str = " [preview truncated; follow the ref]";
+
+/// `line` (a [`digest_event_line`]) with its preview cut so that it
+/// takes at most `room` chars, and how many preview chars were kept.
+/// The class, tag, id and ref stay whole; `None` when they do not fit
+/// with the preview emptied.
+fn shorten_line(line: &str, room: usize) -> Option<(String, usize)> {
+    const PREVIEW: &str = " preview=\"";
+    let body_start = line.find(PREVIEW)? + PREVIEW.len();
+    let (head, rest) = line.split_at(body_start);
+    // The preview renders quoted, with the elision marker after the
+    // closing quote when it was already cut.
+    let body = rest
+        .strip_suffix(ELISION)
+        .unwrap_or(rest)
+        .strip_suffix('"')?;
+    let fixed = head.chars().count() + 1 + ELISION.chars().count();
+    let room = room.checked_sub(fixed)?;
+    // Cut between escape units, one per preview char.
+    let (mut end, mut used, mut kept) = (0, 0, 0);
+    let mut chars = body.char_indices();
+    while let Some((start, c)) = chars.next() {
+        let mut next = start + c.len_utf8();
+        let mut width = 1;
+        if c == '\\' {
+            let (at, escaped) = chars.next()?;
+            next = at + escaped.len_utf8();
+            width += 1;
+            if escaped == 'u' {
+                for (at, c) in chars.by_ref() {
+                    next = at + c.len_utf8();
+                    width += 1;
+                    if c == '}' {
+                        break;
+                    }
+                }
+            }
+        }
+        if used + width > room {
+            break;
+        }
+        (end, used, kept) = (next, used + width, kept + 1);
+    }
+    Some((format!("{head}{}\"{ELISION}", &body[..end]), kept))
+}
+
+/// One line [`admit_whole_lines`] admitted: the candidate's index,
+/// the text to show, and the preview chars kept when it was cut.
+struct Admitted {
+    index: usize,
+    line: String,
+    cut_to: Option<usize>,
+}
+
 /// One event's line: class, namespace tag, stable id, the
 /// followable payload ref, and the bounded preview on ONE physical
 /// line (preview newlines collapse — the full body rides the ref,
@@ -836,11 +867,7 @@ fn digest_event_line(
     preview: &EventPreview,
 ) -> String {
     let flat = preview.text().replace(['\r', '\n'], " ");
-    let elision = if preview.truncated() {
-        " [preview truncated; follow the ref]"
-    } else {
-        ""
-    };
+    let elision = if preview.truncated() { ELISION } else { "" };
     format!(
         "- {} tag={} event_id={} ref={} preview={flat:?}{elision}",
         class.as_str(),
@@ -897,19 +924,21 @@ fn render_digest_parts(
     out
 }
 
-/// Which `candidates` (priority order; whole lines only) fit
-/// `budget` tokens. Measures the EXACT serialized text
-/// ([`render_digest_parts`], newline separators counted) before
-/// admitting each line — never a per-part estimate sum, which drops
-/// the separators (item 66 F2). The truncation tail is reserved when
-/// the producer already said `source_truncated`, and otherwise only
-/// when some candidate cannot be shown (then the pass reruns with
-/// the tail reserved, so the loud marker can never overshoot). Skips
-/// a line that does not fit (a later, smaller preview may still);
-/// stops at `max_items`. The mandatory summary (header, tail,
-/// notices) is never dropped: a budget below it admits nothing and
-/// the callers' floor ([`ENVELOPE_MIN_TOKENS`]) is what keeps real
-/// budgets above it.
+/// Which `candidates` (priority order) fit `budget` tokens. Measures
+/// the EXACT serialized text ([`render_digest_parts`], newline
+/// separators counted) before admitting each line — never a per-part
+/// estimate sum, which drops the separators (item 66 F2). The
+/// truncation tail is reserved when the producer already said
+/// `source_truncated`, and otherwise only when some candidate cannot
+/// be shown (then the pass reruns with the tail reserved, so the loud
+/// marker can never overshoot). A line above chat priority that does
+/// not fit whole has its preview cut until it does ([`shorten_line`]).
+/// Once a line is left out, nothing of lower priority is admitted in
+/// its place (a later line of the same priority may still fit). Stops
+/// at `max_items`. The mandatory summary (header, tail, notices) is
+/// never dropped: a budget below it admits nothing and the callers'
+/// floor ([`ENVELOPE_MIN_TOKENS`]) is what keeps real budgets above
+/// it.
 fn admit_whole_lines(
     header: &str,
     notices: &[String],
@@ -917,20 +946,38 @@ fn admit_whole_lines(
     max_items: usize,
     budget: usize,
     source_truncated: bool,
-) -> Vec<usize> {
-    let pass = |reserve_tail: bool| -> Vec<usize> {
+) -> Vec<Admitted> {
+    let pass = |reserve_tail: bool| -> Vec<Admitted> {
         let mut chars = mandatory_chars(header, reserve_tail, notices);
         let mut admitted = Vec::new();
-        for (i, line) in candidates.iter().enumerate() {
+        // The priority of the highest line left out so far.
+        let mut left_out = u8::MAX;
+        for (index, line) in candidates.iter().enumerate() {
             if admitted.len() >= max_items {
                 break;
             }
-            let with_line = chars + 1 + line.chars().count();
-            if with_line.div_ceil(4) > budget {
+            let rank = line_rank(line);
+            if rank > left_out {
                 continue;
             }
-            chars = with_line;
-            admitted.push(i);
+            let room = budget.saturating_mul(4).saturating_sub(chars + 1);
+            let shown = if line.chars().count() <= room {
+                Some((line.clone(), None))
+            } else if rank < class_rank(EventClass::Chat) {
+                shorten_line(line, room).map(|(short, kept)| (short, Some(kept)))
+            } else {
+                None
+            };
+            let Some((line, cut_to)) = shown else {
+                left_out = rank;
+                continue;
+            };
+            chars += 1 + line.chars().count();
+            admitted.push(Admitted {
+                index,
+                line,
+                cut_to,
+            });
         }
         admitted
     };
@@ -947,7 +994,8 @@ fn admit_whole_lines(
 /// separators and the truncation tail whenever it is shown) fits
 /// `token_budget` exactly. Items are taken priority-first (stable
 /// within a class) so blocker, delegation and owner-question
-/// previews evict chat first; counts pass through complete and
+/// previews evict chat first, shortened when they do not fit whole
+/// ([`admit_whole_lines`]); counts pass through complete and
 /// `truncated` is recomputed against them. Pure and idempotent:
 /// `AppState::envelope_digest` clamps with `min([bus] config, seam
 /// cap)` and [`render_envelope_digest`] re-clamps at the seam cap,
@@ -979,13 +1027,25 @@ pub fn clamp_digest_for_envelope(
         .collect();
     let admitted = admit_whole_lines(
         &digest_header(digest.counts()),
-        &[],
+        digest.notices(),
         &lines,
         max_items,
         token_budget,
         digest.truncated(),
     );
-    let items: Vec<InboxItem> = admitted.iter().map(|&i| ordered[i].clone()).collect();
+    let items: Vec<InboxItem> = admitted
+        .iter()
+        .map(|a| {
+            let mut item = ordered[a.index].clone();
+            if let Some(kept) = a.cut_to {
+                item.preview = EventPreview {
+                    text: item.preview.text.chars().take(kept).collect(),
+                    truncated: true,
+                };
+            }
+            item
+        })
+        .collect();
     let total: u64 = digest.counts().iter().map(|(_, n)| *n).sum();
     InboxDigest {
         counts: digest.counts().to_vec(),
@@ -993,14 +1053,8 @@ pub fn clamp_digest_for_envelope(
         // clamping can only add truncation, never clear it.
         truncated: digest.truncated() || total > items.len() as u64,
         items,
+        notices: digest.notices.clone(),
     }
-}
-
-/// The one text assembly every digest surface shares: header,
-/// event lines, truncation tail. Callers select/clamp the lines;
-/// nobody formats their own.
-fn render_digest_lines(counts: &[(EventClass, u64)], lines: &[String], truncated: bool) -> String {
-    render_digest_parts(&digest_header(counts), lines, truncated, &[])
 }
 
 /// Render the daemon inbox digest as the ENVELOPE text (the
@@ -1030,7 +1084,18 @@ pub fn render_envelope_digest(digest: &InboxDigest) -> String {
             )
         })
         .collect();
-    render_digest_lines(clamped.counts(), &lines, clamped.truncated())
+    render_digest_parts(
+        &digest_header(clamped.counts()),
+        &lines,
+        clamped.truncated(),
+        clamped.notices(),
+    )
+}
+
+/// A notice-free digest text from its counts and lines.
+#[cfg(test)]
+fn render_digest_lines(counts: &[(EventClass, u64)], lines: &[String], truncated: bool) -> String {
+    render_digest_parts(&digest_header(counts), lines, truncated, &[])
 }
 
 /// The loud resync line: a cursor the daemon could no longer honor
@@ -1041,6 +1106,36 @@ fn resync_line(reason: &str) -> String {
          checkpoint; pull the inbox, do not assume an empty gap"
     )
 }
+
+/// The longest failure reason a digest notice carries.
+const REASON_CHARS: usize = 160;
+
+/// The one-line digest a reply carries when the inbox could not be
+/// read: an absent digest means nothing is pending, so a failure must
+/// say so.
+pub fn render_digest_unavailable(reason: &str) -> String {
+    let reason: String = reason
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(REASON_CHARS)
+        .collect();
+    format!("{DIGEST_HEADER_PREFIX} bus digest unavailable: {reason}; pull the inbox")
+}
+
+/// How a daemon digest names brains it had to leave out.
+fn skipped_brains_notice(skipped: &[BrainName]) -> Option<String> {
+    let first = skipped.first()?;
+    let more = match skipped.len() - 1 {
+        0 => String::new(),
+        n => format!(" (+{n} more)"),
+    };
+    Some(format!(
+        "{NOTICE_PREFIX}incomplete: skipped unopenable brain {first}{more}; see the daemon log"
+    ))
+}
+
+/// The prefix of every notice line below a digest header.
+const NOTICE_PREFIX: &str = "[braind-digest] ";
 
 /// The stream-only notices (resync reasons, refused-ack errors,
 /// daemon coalesce-gap digests) as loud lines appended after an
@@ -1081,10 +1176,27 @@ pub fn render_resync_envelope(reason: &str) -> String {
     render_stream_digest(&[], &[], &[reason.to_string()], &[], 0)
 }
 
+/// The pointer form of a resync reason or stream error: its first
+/// clause, cut between words past `HEADLINE_MAX` so that no id is
+/// ever shown in part.
+fn headline(reason: &str) -> String {
+    const HEADLINE_MAX: usize = 96;
+    let clause = reason.split("; ").next().unwrap_or_default();
+    let Some((end, _)) = clause.char_indices().nth(HEADLINE_MAX) else {
+        return clause.to_string();
+    };
+    let kept = clause[..end]
+        .rfind(char::is_whitespace)
+        .map_or("", |space| &clause[..space]);
+    format!("{kept} ...")
+}
+
 /// The stream-side facts a reply may need to announce besides
 /// events: coalesce gaps, resync reasons, stream errors and local
 /// buffer evictions.
 struct StreamNotices<'a> {
+    /// Notice lines already on the daemon's digest: kept in every tier.
+    daemon: &'a [String],
     gaps: &'a [BusDigest],
     resyncs: &'a [String],
     errors: &'a [String],
@@ -1106,11 +1218,11 @@ impl StreamNotices<'_> {
             .fold(0u64, u64::saturating_add)
     }
 
-    /// Concise per-kind lines: the first reason/error capped, the
-    /// rest summarized as a count, gap ids left to the inbox.
+    /// Concise per-kind lines: the first reason/error's headline, the
+    /// rest summarized as a count, ids left to the inbox.
     fn concise_lines(&self) -> Vec<String> {
         fn first_of(items: &[String]) -> String {
-            let first: String = items[0].chars().take(40).collect();
+            let first = headline(&items[0]);
             let more = if items.len() > 1 {
                 format!(" (+{} more)", items.len() - 1)
             } else {
@@ -1153,17 +1265,18 @@ impl StreamNotices<'_> {
     /// loud). No notices is the single empty tier.
     fn tiers(&self) -> Vec<Vec<String>> {
         if self.is_empty() {
-            return vec![Vec::new()];
+            return vec![self.daemon.to_vec()];
         }
-        vec![
-            self.concise_lines(),
-            vec![minimal_notice_line(
-                self.resyncs.len(),
-                self.errors.len(),
-                self.coalesced() as usize,
-                self.evicted,
-            )],
-        ]
+        let minimal = vec![minimal_notice_line(
+            self.resyncs.len(),
+            self.errors.len(),
+            self.coalesced() as usize,
+            self.evicted,
+        )];
+        [self.concise_lines(), minimal]
+            .into_iter()
+            .map(|lines| self.daemon.iter().cloned().chain(lines).collect())
+            .collect()
     }
 
     /// The notice lines for a reply with NO event lines (header plus
@@ -1236,14 +1349,15 @@ fn line_rank(line: &str) -> u8 {
 /// How good an admitted selection is: per-rank counts compared
 /// lexicographically from the highest-priority class down (so one
 /// blocker beats any number of chats), then the total line count.
-fn admitted_score(candidates: &[String], admitted: &[usize]) -> (AdmittedByRank, usize) {
+fn admitted_score(candidates: &[String], admitted: &[Admitted]) -> (AdmittedByRank, usize, usize) {
     let mut by_rank = AdmittedByRank::default();
-    for &i in admitted {
-        if let Some(n) = by_rank.get_mut(usize::from(line_rank(&candidates[i]))) {
+    for a in admitted {
+        if let Some(n) = by_rank.get_mut(usize::from(line_rank(&candidates[a.index]))) {
             *n += 1;
         }
     }
-    (by_rank, admitted.len())
+    let whole = admitted.iter().filter(|a| a.cut_to.is_none()).count();
+    (by_rank, admitted.len(), whole)
 }
 
 /// ONE budget at final composition (item 66 F3): header, whole event
@@ -1261,11 +1375,12 @@ fn assemble_final_digest(
     // Pick the notice tier that keeps the highest-priority whole event
     // lines (a blocker/owner-question preview is worth more than the
     // long form of a coalesce notice, and a chat never displaces a
-    // blocker), then the most lines; a tier too big for the mandatory
-    // summary is skipped unless it is the last (minimal) one.
+    // blocker), then the most lines, then the most shown whole; a tier
+    // too big for the mandatory summary is skipped unless it is the
+    // last (minimal) one.
     let tiers = notices.tiers();
     let last = tiers.len() - 1;
-    let mut best: Option<(Vec<String>, Vec<usize>, (AdmittedByRank, usize))> = None;
+    let mut best: Option<(Vec<String>, Vec<Admitted>, _)> = None;
     for (n, tier) in tiers.into_iter().enumerate() {
         if n != last && mandatory_chars(header, true, &tier).div_ceil(4) > ENVELOPE_TOKEN_BUDGET {
             continue;
@@ -1284,7 +1399,7 @@ fn assemble_final_digest(
         }
     }
     let (notice_lines, admitted, _) = best.unwrap_or_default();
-    let lines: Vec<String> = admitted.iter().map(|&i| candidates[i].clone()).collect();
+    let lines: Vec<String> = admitted.into_iter().map(|a| a.line).collect();
     let truncated = source_truncated || lines.len() < candidates.len();
     render_digest_parts(header, &lines, truncated, &notice_lines)
 }
@@ -1306,14 +1421,18 @@ pub fn compose_terminal_digest(
     let header = parts.next().unwrap_or("");
     let mut candidates = Vec::new();
     let mut source_truncated = false;
+    let mut daemon = Vec::new();
     for line in parts {
         if line == TRUNCATED_LINE {
             source_truncated = true;
+        } else if line.starts_with(NOTICE_PREFIX) {
+            daemon.push(line.to_string());
         } else if !line.is_empty() {
             candidates.push(line.to_string());
         }
     }
     let notices = StreamNotices {
+        daemon: &daemon,
         gaps,
         resyncs: resync_reasons,
         errors,
@@ -1342,6 +1461,7 @@ pub fn render_stream_digest(
     evicted: usize,
 ) -> String {
     let notices = StreamNotices {
+        daemon: &[],
         gaps,
         resyncs: resync_reasons,
         errors,
@@ -1386,9 +1506,88 @@ pub fn render_stream_digest(
 /// from (turn-6 F2): evidence published later proves that
 /// handle — never a same-named replacement a rescan happened to
 /// find — still lives under the retirement guard.
+/// Which surface a collection is for, which decides what a resync
+/// notice costs: only a pull hands the agent the whole notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Surface {
+    /// The inbox pull or the pulled digest.
+    Pull,
+    /// The digest riding a verb reply.
+    Envelope,
+    /// The session event stream.
+    Stream,
+}
+
+/// Archived events of one log lifetime that a resync has covered.
+struct Surfaced {
+    incarnation: String,
+    seqs: Arc<BTreeSet<i64>>,
+}
+
+impl Surfaced {
+    fn add(
+        map: &mut BTreeMap<BrainName, Surfaced>,
+        source: &BrainName,
+        incarnation: &str,
+        seqs: &[i64],
+    ) {
+        let entry = map.entry(source.clone()).or_insert_with(|| Surfaced {
+            incarnation: incarnation.to_string(),
+            seqs: Arc::default(),
+        });
+        if entry.incarnation != incarnation {
+            *entry = Surfaced {
+                incarnation: incarnation.to_string(),
+                seqs: Arc::default(),
+            };
+        }
+        Arc::make_mut(&mut entry.seqs).extend(seqs);
+    }
+}
+
+/// What a session's probes of one log's archive proved, and what
+/// that depended on.
+struct Probed {
+    incarnation: String,
+    /// The filters the collection matched with: all of them, and
+    /// those no group gates.
+    filters: (Vec<NameSpec>, Vec<NameSpec>),
+    /// The positions that had passed events of this log when the
+    /// stretch was proven (see [`Obligations::passed`]).
+    passed: Vec<i64>,
+    clear: brain_store::ClearArchive,
+}
+
+/// A checkpoint that was ahead of its source's head.
+#[derive(Debug, Clone)]
+struct LostTail {
+    local: BrainName,
+    checkpoint: i64,
+    head: i64,
+    streamed: bool,
+}
+
 #[derive(Default)]
 pub struct BusSessionRegistry {
     inner: Mutex<HashMap<String, BusSessionDelivery>>,
+    stats: Mutex<DeliveryStats>,
+}
+
+/// Work the delivery paths have done since the daemon started. Cost
+/// observability only: nothing here affects what is delivered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeliveryStats {
+    /// Finite replays taken from the event source (`subscribe`).
+    pub replays: u64,
+    /// Log rows those replays and the inbox collections read.
+    pub rows_read: u64,
+    /// Scans that open every brain a session could match.
+    pub brain_scans: u64,
+    /// Delivered entries (event body and source handle) copied out of
+    /// the registry.
+    pub entries_copied: u64,
+    /// Read-state queries run for inbox items.
+    pub read_state_queries: u64,
 }
 
 struct BusSessionDelivery {
@@ -1411,14 +1610,23 @@ struct BusSessionDelivery {
     // never an ack. Volatile on purpose - a restarted daemon
     // simply surfaces the notice again, loudly.
     recovery: Option<Cursor>,
-    // How far the archive this session has been TOLD about, per
-    // source and bound to that log's incarnation (item 69): archived
-    // events at or below it were surfaced by a resync notice, so
+    // The archived events this session has been TOLD about by name,
+    // per source and bound to that log's incarnation (item 69): an
+    // inbox pull or pulled digest handed the agent their ids, so
     // replay no longer re-refuses over them and an ack may cross
-    // them. An archived eligible event ABOVE it was never surfaced:
-    // it still resyncs the pull and still blocks the ack. Volatile
+    // them. Every other archived eligible event still resyncs the
+    // pull and still blocks the ack, wherever its seq lies. Volatile
     // like `recovery`: a restarted daemon surfaces the notice again.
-    told: BTreeMap<BrainName, (String, i64)>,
+    told: BTreeMap<BrainName, Surfaced>,
+    // Archived events the event stream has pointed at: the stream
+    // replays past them, but they stay owed a notice by name.
+    announced: BTreeMap<BrainName, Surfaced>,
+    // Per source, the archive stretch proven to hold nothing this
+    // session is owed, so it is not read again on every pull.
+    probed: BTreeMap<BrainName, Probed>,
+    // Log tails this session's checkpoint outlived, until an inbox
+    // pull (or pulled digest) has handed the agent the notice.
+    lost_tails: BTreeMap<BrainName, LostTail>,
     // The delivery scope (see `eligibility_scope`) `told` and
     // `recovery` were recorded under. Eligibility is scope-relative:
     // an archived event a resync covered under one subscription set
@@ -1427,6 +1635,22 @@ struct BusSessionDelivery {
 }
 
 impl BusSessionRegistry {
+    /// How many delivered events are retained for `session_id`, or
+    /// `None` when nothing is held for it.
+    pub fn delivered_len(&self, session_id: &str) -> Option<usize> {
+        let map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        map.get(session_id).map(|d| d.delivered.len())
+    }
+
+    /// The delivery work counters.
+    pub fn stats(&self) -> DeliveryStats {
+        *self.stats.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn count(&self, f: impl FnOnce(&mut DeliveryStats)) {
+        f(&mut self.stats.lock().unwrap_or_else(|p| p.into_inner()));
+    }
+
     /// Run `f` against the session's delivery state, creating it
     /// bound to `agent_key`. A changed binding (the session
     /// re-registered as another agent) resets the sent evidence —
@@ -1449,6 +1673,9 @@ impl BusSessionRegistry {
                 superseded: HashSet::new(),
                 recovery: None,
                 told: BTreeMap::new(),
+                announced: BTreeMap::new(),
+                probed: BTreeMap::new(),
+                lost_tails: BTreeMap::new(),
                 scope: String::new(),
             });
         if entry.agent_key != agent_key {
@@ -1458,17 +1685,20 @@ impl BusSessionRegistry {
         f(entry)
     }
 
-    /// Pin the session's resync memory (`told`, `recovery`) to the
+    /// Pin the session's resync memory (`told`, `announced`,
+    /// `recovery`) to the
     /// delivery `scope` it is read or written under: a changed scope
-    /// (subscriptions, attachments, agent identity) forgets both, so
+    /// (subscriptions, attachments, agent identity) forgets them, so
     /// an archived event newly eligible under the new scope is
     /// surfaced by a fresh notice, never suppressed by the old
-    /// floor. Worst case one extra, loud notice.
+    /// one. Worst case one extra, loud notice.
     fn align_scope(&self, session_id: &str, agent_key: &str, scope: &str) {
         self.with(session_id, agent_key, |d| {
             if d.scope != scope {
                 d.scope = scope.to_string();
                 d.told.clear();
+                d.announced.clear();
+                d.probed.clear();
                 d.recovery = None;
             }
         });
@@ -1478,14 +1708,13 @@ impl BusSessionRegistry {
         self.with(session_id, agent_key, |d| d.recovery.clone())
     }
 
-    /// Record that a resync notice covered `source`'s archive through
-    /// `floor` in log `incarnation`. Only ever UP within one
-    /// incarnation; a different incarnation replaces the entry.
-    /// Conditional on `scope` (the fingerprint the pull aligned
-    /// under) still being the registry's, checked under the SAME
-    /// lock as the write: a pull overtaken by a scope change must
-    /// not attribute its old-scope floor to the new scope. A
-    /// dropped note costs at most one extra notice.
+    /// Record that a resync notice named `source`'s archived events
+    /// at `seqs` in log `incarnation`. A different incarnation
+    /// replaces the entry. Conditional on `scope` (the fingerprint
+    /// the pull aligned under) still being the registry's, checked
+    /// under the SAME lock as the write: a pull overtaken by a scope
+    /// change must not attribute its old-scope notice to the new
+    /// scope. A dropped note costs at most one extra notice.
     fn note_told(
         &self,
         session_id: &str,
@@ -1493,38 +1722,142 @@ impl BusSessionRegistry {
         scope: &str,
         source: &BrainName,
         incarnation: &str,
-        floor: i64,
+        seqs: &[i64],
     ) {
         self.with(session_id, agent_key, |d| {
-            if d.scope != scope {
-                return;
+            if d.scope == scope {
+                Surfaced::add(&mut d.told, source, incarnation, seqs);
             }
-            let entry = d
-                .told
-                .entry(source.clone())
-                .or_insert_with(|| (incarnation.to_string(), 0));
-            if entry.0 != incarnation {
-                *entry = (incarnation.to_string(), 0);
-            }
-            entry.1 = entry.1.max(floor);
         });
     }
 
-    /// The archive seq this session was told through for `source` in
-    /// the LIVE log `incarnation` (0: nothing; a dead incarnation's
-    /// entry never counts).
-    fn told_through(
+    /// Record that the stream pointed at these archived events.
+    /// Conditional on `scope` exactly like [`Self::note_told`].
+    fn note_announced(
+        &self,
+        session_id: &str,
+        agent_key: &str,
+        scope: &str,
+        source: &BrainName,
+        incarnation: &str,
+        seqs: &[i64],
+    ) {
+        self.with(session_id, agent_key, |d| {
+            if d.scope == scope {
+                Surfaced::add(&mut d.announced, source, incarnation, seqs);
+            }
+        });
+    }
+
+    /// The proven stretch of `source`'s archive that still holds for
+    /// `wanted`: the same log lifetime and filters, and no position it
+    /// depended on has moved back.
+    fn probed(
+        &self,
+        session_id: &str,
+        agent_key: &str,
+        source: &BrainName,
+        wanted: &Probed,
+    ) -> Option<brain_store::ClearArchive> {
+        self.with(session_id, agent_key, |d| {
+            let probed = d.probed.get(source)?;
+            (probed.incarnation == wanted.incarnation
+                && probed.filters == wanted.filters
+                && probed.passed.len() == wanted.passed.len()
+                && probed
+                    .passed
+                    .iter()
+                    .zip(&wanted.passed)
+                    .all(|(then, now)| then <= now))
+            .then_some(probed.clear)
+        })
+    }
+
+    /// Remember a proven stretch. Conditional on `scope` exactly like
+    /// [`Self::note_told`].
+    fn note_probed(
+        &self,
+        session_id: &str,
+        agent_key: &str,
+        scope: &str,
+        source: &BrainName,
+        probed: Probed,
+    ) {
+        self.with(session_id, agent_key, |d| {
+            if d.scope == scope {
+                d.probed.insert(source.clone(), probed);
+            }
+        });
+    }
+
+    /// Record that `source`'s log no longer reaches this session's
+    /// checkpoint. Resync memory past the surviving head names seqs
+    /// that will be reused, so it is dropped.
+    fn note_lost_tail(
+        &self,
+        session_id: &str,
+        agent_key: &str,
+        source: &BrainName,
+        tail: LostTail,
+    ) {
+        self.with(session_id, agent_key, |d| {
+            for map in [&mut d.told, &mut d.announced] {
+                if let Some(entry) = map.get_mut(source) {
+                    Arc::make_mut(&mut entry.seqs).split_off(&(tail.head + 1));
+                }
+            }
+            d.recovery = d.recovery.take().map(|r| r.without_source(source));
+            d.probed.remove(source);
+            d.lost_tails.insert(source.clone(), tail);
+        });
+    }
+
+    /// The lost-tail notices `surface` still has to show. A pull
+    /// consumes them, the stream shows each once, and the envelope
+    /// digest repeats them until a pull has.
+    fn take_lost_tails(
+        &self,
+        session_id: &str,
+        agent_key: &str,
+        surface: Surface,
+    ) -> Vec<LostTail> {
+        self.with(session_id, agent_key, |d| match surface {
+            Surface::Pull => std::mem::take(&mut d.lost_tails).into_values().collect(),
+            Surface::Envelope => d.lost_tails.values().cloned().collect(),
+            Surface::Stream => d
+                .lost_tails
+                .values_mut()
+                .filter(|t| !t.streamed)
+                .map(|t| {
+                    t.streamed = true;
+                    t.clone()
+                })
+                .collect(),
+        })
+    }
+
+    /// The archived seqs of `source`'s LIVE log `incarnation` that
+    /// `surface` no longer refuses over: what a pull named, plus, on
+    /// the stream, what the stream already pointed at. A dead
+    /// incarnation's entry never counts.
+    fn surfaced(
         &self,
         session_id: &str,
         agent_key: &str,
         source: &BrainName,
         incarnation: Option<&str>,
-    ) -> i64 {
+        surface: Surface,
+    ) -> (Arc<BTreeSet<i64>>, Arc<BTreeSet<i64>>) {
         self.with(session_id, agent_key, |d| {
-            match (d.told.get(source), incarnation) {
-                (Some((inc, floor)), Some(live)) if inc == live => *floor,
-                _ => 0,
-            }
+            let live = |map: &BTreeMap<BrainName, Surfaced>| match (map.get(source), incarnation) {
+                (Some(entry), Some(live)) if entry.incarnation == live => entry.seqs.clone(),
+                _ => Arc::default(),
+            };
+            let announced = match surface {
+                Surface::Stream => live(&d.announced),
+                Surface::Pull | Surface::Envelope => Arc::default(),
+            };
+            (live(&d.told), announced)
         })
     }
 
@@ -1549,12 +1882,81 @@ impl BusSessionRegistry {
         });
     }
 
-    fn delivered(
+    /// The delivered entries for `ids`, and only those: no caller
+    /// copies the whole map.
+    fn delivered_for(
         &self,
         session_id: &str,
         agent_key: &str,
+        ids: &[String],
     ) -> HashMap<String, (SourcedEvent, Arc<OpenBrain>)> {
-        self.with(session_id, agent_key, |d| d.delivered.clone())
+        let out: HashMap<_, _> = self.with(session_id, agent_key, |d| {
+            ids.iter()
+                .filter_map(|id| d.delivered.get_key_value(id))
+                .map(|(id, entry)| (id.clone(), entry.clone()))
+                .collect()
+        });
+        self.count(|s| s.entries_copied += out.len() as u64);
+        out
+    }
+
+    /// Whether `event_id` is already sent evidence for this session,
+    /// from `incarnation` when one is named.
+    fn sent_from(
+        &self,
+        session_id: &str,
+        agent_key: &str,
+        event_id: &str,
+        incarnation: Option<&str>,
+    ) -> bool {
+        self.with(session_id, agent_key, |d| {
+            d.sent.contains(event_id)
+                && match incarnation {
+                    Some(want) => d.sent.incarnation_for(event_id) == Some(want),
+                    None => !d.superseded.contains(event_id),
+                }
+        })
+    }
+
+    /// Release the delivered entries `settled` accepts. The sent
+    /// evidence stays: it is what a repeated ack validates against.
+    fn release_delivered(
+        &self,
+        session_id: &str,
+        agent_key: &str,
+        settled: impl Fn(&SourcedEvent) -> bool,
+    ) {
+        self.with(session_id, agent_key, |d| {
+            d.delivered.retain(|id, (ev, _)| {
+                let keep = !settled(ev);
+                if !keep {
+                    d.delivered_inc.remove(id);
+                }
+                keep
+            })
+        })
+    }
+
+    /// The session's agent ended: nothing of it can be acked again.
+    pub(crate) fn forget_session(&self, session_id: &str) {
+        let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        map.remove(session_id);
+    }
+
+    /// The session expired. Its retained checkpoint can still be acked
+    /// against, so while events are outstanding the sent evidence
+    /// stays; the event bodies and source handles go either way.
+    pub(crate) fn release_expired(&self, session_id: &str) {
+        let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(d) = map.get_mut(session_id) else {
+            return;
+        };
+        if d.delivered.is_empty() {
+            map.remove(session_id);
+        } else {
+            d.delivered = HashMap::new();
+            d.delivered_inc = HashMap::new();
+        }
     }
 
     /// A source's log lifetime ended (retirement): its delivered
@@ -1602,6 +2004,9 @@ impl BusSessionRegistry {
         agent_key: &str,
         events: &[(SourcedEvent, Arc<OpenBrain>)],
     ) -> Result<(), BusError> {
+        if events.is_empty() {
+            return Ok(());
+        }
         self.with(session_id, agent_key, |d| {
             // Identity check via a scratch slot map: the same id at
             // a second (source, seq) refuses before anything lands.
@@ -1644,6 +2049,54 @@ impl BusSessionRegistry {
     }
 }
 
+/// How far a live stream's replays have read, per source, so each poll
+/// pages only rows appended since the last one. Volatile and never a
+/// checkpoint: nothing is acked, and a new stream starts without one.
+#[derive(Debug, Default)]
+// Only the stream pump, a `grpc` module, constructs one.
+#[cfg_attr(not(feature = "grpc"), allow(dead_code))]
+pub(crate) struct ScanPosition {
+    // The delivery scope the marks were taken under. A scope change can
+    // make rows already read newly eligible, so it drops them.
+    scope: String,
+    // source -> (log incarnation, highest seq that needs no re-read)
+    read_through: HashMap<BrainName, (String, i64)>,
+    // Set by the first completed replay. That one honors the requested
+    // cursor as given; later ones also start no lower than the stored
+    // checkpoint.
+    started: bool,
+}
+
+impl ScanPosition {
+    /// Forget how far replays have read; the next one starts again from
+    /// the requested cursor and the stored checkpoint.
+    #[cfg(any(test, feature = "grpc"))]
+    pub(crate) fn rewind(&mut self) {
+        self.read_through.clear();
+    }
+
+    fn align_scope(&mut self, scope: String) {
+        if self.scope != scope {
+            self.scope = scope;
+            self.read_through.clear();
+        }
+    }
+}
+
+/// `cursor` with `source` no lower than `seq` in the log `incarnation`.
+/// A position bound to another incarnation is not comparable and is
+/// replaced.
+fn raised(cursor: Cursor, source: &BrainName, incarnation: &str, seq: i64) -> Cursor {
+    let same_log = cursor
+        .incarnation(source)
+        .is_none_or(|bound| bound == incarnation);
+    if seq < 1 || (same_log && cursor.position(source) >= seq) {
+        cursor
+    } else {
+        cursor.with_recovery_position(source, seq, incarnation)
+    }
+}
+
 /// The `bus_acks` agent key a session settles under: its registered
 /// agent_id, or — for a legacy unregistered session, whose cursor
 /// still advances per session — a namespaced session key that can
@@ -1661,8 +2114,8 @@ fn eligibility_scope(session: &Session) -> String {
         .map(|a| format!("{:?}", a.spec))
         .collect();
     format!(
-        "{subs:?}|{attachments:?}|{:?}|{:?}",
-        session.agent_id, session.persona
+        "{subs:?}|{attachments:?}|{:?}|{:?}|{:?}",
+        session.agent_id, session.persona, session.role
     )
 }
 
@@ -1700,6 +2153,52 @@ fn addressed_to(session: &Session, recipient: Option<&str>) -> bool {
         Some("owner") => session.persona.as_deref() == Some("owner"),
         Some(other) => session.agent_id.as_deref() == Some(other),
     }
+}
+
+/// Is a retention overrun notice for this session? Its recipient is
+/// the settlement target that lost events: one of the session's
+/// receipt keys, a group it subscribes to, or its role.
+fn notice_is_for(session_id: &str, session: &Session, recipient: Option<&str>) -> bool {
+    let Some(recipient) = recipient else {
+        return false;
+    };
+    if let Some(group) = recipient.strip_prefix("group:") {
+        return parse_group_specs(&session.subscriptions).is_ok_and(|specs| {
+            specs
+                .iter()
+                .any(|s| group_spec_name(s).as_deref() == Some(group))
+        });
+    }
+    if let Some(role) = recipient.strip_prefix("role:") {
+        return session.role.as_deref() == Some(role);
+    }
+    receipt_agents(session_id, session)
+        .iter()
+        .any(|key| key == recipient)
+}
+
+/// One durable broadcast checkpoint retention respects: a session's,
+/// or the role's it holds.
+struct DurableSession {
+    target: brain_store::SettlementTarget,
+    session_id: String,
+    session: Session,
+    subs: Vec<NameSpec>,
+    cursor: Cursor,
+}
+
+/// One durable group checkpoint retention respects.
+struct DurableGroup {
+    name: String,
+    filters: Vec<NameSpec>,
+    checkpoint: Cursor,
+}
+
+/// Every durable checkpoint on this host, read once per retention
+/// pass. Ephemeral groups hold nothing (A11).
+pub(crate) struct DurableConsumers {
+    sessions: Vec<DurableSession>,
+    groups: Vec<DurableGroup>,
 }
 
 fn daemon_class(c: brain_store::EventClass) -> EventClass {
@@ -1809,9 +2308,10 @@ pub fn parse_group_specs(raw: &[String]) -> Result<Vec<brain_store::Subscription
 
 /// Member liveness window: refreshed on every join/ensure, so a
 /// member that stops polling leaves the live set within this window
-/// instead of blocking the deterministic first-member pick for 24h.
+/// instead of holding the deterministic pick for 24h.
 const MEMBER_LEASE_SECS: i64 = 600;
-/// Assignment lease for one claimed group delivery.
+/// Assignment lease for one claimed group delivery. An assignee that
+/// does not settle within it is passed over for the next live member.
 const ASSIGNMENT_LEASE_SECS: i64 = 300;
 
 fn group_scope_json(spec: &brain_store::SubscriptionSpec) -> String {
@@ -1850,27 +2350,38 @@ fn stored_cursor(session: &Session) -> Result<Cursor, BusError> {
 }
 
 /// How many followable archived ids one resync notice names IN
-/// TOTAL, oldest first across sources (every count stays exact; the
-/// notice rides the seam envelope, so it is bounded however many
-/// sources a session spans).
-const FOLLOWABLE_IDS_MAX: usize = 10;
+/// TOTAL, oldest first across sources, however many sources a session
+/// spans. Every count stays exact; a pull's next notice names the
+/// rest. The seam envelope carries only the notice's headline.
+const FOLLOWABLE_IDS_MAX: usize = 100;
 
 /// The ONE archive-resync refusal (item 63, de0a F2): the notice
 /// reports, per affected source, the exact count of archived events
 /// the session was owed and (bounded by `FOLLOWABLE_IDS_MAX` across
 /// the notice) their oldest ids as followable refs, and the recovery cursor is `base` with
-/// ONLY the affected sources positioned just below their oldest LIVE
+/// ONLY the affected sources raised to just below their oldest LIVE
 /// row (the gap's `resume_seq`: the window floor when no live row
-/// lies under it, never past a live row). It is a replay point, not an ack:
+/// lies under it, never past a live row). A source `base` already
+/// has past that point stays there. It is a replay point, not an ack:
 /// unaffected sources ride verbatim, nothing is checkpointed, and
 /// an ack of what replays crosses the archived prefix
 /// ([`brain_store::Bus::skippable_between`]).
 fn archive_resync(base: &Cursor, gaps: &[(BrainName, brain_store::ArchiveGap)]) -> BusError {
     let mut recovery = base.clone();
-    let mut parts = Vec::with_capacity(gaps.len());
+    let mut parts = Vec::with_capacity(gaps.len() + 1);
     let mut id_budget = FOLLOWABLE_IDS_MAX;
+    let total: u64 = gaps.iter().map(|(_, gap)| gap.eligible_archived).sum();
+    parts.push(format!(
+        "{total} archived event{}",
+        if total == 1 { "" } else { "s" }
+    ));
     for (local, gap) in gaps {
-        recovery = recovery.with_recovery_position(&gap.source, gap.resume_seq, &gap.incarnation);
+        let reached = recovery.incarnation(&gap.source) == Some(gap.incarnation.as_str())
+            && recovery.position(&gap.source) >= gap.resume_seq;
+        if !reached {
+            recovery =
+                recovery.with_recovery_position(&gap.source, gap.resume_seq, &gap.incarnation);
+        }
         let refs: Vec<String> = gap
             .followable_ids
             .iter()
@@ -1902,12 +2413,130 @@ fn archive_resync(base: &Cursor, gaps: &[(BrainName, brain_store::ArchiveGap)]) 
     }
 }
 
+/// The refusal for every discontinuity one collection met: lost log
+/// tails (the checkpoint is already lowered to the surviving head, so
+/// `base` replays from there) and archive gaps ([`archive_resync`]).
+fn resync_refusal(
+    base: &Cursor,
+    gaps: &[(BrainName, brain_store::ArchiveGap)],
+    tails: &[LostTail],
+) -> BusError {
+    let mut parts = Vec::with_capacity(tails.len() + 1);
+    let mut cursor = OpaqueCursor(base.encode());
+    if !gaps.is_empty() {
+        if let BusError::ResyncRequired {
+            reason,
+            cursor: resumed,
+        } = archive_resync(base, gaps)
+        {
+            parts.push(reason);
+            cursor = resumed;
+        }
+    }
+    parts.extend(tails.iter().map(|t| {
+        format!(
+            "log tail lost: the checkpoint at seq {checkpoint} in {local} is ahead of the \
+             head at seq {head}; replay resumes from seq {head}",
+            checkpoint = t.checkpoint,
+            local = t.local,
+            head = t.head,
+        )
+    }));
+    BusError::ResyncRequired {
+        reason: parts.join("; "),
+        cursor,
+    }
+}
+
 /// One scanned source brain, with whether the session ATTACHES it
 /// (the addressed route exists only there).
 struct ScannedBrain {
     local: BrainName,
     brain: Arc<OpenBrain>,
     attached: bool,
+}
+
+/// Which of the archived events a collection matches it is still
+/// owed. Its groups can lower the replay base below the position it
+/// asked for, so an archived event is owed above that position,
+/// unless it matches only through a group's filter; a group copy is
+/// also owed until every group matching it has passed it.
+struct Obligations<'a> {
+    origin: &'a HostOrigin,
+    session: &'a Session,
+    requested: &'a Cursor,
+    /// The collection's filters that no group of the session gates.
+    ungated: &'a [NameSpec],
+    groups: Vec<(Vec<NameSpec>, Cursor)>,
+}
+
+impl Obligations<'_> {
+    fn open(&self, ev: &SourcedEvent) -> bool {
+        let passed = |cursor: &Cursor| {
+            ev.incarnation
+                .as_deref()
+                .is_some_and(|inc| bound_position(cursor, &ev.source, inc) >= ev.event.seq)
+        };
+        let recipient = ev.event.recipient_agent_id.as_deref();
+        let notice = brain_store::is_retention_notice(&ev.event);
+        // Addressed events, presence and retention notices are never
+        // group copies.
+        let copy = recipient.is_none()
+            && ev.event.class != brain_store::EventClass::PresenceDelta
+            && !notice;
+        let mut grouped = false;
+        for (filters, checkpoint) in &self.groups {
+            if ev.matches_any_on_host(filters, self.origin) {
+                grouped = true;
+                if copy && !passed(checkpoint) {
+                    return true;
+                }
+            }
+        }
+        let group_only = grouped
+            && !notice
+            && !ev.matches_any_on_host(self.ungated, self.origin)
+            && !addressed_to(self.session, recipient);
+        !group_only && !passed(self.requested)
+    }
+
+    /// The requested and then each group's position in one log
+    /// lifetime; an archived event stays closed while none moves back.
+    fn passed(&self, source: &BrainName, incarnation: &str) -> Vec<i64> {
+        std::iter::once(self.requested)
+            .chain(self.groups.iter().map(|(_, checkpoint)| checkpoint))
+            .map(|cursor| bound_position(cursor, source, incarnation))
+            .collect()
+    }
+}
+
+/// Only an incarnation-bound position has passed anything.
+fn bound_position(cursor: &Cursor, source: &BrainName, incarnation: &str) -> i64 {
+    if cursor.incarnation(source) == Some(incarnation) {
+        cursor.position(source)
+    } else {
+        0
+    }
+}
+
+/// A session's unacked items (read states unresolved), the source
+/// handles they were read from, and the brains that would not open.
+struct CollectedInbox {
+    items: Vec<(SourcedEvent, InboxItem)>,
+    scanned: Vec<ScannedBrain>,
+    skipped: Vec<BrainName>,
+}
+
+/// What both digest paths bound: complete counts, every unacked item in
+/// preview priority order, and what a shown item's read state is looked
+/// up with.
+struct DigestMaterial {
+    counts: Vec<(EventClass, u64)>,
+    ordered: Vec<(SourcedEvent, InboxItem)>,
+    scanned: Vec<ScannedBrain>,
+    /// Brains the collection could not open.
+    skipped: Vec<BrainName>,
+    key: String,
 }
 
 /// Every event after `cursor` in one source, chunking
@@ -1921,15 +2550,26 @@ fn all_after(
     cursor: &Cursor,
     eligible: &dyn Fn(&SourcedEvent) -> bool,
     agents: &[String],
+    clear: &mut Option<brain_store::ClearArchive>,
 ) -> Result<Vec<SourcedEvent>, StoreError> {
     const CHUNK: usize = 512;
     let mut out = Vec::new();
     let mut cur = cursor.clone();
+    // Later pages start further on: what they prove must not replace
+    // the stretch from the caller's own position.
+    let mut later = None;
     loop {
-        let page = brain
-            .partition
-            .bus()
-            .page_after_matching_for(&cur, CHUNK, eligible, agents)?;
+        let first = out.is_empty();
+        let page = brain.partition.bus().page_after_matching_for(
+            &cur,
+            CHUNK,
+            eligible,
+            agents,
+            if first { &mut *clear } else { &mut later },
+        )?;
+        if first {
+            later = *clear;
+        }
         match page.last() {
             None => break,
             Some(last) => {
@@ -1969,19 +2609,10 @@ fn bus_event(local: &BrainName, ev: &SourcedEvent) -> BusEvent {
     }
 }
 
-fn inbox_item(
-    local: &BrainName,
-    brain: &OpenBrain,
-    agent_key: &str,
-    ev: &SourcedEvent,
-) -> Result<InboxItem, BusError> {
-    let read = brain
-        .partition
-        .bus()
-        .acks(&ev.event.event_id, agent_key)
-        .map_err(|e| BusError::Internal(e.to_string()))?
-        .contains(&brain_store::AckState::Read);
-    Ok(InboxItem {
+/// One inbox item, `Unread` until [`AppState::resolve_read_states`]
+/// says otherwise.
+fn inbox_item(local: &BrainName, ev: &SourcedEvent) -> InboxItem {
+    InboxItem {
         event_id: ev.event.event_id.clone(),
         class: daemon_class(ev.event.class),
         tag: project_tag(local.as_str(), &ev.event.tags),
@@ -1989,15 +2620,11 @@ fn inbox_item(
         follow_ref: format!("{local}:events:{}", ev.event.event_id),
         item_ref: ev.event.item_id.map(|id| format!("{local}:items:{id}")),
         preview: EventPreview::new(&ev.event.body),
-        state: if read {
-            InboxState::Read
-        } else {
-            InboxState::Unread
-        },
+        state: InboxState::Unread,
         at: ev.event.created_at.clone(),
         settlement_target: None,
         generation: None,
-    })
+    }
 }
 
 impl AppState {
@@ -2072,15 +2699,16 @@ impl AppState {
     /// Every catalog brain is ALSO a candidate source: matching is
     /// one namespace, so a tag-only subscription (`737_sim/`) can
     /// match an event in a differently named brain, and only
-    /// scanning it lets the matcher see it. Candidates that fail
-    /// to open are skipped loudly, never fatal to the specs that
-    /// did expand.
+    /// scanning it lets the matcher see it. Only a brain a spec
+    /// names exactly is fatal when it fails to open; a prefix member
+    /// or candidate is skipped loudly, never fatal to the rest.
     async fn scanned_brains(
         &self,
         session: &Session,
         specs: &[NameSpec],
     ) -> Result<Vec<ScannedBrain>, BusError> {
-        self.scanned_brains_with_sources(session, specs, &[]).await
+        self.scanned_brains_with_sources(session, specs, &[], &mut Vec::new())
+            .await
     }
 
     async fn scanned_brains_with_sources(
@@ -2088,13 +2716,17 @@ impl AppState {
         session: &Session,
         specs: &[NameSpec],
         extra_sources: &[BrainName],
+        skipped: &mut Vec<BrainName>,
     ) -> Result<Vec<ScannedBrain>, BusError> {
+        self.bus_sessions().count(|s| s.brain_scans += 1);
         let mut names: Vec<BrainName> = Vec::new();
+        let mut named_exactly: HashSet<BrainName> = HashSet::new();
         for spec in specs {
             let expanded = match spec {
                 NameSpec::Exact(n) => {
                     let local = n.localize(&self.origin);
                     if self.partition_exists(&local).await {
+                        named_exactly.insert(local.clone());
                         vec![local]
                     } else {
                         Vec::new()
@@ -2117,7 +2749,6 @@ impl AppState {
                 names.push(local);
             }
         }
-        let primary_len = names.len();
         // When `specs` is empty, tag/source matching is impossible; only
         // attached brains (for addressed traffic to a registered agent)
         // can ever satisfy delivery_eligibility.
@@ -2135,12 +2766,13 @@ impl AppState {
             }
         }
         let mut out = Vec::with_capacity(names.len());
-        for (i, local) in names.into_iter().enumerate() {
+        for local in names {
             let attached = session.covers(&local);
             let brain = match self.brain(&local).await {
                 Ok(b) => b,
-                Err(e) if i >= primary_len => {
-                    tracing::warn!(brain = %local, error = %e, "bus scan: skipping unopenable tag-candidate brain");
+                Err(e) if !named_exactly.contains(&local) => {
+                    tracing::warn!(brain = %local, error = %e, "bus scan: skipping unopenable brain");
+                    skipped.push(local);
                     continue;
                 }
                 Err(e) => return Err(BusError::Internal(e.to_string())),
@@ -2229,6 +2861,285 @@ impl AppState {
         }
     }
 
+    /// The durable subscription and group checkpoints retention must
+    /// respect: every retained session that can have an inbox (an
+    /// expired session resumes from its checkpoint; an ended one never
+    /// acks again), each role's state, and every durable group.
+    fn durable_consumers(&self) -> Result<DurableConsumers, BusError> {
+        let internal = |e: StoreError| BusError::Internal(e.to_string());
+        let mut sessions = Vec::new();
+        for restored in self.registry.restore_all().map_err(internal)? {
+            let mut session = crate::state::session_from_restored(&restored);
+            let role_state = match &restored.role {
+                Some(role) => self
+                    .registry
+                    .role_state(role)
+                    .map_err(internal)?
+                    .map(|state| (role.clone(), state)),
+                None => None,
+            };
+            let ended = restored
+                .agent
+                .as_ref()
+                .is_some_and(|a| a.ended_at.is_some());
+            // A role's checkpoint outlives its holder: the next
+            // holder inherits it.
+            let owner = match role_state {
+                Some((role, state)) => {
+                    session.subscriptions = state.subscriptions;
+                    session.cursor_blob = state.cursor_blob;
+                    format!("role:{role}")
+                }
+                None if ended => continue,
+                None => agent_key(&restored.session_id, &session),
+            };
+            let addressed = session.agent_id.is_some() && !session.attachments.is_empty();
+            if session.subscriptions.is_empty() && !addressed {
+                continue;
+            }
+            let subs = match parse_specs(&session.subscriptions) {
+                Ok(subs) => subs,
+                Err(e) => {
+                    tracing::warn!(session = %restored.session_id, error = %e, "retention: unreadable subscriptions hold nothing");
+                    continue;
+                }
+            };
+            // An unreadable checkpoint has passed nothing.
+            let cursor = Cursor::decode_opt(session.cursor_blob.as_deref()).unwrap_or_default();
+            sessions.push(DurableSession {
+                target: brain_store::SettlementTarget::Broadcast { owner },
+                session_id: restored.session_id,
+                session,
+                subs,
+                cursor,
+            });
+        }
+        self.load_groups()?;
+        let guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        let groups = guard
+            .as_ref()
+            .map(|reg| reg.snapshots())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|snap| snap.scope.durability == brain_store::Durability::Durable)
+            .map(|snap| DurableGroup {
+                name: snap.scope.name,
+                filters: snap
+                    .scope
+                    .filters
+                    .iter()
+                    .filter_map(|f| NameSpec::parse(f).ok())
+                    .collect(),
+                checkpoint: snap.checkpoint,
+            })
+            .collect();
+        Ok(DurableConsumers { sessions, groups })
+    }
+
+    /// Lower every durable checkpoint that is ahead of `brain`'s head
+    /// (the log was restored from an older copy, or lost its tail),
+    /// so events appended at the reused seqs are delivered, and owe
+    /// each affected session the notice.
+    fn repair_lost_tail(&self, brain: &OpenBrain) -> Result<(), BusError> {
+        let internal = |e: StoreError| BusError::Internal(e.to_string());
+        let bus = brain.partition.bus();
+        let head = bus.head_seq().map_err(internal)?;
+        let incarnation = bus.source_incarnation().map_err(internal)?;
+        let source = &brain.canonical;
+        let local = source.localize(&self.origin);
+        // The lowered blob and the position it was lowered from.
+        let lowered = |blob: &[u8]| -> Option<(i64, Vec<u8>)> {
+            let cursor = Cursor::decode(blob).ok()?;
+            let pos = cursor.position(source);
+            (cursor.incarnation(source) == Some(incarnation.as_str()) && pos > head).then(|| {
+                let next = cursor.with_recovery_position(source, head, &incarnation);
+                (pos, next.encode())
+            })
+        };
+        let mut groups: Vec<(String, i64)> = Vec::new();
+        self.load_groups()?;
+        {
+            let mut guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(reg) = guard.as_mut() {
+                for name in reg.group_names() {
+                    if let Some(from) = reg.clamp_to_head(&name, source, &incarnation, head) {
+                        groups.push((name, from));
+                    }
+                }
+            }
+        }
+        for (name, _) in &groups {
+            self.persist_group(name)?;
+        }
+        let mut repaired = !groups.is_empty();
+        for restored in self.registry.restore_all().map_err(internal)? {
+            let session = crate::state::session_from_restored(&restored);
+            let mut from = None;
+            if let Some(blob) = session.cursor_blob.as_deref() {
+                if let Some((pos, next)) = lowered(blob) {
+                    if self
+                        .rewrite_checkpoint(&restored.session_id, blob, &next)
+                        .map_err(internal)?
+                    {
+                        from = Some(pos);
+                    }
+                }
+            }
+            if let Some(role) = &restored.role {
+                if let Some(blob) = self
+                    .registry
+                    .role_state(role)
+                    .map_err(internal)?
+                    .and_then(|state| state.cursor_blob)
+                {
+                    if let Some((pos, next)) = lowered(&blob) {
+                        if self
+                            .registry
+                            .rewrite_role_cursor(role, &blob, &next)
+                            .map_err(internal)?
+                        {
+                            from = from.max(Some(pos));
+                        }
+                    }
+                }
+            }
+            // A group member hears of its group's lost tail too.
+            if let Ok(specs) = parse_group_specs(&session.subscriptions) {
+                let subscribed: Vec<String> = specs.iter().filter_map(group_spec_name).collect();
+                for (name, pos) in &groups {
+                    if subscribed.contains(name) {
+                        from = from.max(Some(*pos));
+                    }
+                }
+            }
+            let Some(checkpoint) = from else {
+                continue;
+            };
+            repaired = true;
+            self.bus_sessions().note_lost_tail(
+                &restored.session_id,
+                &agent_key(&restored.session_id, &session),
+                source,
+                LostTail {
+                    local: local.clone(),
+                    checkpoint,
+                    head,
+                    streamed: false,
+                },
+            );
+        }
+        if repaired {
+            // Evidence for the lost slots cannot settle their reuse.
+            self.bus_sessions().forget_source(source);
+            tracing::warn!(brain = %local, head, "checkpoints ahead of the log head lowered to it");
+        }
+        Ok(())
+    }
+
+    /// [`Self::repair_lost_tail`] at a fresh open, where a failure is
+    /// reported and left for the next pull to retry.
+    pub(crate) fn repair_lost_tail_logged(&self, brain: &OpenBrain) {
+        if let Err(e) = self.repair_lost_tail(brain) {
+            tracing::error!(brain = %brain.canonical, error = %e, "could not repair checkpoints ahead of the log head");
+        }
+    }
+
+    /// Repair any source this session's checkpoint is ahead of, before
+    /// a collection reads the checkpoint.
+    async fn repair_lost_tails_of(&self, session_id: &str) -> Result<(), BusError> {
+        let stored = stored_cursor(&self.session_snapshot(session_id))?;
+        for (source, pos) in stored.positions() {
+            let local = source.localize(&self.origin);
+            if !self.partition_exists(&local).await {
+                continue;
+            }
+            let brain = self
+                .brain(&local)
+                .await
+                .map_err(|e| BusError::Internal(e.to_string()))?;
+            let bus = brain.partition.bus();
+            if bus.head_seq().is_ok_and(|head| *pos > head)
+                && bus.source_incarnation().ok().as_deref() == stored.incarnation(source)
+            {
+                self.repair_lost_tail(&brain)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The daemon's retention pass over one brain's log (A7): events
+    /// past the live window are archived, except those a durable
+    /// checkpoint has not passed; one the count half forces out is
+    /// named to its owner by an overrun notice. `consumers` is filled
+    /// on first need and reused across brains.
+    pub(crate) fn sweep_retention(
+        &self,
+        local: &BrainName,
+        brain: &OpenBrain,
+        consumers: &mut Option<DurableConsumers>,
+    ) -> Result<usize, String> {
+        let caps = self.config.bus.caps();
+        let now = chrono::Utc::now();
+        let bus = brain.partition.bus();
+        if !bus
+            .has_sweep_candidates(now, &caps)
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(0);
+        }
+        // Holds that cannot be read archive nothing.
+        if consumers.is_none() {
+            *consumers = Some(self.durable_consumers().map_err(|e| e.to_string())?);
+        }
+        let consumers = consumers.as_ref().expect("filled above");
+        let mut holds = Vec::with_capacity(consumers.sessions.len() + consumers.groups.len());
+        for c in &consumers.sessions {
+            let eligible =
+                self.delivery_eligibility(&c.session, &c.subs, c.session.covers(local), true);
+            holds.push(brain_store::RetentionHold {
+                target: c.target.clone(),
+                cursor: c.cursor.clone(),
+                agents: receipt_agents(&c.session_id, &c.session),
+                owes: Box::new(move |ev: &SourcedEvent| {
+                    if brain_store::is_retention_notice(&ev.event) {
+                        let to = ev.event.recipient_agent_id.as_deref();
+                        notice_is_for(&c.session_id, &c.session, to)
+                    } else {
+                        ev.event.class != brain_store::EventClass::PresenceDelta && eligible(ev)
+                    }
+                }),
+            });
+        }
+        for group in &consumers.groups {
+            holds.push(brain_store::RetentionHold {
+                target: brain_store::SettlementTarget::Group {
+                    name: group.name.clone(),
+                },
+                cursor: group.checkpoint.clone(),
+                agents: Vec::new(),
+                // The same events a group ack settles.
+                owes: Box::new(move |ev: &SourcedEvent| {
+                    ev.event.class != brain_store::EventClass::PresenceDelta
+                        && ev.event.recipient_agent_id.is_none()
+                        && ev.matches_any_on_host(&group.filters, &self.origin)
+                }),
+            });
+        }
+        let report = bus
+            .archive_sweep_held(now, &caps, &holds)
+            .map_err(|e| e.to_string())?;
+        for overrun in &report.overruns {
+            tracing::warn!(
+                brain = %local,
+                target = %overrun.target.key(),
+                needed_seq = overrun.needed_seq,
+                window_floor_seq = overrun.window_floor_seq,
+                "durable checkpoint overran the live window; notice appended"
+            );
+        }
+        Ok(report.moved)
+    }
+
     /// What this session is still OWED from one source (item 69 F3):
     /// [`AppState::delivery_eligibility`], minus ARCHIVED events a
     /// resync notice already covered (`seq` at or below the told
@@ -2246,20 +3157,29 @@ impl AppState {
         brain: &OpenBrain,
         attached: bool,
         addressed: bool,
+        surface: Surface,
     ) -> impl Fn(&SourcedEvent) -> bool + 'a {
         let key = agent_key(session_id, session);
         self.bus_sessions()
             .align_scope(session_id, &key, &eligibility_scope(session));
         let incarnation = brain.partition.bus().source_incarnation().ok();
-        let told = self.bus_sessions().told_through(
+        let (told, announced) = self.bus_sessions().surfaced(
             session_id,
             &key,
             &brain.canonical,
             incarnation.as_deref(),
+            surface,
         );
         let eligible = self.delivery_eligibility(session, subs, attached, addressed);
+        let session_id = session_id.to_string();
         move |ev: &SourcedEvent| {
-            eligible(ev) && !(ev.event.archived_at.is_some() && ev.event.seq <= told)
+            let owed = if brain_store::is_retention_notice(&ev.event) {
+                notice_is_for(&session_id, session, ev.event.recipient_agent_id.as_deref())
+            } else {
+                eligible(ev)
+            };
+            owed && !(ev.event.archived_at.is_some()
+                && (told.contains(&ev.event.seq) || announced.contains(&ev.event.seq)))
         }
     }
 
@@ -2267,7 +3187,11 @@ impl AppState {
     /// subscription-matched (source or tag), plus — when
     /// `addressed` — events addressed to the session's agent in
     /// attached brains. Read-only: no cursor ever moves here. The
-    /// merged order is brain-store's `(source, seq)`.
+    /// merged order is brain-store's `(source, seq)`. Replay reads
+    /// after `base`; a resync cursor is built on `requested`, the
+    /// caller's position before any lowering for its groups and
+    /// before a live tail raised it past what it has merely read,
+    /// which a later request could not lawfully present.
     #[allow(clippy::too_many_arguments)] // session id + snapshot ride together for receipt keys
     fn collect_unacked(
         &self,
@@ -2275,21 +3199,37 @@ impl AppState {
         session: &Session,
         scanned: &[ScannedBrain],
         base: &Cursor,
+        requested: &Cursor,
         stored: &Cursor,
         subs: &[NameSpec],
+        ungated: &[NameSpec],
         addressed: bool,
+        surface: Surface,
     ) -> Result<Vec<SourcedEvent>, BusError> {
         let agents = receipt_agents(session_id, session);
         let mut pages = Vec::with_capacity(scanned.len());
         let mut gaps: Vec<(BrainName, brain_store::ArchiveGap)> = Vec::new();
+        let obligations = self.obligations(session, requested, ungated)?;
+        let key = agent_key(session_id, session);
+        let scope = eligibility_scope(session);
         for sb in scanned {
             // The same predicate the filter below applies to
             // this source's events (its `attached` flag is the
             // per-source half of the addressed route): only an
             // archived event this predicate accepts may resync
             // the whole merged collection.
-            let eligible =
-                self.owed_events(session_id, session, subs, &sb.brain, sb.attached, addressed);
+            let owed = self.owed_events(
+                session_id,
+                session,
+                subs,
+                &sb.brain,
+                sb.attached,
+                addressed,
+                surface,
+            );
+            let eligible = |ev: &SourcedEvent| {
+                owed(ev) && (ev.event.archived_at.is_none() || obligations.open(ev))
+            };
             // Eligibility filters BEFORE the merge (b149 turn-5
             // F4): the merge's cross-source identity check only
             // ever sees rows this subscriber could be delivered,
@@ -2313,7 +3253,43 @@ impl AppState {
                 .bus()
                 .reconciled_cursor_for(base, &agents)
                 .map_err(|e| map_store_err(e, stored))?;
-            let mut page = match all_after(&sb.brain, &base_sb, &eligible, &agents) {
+            let incarnation = sb
+                .brain
+                .partition
+                .bus()
+                .source_incarnation()
+                .map_err(|e| map_store_err(e, stored))?;
+            let mut proof = Probed {
+                passed: obligations.passed(&sb.brain.canonical, &incarnation),
+                incarnation,
+                filters: (subs.to_vec(), ungated.to_vec()),
+                clear: brain_store::ClearArchive {
+                    after: 0,
+                    through: 0,
+                },
+            };
+            let registry = self.bus_sessions();
+            let known = registry.probed(session_id, &key, &sb.brain.canonical, &proof);
+            let mut clear = known;
+            let replayed = all_after(&sb.brain, &base_sb, &eligible, &agents, &mut clear);
+            // What the stream rejected only because it had pointed at
+            // it is still owed to a pull, so it proves nothing.
+            let pointed_at = surface == Surface::Stream
+                && !registry
+                    .surfaced(
+                        session_id,
+                        &key,
+                        &sb.brain.canonical,
+                        Some(&proof.incarnation),
+                        surface,
+                    )
+                    .1
+                    .is_empty();
+            if let Some(clear) = clear.filter(|_| clear != known && !pointed_at) {
+                proof.clear = clear;
+                registry.note_probed(session_id, &key, &scope, &sb.brain.canonical, proof);
+            }
+            let mut page = match replayed {
                 Ok(page) => page,
                 // An ELIGIBLE event past this position was archived:
                 // not a refusal to repeat but a gap to reconcile.
@@ -2336,29 +3312,89 @@ impl AppState {
                 }
                 Err(e) => return Err(map_store_err(e, stored)),
             };
+            self.bus_sessions()
+                .count(|s| s.rows_read += page.len() as u64);
             page.retain(&eligible);
             pages.push(page);
         }
-        if !gaps.is_empty() {
-            // The notice IS the surfacing: from here the session is
-            // told through each gap's floor (see `owed_events`).
-            let key = agent_key(session_id, session);
-            let scope = eligibility_scope(session);
-            for (_, gap) in &gaps {
-                self.bus_sessions().note_told(
-                    session_id,
-                    &key,
-                    &scope,
-                    &gap.source,
-                    &gap.incarnation,
-                    gap.floor_seq,
-                );
+        let tails = self
+            .bus_sessions()
+            .take_lost_tails(session_id, &key, surface);
+        if !gaps.is_empty() || !tails.is_empty() {
+            // Only a pull hands the agent the ids, so only a pull
+            // records them as told (see `owed_events`); it names what
+            // the notice has room for and replays no further than the
+            // first it could not.
+            let mut id_budget = FOLLOWABLE_IDS_MAX;
+            for (_, gap) in &mut gaps {
+                gap.followable_ids.truncate(id_budget);
+                let named = gap.followable_ids.len();
+                id_budget -= named;
+                match surface {
+                    Surface::Pull => {
+                        self.bus_sessions().note_told(
+                            session_id,
+                            &key,
+                            &scope,
+                            &gap.source,
+                            &gap.incarnation,
+                            &gap.eligible_seqs[..named],
+                        );
+                        if let Some(unnamed) = gap.eligible_seqs.get(named) {
+                            gap.resume_seq = gap.resume_seq.min(unnamed - 1);
+                        }
+                    }
+                    Surface::Stream => self.bus_sessions().note_announced(
+                        session_id,
+                        &key,
+                        &scope,
+                        &gap.source,
+                        &gap.incarnation,
+                        &gap.eligible_seqs,
+                    ),
+                    Surface::Envelope => {}
+                }
             }
-            return Err(archive_resync(base, &gaps));
+            return Err(resync_refusal(requested, &gaps, &tails));
         }
         // Every page was already filtered by its own source's
         // `eligible` above; the merge only orders.
         brain_store::merge_pages(pages).map_err(|e| map_store_err(e, stored))
+    }
+
+    /// Where this collection and the session's groups stand, read
+    /// once per collection.
+    fn obligations<'a>(
+        &'a self,
+        session: &'a Session,
+        requested: &'a Cursor,
+        ungated: &'a [NameSpec],
+    ) -> Result<Obligations<'a>, BusError> {
+        // By name, so that [`Obligations::passed`] lists them in the
+        // same order however the subscriptions are spelled.
+        let mut specs = parse_group_specs(&session.subscriptions)?;
+        specs.sort_by_key(group_spec_name);
+        let guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        let groups = specs
+            .iter()
+            .filter_map(|spec| {
+                let name = group_spec_name(spec)?;
+                let checkpoint = guard.as_ref().and_then(|reg| reg.checkpoint(&name));
+                let filters = spec
+                    .filters
+                    .iter()
+                    .filter_map(|f| NameSpec::parse(f).ok())
+                    .collect();
+                Some((filters, checkpoint.unwrap_or_default()))
+            })
+            .collect();
+        Ok(Obligations {
+            origin: &self.origin,
+            session,
+            requested,
+            ungated,
+            groups,
+        })
     }
 
     fn load_groups(&self) -> Result<(), BusError> {
@@ -2791,6 +3827,33 @@ impl AppState {
         }
     }
 
+    /// An ended member releases what it holds and leaves every group,
+    /// so another member is offered the event at once. A dropped
+    /// stream only disconnects: its assignment runs out its lease.
+    pub(crate) fn end_group_member(&self, member: &str) {
+        if self.load_groups().is_err() {
+            return;
+        }
+        {
+            let mut guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(reg) = guard.as_mut() else {
+                return;
+            };
+            for name in reg.group_names() {
+                let held = reg
+                    .outstanding(&name)
+                    .filter(|a| a.assignee == member)
+                    .and_then(|a| a.identity.generation);
+                if let Some(generation) = held {
+                    if let Err(e) = reg.release(&name, member, generation) {
+                        tracing::warn!(group = %name, error = %e, "could not release an ended member's assignment");
+                    }
+                }
+            }
+        }
+        self.disconnect_member_everywhere(member);
+    }
+
     /// Disconnect this session's member from groups it no longer
     /// subscribes to (a subscription replacement that dropped them).
     pub fn leave_unsubscribed_groups(&self, session_id: &str, keep: &[String]) {
@@ -2817,6 +3880,11 @@ impl AppState {
         session: &Session,
         ev: &SourcedEvent,
     ) -> Vec<brain_store::SubscriptionSpec> {
+        // An overrun notice is addressed to the group's members, never
+        // work one of them claims for the group.
+        if brain_store::is_retention_notice(&ev.event) {
+            return Vec::new();
+        }
         let Ok(specs) = parse_group_specs(&session.subscriptions) else {
             return Vec::new();
         };
@@ -2982,6 +4050,31 @@ impl AppState {
         }))
     }
 
+    /// Whether group `name`'s delivery of `ev` is still owed to this
+    /// member: the read-only counterpart of
+    /// [`AppState::group_gate_for_inner`], claiming nothing.
+    fn group_still_owes(
+        &self,
+        session_id: &str,
+        session: &Session,
+        ev: &SourcedEvent,
+        name: &str,
+    ) -> Result<bool, BusError> {
+        if ev.event.class == brain_store::EventClass::PresenceDelta
+            || ev.event.recipient_agent_id.is_some()
+            || self.role_fenced(session_id)
+        {
+            return Ok(false);
+        }
+        self.load_groups()?;
+        let member = agent_key(session_id, session);
+        let now = chrono::Utc::now().timestamp();
+        let guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(guard
+            .as_ref()
+            .is_some_and(|reg| reg.peek_deliverable(name, ev, &member, now)))
+    }
+
     /// Target-aware ack (A9/A12): group target settles the durable group
     /// checkpoint via CAS; legacy (no target) delegates to the session ack.
     pub async fn ack_targeted(
@@ -3111,7 +4204,9 @@ impl AppState {
         // already sit at/below the group checkpoint in the same
         // incarnation. An undelivered group ack refuses here.
         {
-            let delivered = self.bus_sessions().delivered(session_id, &member);
+            let delivered = self
+                .bus_sessions()
+                .delivered_for(session_id, &member, &ack.event_ids);
             let guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
             let reg = guard.as_ref().expect("loaded");
             for (ev, _brain, _local) in &resolved {
@@ -3141,7 +4236,7 @@ impl AppState {
             .and_then(|r| r.checkpoint_blob);
         let backup = groups_guard.as_ref().expect("loaded").isolate_group(&name);
         let mut trial = backup.clone();
-        for (ev, brain, _local) in &resolved {
+        for (ev, brain, local) in &resolved {
             let map_err = |e: StoreError| match e {
                 StoreError::StaleGeneration { .. } => BusError::StaleGeneration(e.to_string()),
                 StoreError::AckGap { .. } => BusError::Internal(e.to_string()),
@@ -3221,8 +4316,8 @@ impl AppState {
             match trial.settle_ack_skipping(&name, ev, &identity, &member, now, &skip) {
                 Ok(_) => {}
                 // A gap at an ARCHIVED slot can never be delivered
-                // again: surface a loud resync (retention overrun)
-                // instead of the same AckGap forever.
+                // again: the refusal names it and moves the group
+                // checkpoint past it (see `surface_group_gap`).
                 Err(StoreError::AckGap { expected, .. }) => {
                     // Verify the gapped slot itself is archived (a
                     // live slot below the floor keeps the plain gap).
@@ -3239,15 +4334,14 @@ impl AppState {
                             found: ev.event.seq,
                         }));
                     }
-                    let cp = trial.checkpoint(&name).unwrap_or_default();
-                    return Err(BusError::ResyncRequired {
-                        reason: format!(
-                            "group {name} checkpoint is behind archived seq {expected} in {}; \
-                             the owed event is past the live window (retention overrun) and will not replay",
-                            ev.source
-                        ),
-                        cursor: OpaqueCursor(cp.encode()),
-                    });
+                    return Err(self.surface_group_gap(
+                        groups_guard.as_mut().expect("loaded"),
+                        &name,
+                        (local, brain),
+                        ev,
+                        &eligible,
+                        pre_blob,
+                    ));
                 }
                 Err(e) => return Err(map_err(e)),
             }
@@ -3270,6 +4364,7 @@ impl AppState {
         }
         drop(groups_guard);
         drop(open);
+        self.release_settled(session_id, &session, &stored_cursor(&session)?);
         let cp = {
             let guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
             guard
@@ -3278,6 +4373,95 @@ impl AppState {
                 .unwrap_or_default()
         };
         Ok(OpaqueCursor(cp.encode()))
+    }
+
+    /// The refusal for a group ack of `ev` that an archived, group-owed
+    /// event stands behind. It names the archived events after the
+    /// group checkpoint, oldest first and at most one notice's worth,
+    /// and publishes the checkpoint past exactly the ones named: they
+    /// are past the live window and will never be delivered, so a
+    /// later ack crosses them and no restart refuses over them again.
+    /// It stops short of any owed event that is still live.
+    fn surface_group_gap(
+        &self,
+        reg: &mut brain_store::GroupRegistry,
+        name: &str,
+        (local, brain): (&BrainName, &OpenBrain),
+        ev: &SourcedEvent,
+        eligible: &dyn Fn(&SourcedEvent) -> bool,
+        pre_blob: Option<Vec<u8>>,
+    ) -> BusError {
+        let internal = |e: StoreError| BusError::Internal(e.to_string());
+        let bus = brain.partition.bus();
+        let incarnation = match bus.source_incarnation() {
+            Ok(incarnation) => incarnation,
+            Err(e) => return internal(e),
+        };
+        let backup = reg.isolate_group(name);
+        reg.retire_mismatched_source(name, &ev.source, &incarnation);
+        let from = reg.checkpoint(name).map_or(0, |cp| cp.position(&ev.source));
+        let at = Cursor::new().with_recovery_position(&ev.source, from, &incarnation);
+        let found = bus
+            .skippable_between(from, ev.event.seq, eligible)
+            .and_then(|crossable| {
+                let gap = bus.archive_gap_for(&at, &[], eligible, FOLLOWABLE_IDS_MAX)?;
+                Ok((crossable, gap))
+            });
+        let (crossable, gap) = match found {
+            Ok((crossable, Some(gap))) => (crossable, gap),
+            Ok((_, None)) => {
+                reg.restore_from(&backup, name);
+                return BusError::Internal(format!(
+                    "group {name} has no archived event behind {}",
+                    ev.event.event_id
+                ));
+            }
+            Err(e) => {
+                reg.restore_from(&backup, name);
+                return internal(e);
+            }
+        };
+        let named: BTreeMap<i64, &str> = gap
+            .eligible_seqs
+            .iter()
+            .copied()
+            .zip(gap.followable_ids.iter().map(String::as_str))
+            .collect();
+        let mut floor = from;
+        let mut refs = Vec::new();
+        for slot in from + 1..ev.event.seq {
+            if let Some(id) = named.get(&slot) {
+                refs.push(format!("{local}:events:{id}"));
+                floor = slot;
+            } else if !crossable.contains(&slot) {
+                break;
+            }
+        }
+        reg.cross_archived(name, &ev.source, &incarnation, floor);
+        let snap = reg.snapshot(name).expect("loaded group");
+        if let Err(e) = self.persist_snapshot_expected(name, &snap, Some(pre_blob)) {
+            reg.restore_from(&backup, name);
+            return e;
+        }
+        let more = gap
+            .eligible_seqs
+            .iter()
+            .filter(|seq| **seq > floor && **seq < ev.event.seq)
+            .count();
+        let more = match more {
+            0 => "ack again to settle".to_string(),
+            n => format!("ack again: {n} more archived events are not yet named"),
+        };
+        BusError::ResyncRequired {
+            reason: format!(
+                "group {name} checkpoint was behind {count} archived events in {local} \
+                 (retention overrun, they will not replay) and now stands at seq {floor}, \
+                 follow the refs: {refs}; {more}",
+                count = refs.len(),
+                refs = refs.join(", "),
+            ),
+            cursor: OpaqueCursor(snap.checkpoint.encode()),
+        }
     }
 
     /// One merged page of the session's unacked inbox (see the E5
@@ -3293,6 +4477,18 @@ impl AppState {
         session_id: &str,
         limit: usize,
     ) -> Result<Vec<InboxItem>, BusError> {
+        let page = self.inbox_page_with_remaining(session_id, limit).await?;
+        Ok(page.items)
+    }
+
+    /// [`AppState::inbox_page`] with the count of what the page left
+    /// behind.
+    pub async fn inbox_page_with_remaining(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<InboxPage, BusError> {
+        self.repair_lost_tails_of(session_id).await?;
         let session = self.session(session_id);
         let key = agent_key(session_id, &session);
         // Cold-session identity first: the page is registered
@@ -3302,7 +4498,14 @@ impl AppState {
         let stored = stored_cursor(&session)?;
         self.seed_checkpoint_evidence(session_id, &key, &stored)
             .await?;
-        let (collected, scanned) = match self.collect_inbox_scanned(session_id, &session).await {
+        let CollectedInbox {
+            items: collected,
+            scanned,
+            ..
+        } = match self
+            .collect_inbox_scanned(session_id, &session, Surface::Pull)
+            .await
+        {
             Ok(got) => got,
             // The notice IS this pull's answer; the recovery
             // positions it names become the replay base of the
@@ -3325,10 +4528,8 @@ impl AppState {
             .unwrap_or(false);
         let mut group_membership_ensured = false;
         let mut page: Vec<(SourcedEvent, InboxItem)> = Vec::new();
+        let mut remaining = 0;
         for (ev, item) in collected.into_iter() {
-            if page.len() >= limit {
-                break;
-            }
             // One logical delivery per matching target (A9): a
             // broadcast copy (no group target) AND one copy per
             // matching group this member is assigned to. Presence
@@ -3342,21 +4543,25 @@ impl AppState {
                 }
                 for spec in &matches {
                     let name = group_spec_name(spec).expect("group");
-                    let (deliver, generation) = self.group_gate_for_inner(
-                        session_id,
-                        &session,
-                        &ev,
-                        &name,
-                        group_membership_ensured,
-                    )?;
-                    if deliver {
-                        let mut group_item = item.clone();
-                        group_item.settlement_target = Some(format!("group:{name}"));
-                        group_item.generation = generation;
-                        page.push((ev.clone(), group_item));
-                        if page.len() >= limit {
-                            break;
+                    // A full page claims no further assignment.
+                    if page.len() < limit {
+                        let (deliver, generation) = self.group_gate_for_inner(
+                            session_id,
+                            &session,
+                            &ev,
+                            &name,
+                            group_membership_ensured,
+                        )?;
+                        if deliver {
+                            let mut group_item = item.clone();
+                            group_item.settlement_target = Some(format!("group:{name}"));
+                            group_item.generation = generation;
+                            page.push((ev.clone(), group_item));
+                            continue;
                         }
+                    }
+                    if self.group_still_owes(session_id, &session, &ev, &name)? {
+                        remaining += 1;
                     }
                 }
             }
@@ -3365,7 +4570,7 @@ impl AppState {
             let broadcast_owed = matches.is_empty()
                 || self.broadcast_match(&session, &ev)
                 || addressed_to(&session, ev.event.recipient_agent_id.as_deref());
-            if broadcast_owed && page.len() < limit {
+            if broadcast_owed {
                 // Withhold a broadcast copy already settled for this
                 // session (personal checkpoint past it) when it was
                 // only replayed for its group obligation. Only an
@@ -3377,7 +4582,11 @@ impl AppState {
                         .incarnation(&ev.source)
                         .is_some_and(|inc| Some(inc) == ev.incarnation.as_deref());
                 if !personally_settled {
-                    page.push((ev, item));
+                    if page.len() < limit {
+                        page.push((ev, item));
+                    } else {
+                        remaining += 1;
+                    }
                 }
             }
         }
@@ -3425,17 +4634,53 @@ impl AppState {
                 .map_err(|e| BusError::Internal(e.to_string()))
         })?;
         drop(open);
-        Ok(page.into_iter().map(|(_, item)| item).collect())
+        let mut page = page;
+        self.resolve_read_states(
+            &scanned,
+            &key,
+            page.iter_mut().map(|(ev, item)| (&ev.source, item)),
+        )?;
+        Ok(InboxPage {
+            items: page.into_iter().map(|(_, item)| item).collect(),
+            remaining,
+        })
     }
 
-    /// All unacked inbox items for the session, read states
-    /// resolved under its exact agent key.
-    async fn collect_inbox(
+    /// Mark the `Read` items among those about to be shown, under the
+    /// session's exact agent key: one query per source, whatever the
+    /// backlog behind them.
+    fn resolve_read_states<'a>(
         &self,
-        session_id: &str,
-        session: &Session,
-    ) -> Result<Vec<(SourcedEvent, InboxItem)>, BusError> {
-        Ok(self.collect_inbox_scanned(session_id, session).await?.0)
+        scanned: &[ScannedBrain],
+        key: &str,
+        shown: impl Iterator<Item = (&'a BrainName, &'a mut InboxItem)>,
+    ) -> Result<(), BusError> {
+        let mut by_source: BTreeMap<&BrainName, Vec<&mut InboxItem>> = BTreeMap::new();
+        for (source, item) in shown {
+            by_source.entry(source).or_default().push(item);
+        }
+        for (source, items) in by_source {
+            let sb = scanned
+                .iter()
+                .find(|sb| &sb.brain.canonical == source)
+                .ok_or_else(|| {
+                    BusError::Internal(format!("event from unscanned source {source}"))
+                })?;
+            let ids: Vec<&str> = items.iter().map(|i| i.event_id.as_str()).collect();
+            let read = sb
+                .brain
+                .partition
+                .bus()
+                .read_among(&ids, key)
+                .map_err(|e| BusError::Internal(e.to_string()))?;
+            self.bus_sessions().count(|s| s.read_state_queries += 1);
+            for item in items {
+                if read.contains(&item.event_id) {
+                    item.state = InboxState::Read;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Lower `base` toward THIS session's own groups' checkpoints:
@@ -3488,31 +4733,11 @@ impl AppState {
             // an unbound legacy position, is effective 0 — as is any
             // base source this group has never settled.
             let mut floor = cp.clone();
-            let filter_specs: Vec<NameSpec> = spec
-                .filters
-                .iter()
-                .filter_map(|f| NameSpec::parse(f).ok())
-                .collect();
-            // A filter that covers no scanned source by name is a
-            // TAG filter: its events can live in any source (delivery
-            // gating re-checks the real tags per event), so every
-            // scanned source is a candidate for lowering. A name
-            // filter lowers only the sources it covers.
-            let tag_like = filter_specs.iter().any(|ns| {
-                !scanned.iter().any(|sb| {
-                    brain_store::matches_on_host(ns, &sb.brain.canonical, &[], &self.origin)
-                })
-            });
+            // Every source is a candidate: a filter is one namespace
+            // over brain names and tags, so a group's events can live
+            // anywhere. Delivery gating re-checks names and tags per
+            // event and withholds personally settled copies.
             for (source, seq) in base.positions() {
-                // Only sources this group's filters can match are
-                // lowered; an unrelated broadcast source never moves.
-                if !tag_like
-                    && !filter_specs
-                        .iter()
-                        .any(|ns| brain_store::matches_on_host(ns, source, &[], &self.origin))
-                {
-                    continue;
-                }
                 let spendable = match cp.incarnation(source) {
                     Some(bound) => live_inc
                         .get(source)
@@ -3530,23 +4755,29 @@ impl AppState {
         lowered
     }
 
-    /// [`AppState::collect_inbox`] plus the scanned source
-    /// handles the items were collected from — the inbox handoff
-    /// proves those exact handles still live before it registers
-    /// delivery evidence under the retirement guard (F3).
+    /// All unacked inbox items for the session, read states not yet
+    /// resolved, plus the scanned source handles they were collected
+    /// from — the inbox handoff proves those exact handles still live
+    /// before it registers delivery evidence under the retirement
+    /// guard (F3).
     async fn collect_inbox_scanned(
         &self,
         session_id: &str,
         session: &Session,
-    ) -> Result<(Vec<(SourcedEvent, InboxItem)>, Vec<ScannedBrain>), BusError> {
+        surface: Surface,
+    ) -> Result<CollectedInbox, BusError> {
         let (expand, subs) = Self::inbox_specs(session)?;
-        let scanned = self.scanned_brains(session, &expand).await?;
+        let mut skipped = Vec::new();
+        let scanned = self
+            .scanned_brains_with_sources(session, &expand, &[], &mut skipped)
+            .await?;
         let stored = stored_cursor(session)?;
         let key = agent_key(session_id, session);
         // An archive resync this session was already told about
         // (and whose recovery positions it now pulls from) moves
         // the REPLAY base only; the checkpoint stays put.
-        let mut base = self.recovery_base(session_id, &key, session, &stored);
+        let requested = self.recovery_base(session_id, &key, session, &stored);
+        let mut base = requested.clone();
         // Group replay base: a group event this session already
         // settled on its personal (broadcast) cursor is still owed
         // to the group until the GROUP checkpoint passes it, so
@@ -3556,8 +4787,11 @@ impl AppState {
             self.ensure_group_membership_at_tail(session_id).await?;
             base = self.group_lowered_base(session, &base, &scanned);
         }
-        let events =
-            self.collect_unacked(session_id, session, &scanned, &base, &stored, &subs, true)?;
+        let ungated = parse_specs(&session.subscriptions)?;
+        let events = self.collect_unacked(
+            session_id, session, &scanned, &base, &requested, &stored, &subs, &ungated, true,
+            surface,
+        )?;
         let by_source: HashMap<&BrainName, &ScannedBrain> =
             scanned.iter().map(|sb| (&sb.brain.canonical, sb)).collect();
         let mut out = Vec::with_capacity(events.len());
@@ -3565,10 +4799,14 @@ impl AppState {
             let sb = by_source.get(&ev.source).ok_or_else(|| {
                 BusError::Internal(format!("event from unscanned source {}", ev.source))
             })?;
-            let item = inbox_item(&sb.local, &sb.brain, &key, &ev)?;
+            let item = inbox_item(&sb.local, &ev);
             out.push((ev, item));
         }
-        Ok((out, scanned))
+        Ok(CollectedInbox {
+            items: out,
+            scanned,
+            skipped,
+        })
     }
 
     /// Complete per-class counts + every unacked item in preview
@@ -3577,7 +4815,9 @@ impl AppState {
     async fn digest_material(
         &self,
         session_id: &str,
-    ) -> Result<(Vec<(EventClass, u64)>, Vec<InboxItem>), BusError> {
+        surface: Surface,
+    ) -> Result<DigestMaterial, BusError> {
+        self.repair_lost_tails_of(session_id).await?;
         // Snapshot, not `session()`: a digest is a pure read and
         // must not write through a heartbeat touch (the dispatch
         // already recorded this call's activity; item 37).
@@ -3596,7 +4836,13 @@ impl AppState {
             // set; other members ride load_groups' rehydrated seed.
             self.ensure_group_membership_at_tail(session_id).await?;
         }
-        let collected = self.collect_inbox(session_id, &session).await?;
+        let CollectedInbox {
+            items: collected,
+            scanned,
+            skipped,
+        } = self
+            .collect_inbox_scanned(session_id, &session, surface)
+            .await?;
         let stored = stored_cursor(&session)?;
         let collected: Vec<(SourcedEvent, InboxItem)> = {
             let mut kept = Vec::with_capacity(collected.len());
@@ -3647,9 +4893,15 @@ impl AppState {
                 counts.push((class, n));
             }
         }
-        let mut ordered: Vec<InboxItem> = collected.into_iter().map(|(_, i)| i).collect();
-        ordered.sort_by_key(|i| class_rank(i.class));
-        Ok((counts, ordered))
+        let mut ordered = collected;
+        ordered.sort_by_key(|(_, i)| class_rank(i.class));
+        Ok(DigestMaterial {
+            counts,
+            ordered,
+            scanned,
+            skipped,
+            key: agent_key(session_id, &session),
+        })
     }
 
     /// The PULL digest (explicit bus `digest` verb): the bounded
@@ -3661,27 +4913,40 @@ impl AppState {
     /// moves. NOT the envelope path — see
     /// [`AppState::envelope_digest`].
     pub async fn pull_digest(&self, session_id: &str) -> Result<InboxDigest, BusError> {
-        let (counts, ordered) = self.digest_material(session_id).await?;
+        let DigestMaterial {
+            counts,
+            ordered,
+            scanned,
+            skipped,
+            key,
+        } = self.digest_material(session_id, Surface::Pull).await?;
         let total = ordered.len();
-        let mut items: Vec<InboxItem> = Vec::new();
+        let mut shown: Vec<(SourcedEvent, InboxItem)> = Vec::new();
         let mut tokens = 0usize;
-        for item in ordered {
+        for (ev, item) in ordered {
             let cost = brain_core::chunk::est_tokens(item.preview.text()) + 8;
             let priority = matches!(item.class, EventClass::Blocker | EventClass::Delegation);
             if !priority
-                && (items.len() >= self.config.bus.digest_max_items
+                && (shown.len() >= self.config.bus.digest_max_items
                     || tokens + cost > self.config.bus.digest_token_budget)
             {
                 continue;
             }
             tokens += cost;
-            items.push(item);
+            shown.push((ev, item));
         }
+        self.resolve_read_states(
+            &scanned,
+            &key,
+            shown.iter_mut().map(|(ev, item)| (&ev.source, item)),
+        )?;
+        let items: Vec<InboxItem> = shown.into_iter().map(|(_, item)| item).collect();
         let truncated = items.len() < total;
         Ok(InboxDigest {
             counts,
             items,
             truncated,
+            notices: skipped_brains_notice(&skipped).into_iter().collect(),
         })
     }
 
@@ -3694,14 +4959,21 @@ impl AppState {
     /// priority previews evicting chat first, via the one
     /// [`clamp_digest_for_envelope`]. Render with
     /// [`render_envelope_digest`]; never a handoff (no cursor
-    /// move, nothing registered sent). NOT the pull path — see
-    /// [`AppState::pull_digest`].
+    /// move, nothing registered sent). The render carries no read
+    /// state, so none is looked up: every item reads `Unread`. NOT the
+    /// pull path — see [`AppState::pull_digest`].
     pub async fn envelope_digest(&self, session_id: &str) -> Result<InboxDigest, BusError> {
-        let (counts, ordered) = self.digest_material(session_id).await?;
+        let DigestMaterial {
+            counts,
+            ordered,
+            skipped,
+            ..
+        } = self.digest_material(session_id, Surface::Envelope).await?;
         let full = InboxDigest {
             counts,
-            items: ordered,
+            items: ordered.into_iter().map(|(_, item)| item).collect(),
             truncated: false, // recomputed by the clamp from counts
+            notices: skipped_brains_notice(&skipped).into_iter().collect(),
         };
         Ok(clamp_digest_for_envelope(
             &full,
@@ -3735,7 +5007,9 @@ impl AppState {
         committed_retry: bool,
     ) -> Result<Vec<(SourcedEvent, Arc<OpenBrain>, BrainName)>, BusError> {
         let key = agent_key(session_id, session);
-        let delivered = self.bus_sessions().delivered(session_id, &key);
+        let delivered = self
+            .bus_sessions()
+            .delivered_for(session_id, &key, event_ids);
         #[cfg(test)]
         run_after_snapshot_pause(session_id).await;
         let (mut expand, subs) = Self::inbox_specs(session)?;
@@ -3865,9 +5139,18 @@ impl AppState {
     ) -> Result<Vec<BusEvent>, BusError> {
         let session = self.session(session_id);
         let key = agent_key(session_id, &session);
-        let resolved = self
+        let resolved = match self
             .resolve_for_session(session_id, &session, event_ids, false, false)
-            .await?;
+            .await
+        {
+            // An ack releases the delivered entry: what it settled
+            // still resolves against the checkpoint it settled under.
+            Err(BusError::ForeignEvent(_)) => {
+                self.resolve_for_session(session_id, &session, event_ids, false, true)
+                    .await?
+            }
+            resolved => resolved?,
+        };
         let stored = stored_cursor(&session)?;
         self.seed_checkpoint_evidence(session_id, &key, &stored)
             .await?;
@@ -3923,104 +5206,23 @@ impl AppState {
             .delivery_incarnation(session_id, &key, event_id)
     }
 
-    /// Incarnation-bound `mark_sent` for one streamed frame
-    /// (2f7b t1 F2): the mark lands only when `incarnation` is
-    /// the incarnation the session's current delivered entry
-    /// for the id was registered from. A delayed mark carrying
-    /// a retired log's incarnation refuses, and a bare mark
-    /// (`None`, the trait form) refuses for any id whose
-    /// incarnation was superseded — replacement-log events
-    /// need fresh, bound authorization.
-    #[cfg(any(test, feature = "grpc"))]
-    pub(crate) async fn mark_sent_incarnation(
-        &self,
-        session_id: &str,
-        event_id: &str,
-        incarnation: Option<&str>,
-    ) -> Result<(), BusError> {
-        let mut expected: HashMap<String, String> = HashMap::new();
-        if let Some(inc) = incarnation {
-            expected.insert(event_id.to_string(), inc.to_string());
-        }
-        self.mark_sent_bound(session_id, &[event_id.to_string()], &expected)
-            .await
-    }
-
-    async fn mark_sent_bound(
-        &self,
-        session_id: &str,
-        event_ids: &[String],
-        expected: &HashMap<String, String>,
-    ) -> Result<(), BusError> {
-        let session = self.session(session_id);
-        let key = agent_key(session_id, &session);
-        let resolved = self
-            .resolve_for_session(session_id, &session, event_ids, true, false)
-            .await?;
-        let live_sources: Vec<(BrainName, Arc<OpenBrain>)> = resolved
-            .iter()
-            .map(|(_, brain, local)| (local.clone(), brain.clone()))
-            .collect();
-        let sourced: Vec<SourcedEvent> = resolved.into_iter().map(|(ev, _, _)| ev).collect();
-        let expected: HashMap<String, String> = expected.clone();
-        let open = self.retirement_read_guard().await;
-        if !Self::handles_still_live(&open, &live_sources) {
-            return Err(BusError::Internal(format!(
-                "stale mark_sent for session {session_id}: a source was retired"
-            )));
-        }
-        let marked = self.bus_sessions().with(session_id, &key, |d| {
-            // The incarnation check lands AT the mark, against
-            // the registry's current entry (2f7b t1 F2).
-            for ev in &sourced {
-                let id = &ev.event.event_id;
-                match expected.get(id) {
-                    Some(want) => {
-                        if d.delivered_inc.get(id).map(String::as_str) != Some(want.as_str()) {
-                            return Err(BusError::Internal(format!(
-                                "stale mark_sent for session {session_id}: event {id} \
-                                 was not delivered from the marked incarnation"
-                            )));
-                        }
-                    }
-                    None if d.superseded.contains(id) => {
-                        return Err(BusError::Internal(format!(
-                            "stale mark_sent for session {session_id}: event {id} \
-                             incarnation superseded, fresh authorization required"
-                        )));
-                    }
-                    None => {}
-                }
-            }
-            d.sent
-                .mark_sent_events(&sourced)
-                .map_err(|e| BusError::Internal(e.to_string()))
-        });
-        drop(open);
-        marked
-    }
-}
-
-#[allow(clippy::double_must_use)] // async_trait boxes futures (cf. grpc.rs pb)
-#[async_trait::async_trait]
-impl EventSource for AppState {
-    /// Finite replay from `cursor` over `prefixes` (source- or
-    /// tag-matched, E2 merge order), then the channel closes: live
-    /// tail/wake is the T3b pump's concern (item 30), out of E5.
-    /// Delivered events are registered (queued evidence only —
-    /// never sent) so a later `mark_sent`/`ack` classifies exactly.
-    async fn subscribe(
+    /// [`EventSource::subscribe`], reading only past `scan` when one is
+    /// given: the stream pump's live tail keeps it across polls.
+    pub(crate) async fn subscribe_scan(
         &self,
         session_id: &str,
         prefixes: &[String],
         cursor: Option<&OpaqueCursor>,
+        scan: Option<&mut ScanPosition>,
     ) -> Result<BusEventReceiver, BusError> {
         // A snapshot, not `session()`: the stream pump re-subscribes
         // on a ~50 ms poll, and a read-touch would commit session
         // state plus a heartbeat row per poll (item 65 F9). Liveness
         // refreshes on real requests or the pump's paced heartbeat.
+        self.repair_lost_tails_of(session_id).await?;
         let session = self.session_snapshot(session_id);
         let key = agent_key(session_id, &session);
+        self.bus_sessions().count(|s| s.replays += 1);
         let stored = stored_cursor(&session)?;
         let supplied = match cursor {
             None => None,
@@ -4028,10 +5230,20 @@ impl EventSource for AppState {
         };
         let mut specs = parse_specs(prefixes)?;
         let group_specs = parse_group_specs(prefixes)?;
+        // A group filter the session does not subscribe as a group
+        // delivers as a plain filter.
+        let joined = parse_group_specs(&session.subscriptions)?;
+        let mut ungated = specs.clone();
         for spec in &group_specs {
+            let gated = joined
+                .iter()
+                .any(|g| group_spec_name(g) == group_spec_name(spec));
             for f in &spec.filters {
                 let ns = NameSpec::parse(f)
                     .map_err(|e| BusError::Internal(format!("invalid group filter {f:?}: {e}")))?;
+                if !gated && !ungated.contains(&ns) {
+                    ungated.push(ns.clone());
+                }
                 if !specs.contains(&ns) {
                     specs.push(ns);
                 }
@@ -4042,7 +5254,7 @@ impl EventSource for AppState {
             .map(|c| c.positions().keys().cloned().collect())
             .unwrap_or_default();
         let scanned = self
-            .scanned_brains_with_sources(&session, &specs, &cursor_sources)
+            .scanned_brains_with_sources(&session, &specs, &cursor_sources, &mut Vec::new())
             .await?;
         let base = match supplied {
             None => Cursor::new(),
@@ -4144,7 +5356,6 @@ impl EventSource for AppState {
                 let canon = &sb.brain.canonical;
                 if base.position(canon) > supplied_eff {
                     discontinued.push(canon.to_string());
-                    replay = replay.without_source(canon);
                     replay = bus
                         .reconciled_cursor_for(&replay, &agents)
                         .map_err(|e| map_store_err(e, &stored))?;
@@ -4182,12 +5393,81 @@ impl EventSource for AppState {
         } else {
             false
         };
+        // A live tail additionally skips what it has already read. The
+        // log heads are sampled before the read, so a row appended
+        // during it is read again by the next poll.
+        let mut requested_base = base;
+        let mut heads: Vec<(BrainName, String, i64)> = Vec::new();
+        let mut scan = scan;
+        if let Some(scan) = scan.as_deref_mut() {
+            scan.align_scope(format!("{}|{prefixes:?}", eligibility_scope(&session)));
+            for sb in &scanned {
+                let bus = sb.brain.partition.bus();
+                if let (Ok(inc), Ok(head)) = (bus.source_incarnation(), bus.head_seq()) {
+                    heads.push((sb.brain.canonical.clone(), inc, head));
+                }
+            }
+            if scan.started {
+                for (source, inc, _) in &heads {
+                    if stored.incarnation(source) == Some(inc.as_str()) {
+                        requested_base =
+                            raised(requested_base, source, inc, stored.position(source));
+                    }
+                }
+            }
+        }
         // Same group replay base as the inbox: an unsettled group
         // copy below the personal cursor still delivers on stream.
-        let requested_base = base.clone();
-        let base = self.group_lowered_base(&session, &base, &scanned);
-        let raw_events =
-            self.collect_unacked(session_id, &session, &scanned, &base, &stored, &specs, true)?;
+        let mut base = self.group_lowered_base(&session, &requested_base, &scanned);
+        if let Some(scan) = scan.as_deref() {
+            for (source, inc, _) in &heads {
+                if let Some((read_inc, seq)) = scan.read_through.get(source) {
+                    if read_inc == inc {
+                        base = raised(base, source, inc, *seq);
+                    }
+                }
+            }
+        }
+        // The resync cursor is built on the requested position: neither
+        // the group lowering nor what this tail has merely read past is
+        // a position a later request could lawfully present.
+        let raw_events = self.collect_unacked(
+            session_id,
+            &session,
+            &scanned,
+            &base,
+            &requested_base,
+            &stored,
+            &specs,
+            &ungated,
+            true,
+            Surface::Stream,
+        )?;
+        // A row one of this session's groups has not settled can still
+        // become deliverable here (an assignment expires or moves), so
+        // the tail never reads past it.
+        if !group_specs.is_empty() && scan.is_some() {
+            let guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+            for ev in &raw_events {
+                if ev.event.class == brain_store::EventClass::PresenceDelta
+                    || ev.event.recipient_agent_id.is_some()
+                {
+                    continue;
+                }
+                let owed = self.group_matches(&session, ev).iter().any(|spec| {
+                    let name = group_spec_name(spec).expect("group");
+                    !guard.as_ref().is_some_and(|reg| reg.is_settled(&name, ev))
+                });
+                if !owed {
+                    continue;
+                }
+                for (source, _, head) in heads.iter_mut() {
+                    if *source == ev.source {
+                        *head = (*head).min(ev.event.seq - 1);
+                    }
+                }
+            }
+        }
         // One logical delivery per matching target (A9): broadcast
         // copy plus one copy per assigned matching group.
         let mut deliveries: Vec<(SourcedEvent, Option<String>, Option<u64>)> = Vec::new();
@@ -4228,12 +5508,12 @@ impl EventSource for AppState {
                 deliveries.push((ev, None, None));
             }
         }
-        let mut events: Vec<SourcedEvent> = Vec::new();
-        for (ev, _, _) in &deliveries {
-            if !events.iter().any(|e| e.event.event_id == ev.event.event_id) {
-                events.push(ev.clone());
-            }
-        }
+        let mut listed: HashSet<&str> = HashSet::new();
+        let events: Vec<SourcedEvent> = deliveries
+            .iter()
+            .filter(|(ev, _, _)| listed.insert(ev.event.event_id.as_str()))
+            .map(|(ev, _, _)| ev.clone())
+            .collect();
 
         // Registration under the retirement guard, like the
         // inbox handoff (F3): no dead incarnation's delivered
@@ -4313,6 +5593,12 @@ impl EventSource for AppState {
                 }
             })
             .collect();
+        if let Some(scan) = scan {
+            scan.started = true;
+            for (source, inc, seq) in heads {
+                scan.read_through.insert(source, (inc, seq));
+            }
+        }
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
             for frame in frames {
@@ -4324,12 +5610,194 @@ impl EventSource for AppState {
         Ok(rx)
     }
 
+    /// Release the delivered entries an ack has settled: acked in the
+    /// same log at or below the session's own `checkpoint` (when a copy
+    /// is owed there), and settled by every group of the session that
+    /// owes it.
+    fn release_settled(&self, session_id: &str, session: &Session, checkpoint: &Cursor) {
+        let grouped = parse_group_specs(&session.subscriptions).is_ok_and(|g| !g.is_empty());
+        let groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        let key = agent_key(session_id, session);
+        self.bus_sessions()
+            .release_delivered(session_id, &key, |ev| {
+                let acked = checkpoint.position(&ev.source) >= ev.event.seq
+                    && checkpoint
+                        .incarnation(&ev.source)
+                        .is_some_and(|inc| Some(inc) == ev.incarnation.as_deref());
+                let group_work = grouped
+                    && ev.event.class != brain_store::EventClass::PresenceDelta
+                    && ev.event.recipient_agent_id.is_none();
+                let matches = if group_work {
+                    self.group_matches(session, ev)
+                } else {
+                    Vec::new()
+                };
+                if matches.is_empty() {
+                    return acked;
+                }
+                let group_settled = matches.iter().all(|spec| {
+                    let name = group_spec_name(spec).expect("group");
+                    groups.as_ref().is_some_and(|reg| reg.is_settled(&name, ev))
+                });
+                group_settled && (acked || !self.broadcast_match(session, ev))
+            });
+    }
+
+    /// Incarnation-bound `mark_sent` for one streamed frame
+    /// (2f7b t1 F2): the mark lands only when `incarnation` is
+    /// the incarnation the session's current delivered entry
+    /// for the id was registered from. A delayed mark carrying
+    /// a retired log's incarnation refuses, and a bare mark
+    /// (`None`, the trait form) refuses for any id whose
+    /// incarnation was superseded — replacement-log events
+    /// need fresh, bound authorization.
+    #[cfg(test)]
+    pub(crate) async fn mark_sent_incarnation(
+        &self,
+        session_id: &str,
+        event_id: &str,
+        incarnation: Option<&str>,
+    ) -> Result<(), BusError> {
+        self.mark_sent_bound(
+            session_id,
+            &[(event_id.to_string(), incarnation.map(str::to_string))],
+        )
+        .await
+    }
+
+    /// Mark a run of written frames, each bound to the incarnation it
+    /// was delivered from, in one registry pass. A frame that cannot be
+    /// marked is returned and does not hold back the others.
+    #[cfg(feature = "grpc")]
+    pub(crate) async fn mark_sent_frames(
+        &self,
+        session_id: &str,
+        frames: &[(String, Option<String>)],
+    ) -> Vec<(String, BusError)> {
+        if self.mark_sent_bound(session_id, frames).await.is_ok() {
+            return Vec::new();
+        }
+        let mut failed = Vec::new();
+        for frame in frames {
+            if let Err(e) = self
+                .mark_sent_bound(session_id, std::slice::from_ref(frame))
+                .await
+            {
+                failed.push((frame.0.clone(), e));
+            }
+        }
+        failed
+    }
+
+    /// Mark every `(event_id, incarnation)` sent, or none of them.
+    async fn mark_sent_bound(
+        &self,
+        session_id: &str,
+        frames: &[(String, Option<String>)],
+    ) -> Result<(), BusError> {
+        // A snapshot, not `session()`: writing a frame is not session
+        // activity (the pump heartbeats at its own pace) and must not
+        // commit a registry row per frame.
+        let session = self.session_snapshot(session_id);
+        let key = agent_key(session_id, &session);
+        let ids: Vec<String> = frames.iter().map(|(id, _)| id.clone()).collect();
+        let delivered = self.bus_sessions().delivered_for(session_id, &key, &ids);
+        #[cfg(test)]
+        run_after_snapshot_pause(session_id).await;
+        let mut marks: Vec<(SourcedEvent, Option<&str>)> = Vec::with_capacity(frames.len());
+        let mut live_sources: Vec<(BrainName, Arc<OpenBrain>)> = Vec::new();
+        for (id, incarnation) in frames {
+            let incarnation = incarnation.as_deref();
+            if let Some((ev, brain)) = delivered.get(id) {
+                marks.push((ev.clone(), incarnation));
+                live_sources.push((brain.name.clone(), brain.clone()));
+            } else if !self
+                .bus_sessions()
+                .sent_from(session_id, &key, id, incarnation)
+            {
+                // An entry an ack released is already evidence. Anything
+                // else was never delivered here: refuse, by name.
+                self.resolve_for_session(
+                    session_id,
+                    &session,
+                    std::slice::from_ref(id),
+                    true,
+                    false,
+                )
+                .await?;
+                return Err(BusError::ForeignEvent(id.clone()));
+            }
+        }
+        let open = self.retirement_read_guard().await;
+        if !Self::handles_still_live(&open, &live_sources) {
+            return Err(BusError::Internal(format!(
+                "stale mark_sent for session {session_id}: a source was retired"
+            )));
+        }
+        let marked = self.bus_sessions().with(session_id, &key, |d| {
+            // The incarnation check lands AT the mark, against
+            // the registry's current entry (2f7b t1 F2).
+            let mut sourced = Vec::with_capacity(marks.len());
+            for (ev, want) in &marks {
+                let id = &ev.event.event_id;
+                match *want {
+                    Some(want) => {
+                        let current = d
+                            .delivered_inc
+                            .get(id)
+                            .map(String::as_str)
+                            .or_else(|| d.sent.incarnation_for(id));
+                        if current != Some(want) {
+                            return Err(BusError::Internal(format!(
+                                "stale mark_sent for session {session_id}: event {id} \
+                                 was not delivered from the marked incarnation"
+                            )));
+                        }
+                    }
+                    None if d.superseded.contains(id) => {
+                        return Err(BusError::Internal(format!(
+                            "stale mark_sent for session {session_id}: event {id} \
+                             incarnation superseded, fresh authorization required"
+                        )));
+                    }
+                    None => {}
+                }
+                sourced.push(ev.clone());
+            }
+            d.sent
+                .mark_sent_events(&sourced)
+                .map_err(|e| BusError::Internal(e.to_string()))
+        });
+        drop(open);
+        marked
+    }
+}
+
+#[allow(clippy::double_must_use)] // async_trait boxes futures (cf. grpc.rs pb)
+#[async_trait::async_trait]
+impl EventSource for AppState {
+    /// Finite replay from `cursor` over `prefixes` (source- or
+    /// tag-matched, E2 merge order), then the channel closes: live
+    /// tail/wake is the T3b pump's concern (item 30), out of E5.
+    /// Delivered events are registered (queued evidence only —
+    /// never sent) so a later `mark_sent`/`ack` classifies exactly.
+    async fn subscribe(
+        &self,
+        session_id: &str,
+        prefixes: &[String],
+        cursor: Option<&OpaqueCursor>,
+    ) -> Result<BusEventReceiver, BusError> {
+        self.subscribe_scan(session_id, prefixes, cursor, None)
+            .await
+    }
+
     async fn mark_sent(&self, session_id: &str, event_ids: &[String]) -> Result<(), BusError> {
         // Bare (id-only) form: incarnation-superseded ids refuse
         // in `mark_sent_bound` (2f7b t1 F2); the stream pump
         // uses the incarnation-bound inherent form.
-        self.mark_sent_bound(session_id, event_ids, &HashMap::new())
-            .await
+        let frames: Vec<(String, Option<String>)> =
+            event_ids.iter().map(|id| (id.clone(), None)).collect();
+        self.mark_sent_bound(session_id, &frames).await
     }
 
     async fn ack(&self, session_id: &str, event_ids: &[String]) -> Result<OpaqueCursor, BusError> {
@@ -4815,6 +6283,7 @@ impl AppState {
         }
         let mut skip = brain_store::SkipSlots::new();
         for (source, (upto, brain, local)) in highest {
+            // What no pull has named is not crossable.
             let owed = self.owed_events(
                 session_id,
                 &session,
@@ -4822,6 +6291,7 @@ impl AppState {
                 brain,
                 session.covers(local),
                 true,
+                Surface::Pull,
             );
             // Presence deltas are never ack-owed: always crossable.
             let eligible = |e: &SourcedEvent| {
@@ -4999,6 +6469,7 @@ impl AppState {
                 tracing::error!(session = %session_id, source = %source, error = %e, "failed to confirm settlement journal after published ack");
             }
         }
+        self.release_settled(session_id, &session, validated.next_cursor());
         Ok(OpaqueCursor(validated.next_cursor().encode()))
     }
 }
@@ -5451,8 +6922,6 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::{BTreeMap, HashMap, HashSet};
-    use std::sync::Mutex;
 
     fn ev(id: &str, class: EventClass, tag: &str) -> BusEvent {
         BusEvent {
@@ -5468,358 +6937,6 @@ mod tests {
             preview: EventPreview::new(&format!("body of {id}")),
             follow_ref: format!("space:events:{id}"),
             at: "2026-11-27T00:00:00Z".into(),
-        }
-    }
-
-    fn sev(id: &str, brain: &str) -> BusEvent {
-        BusEvent {
-            incarnation: None,
-            delivery_id: None,
-            settlement_target: None,
-            generation: None,
-            sender_agent_id: None,
-            wake_eligible: false,
-            event_id: id.into(),
-            class: EventClass::Chat,
-            tag: brain.into(),
-            preview: EventPreview::new(&format!("body of {id}")),
-            follow_ref: format!("{brain}:events:{id}"),
-            at: "2026-11-27T00:00:00Z".into(),
-        }
-    }
-
-    // ── N1 tests ──────────────────────────────────────────────────
-    fn n1_identity(
-        target: brain_store::SettlementTarget,
-        generation: Option<u64>,
-    ) -> brain_store::DeliveryIdentity {
-        brain_store::DeliveryIdentity {
-            target,
-            source: BrainName::parse("alice/host1/space").unwrap(),
-            incarnation: "inc1".into(),
-            event_id: "E1".into(),
-            seq: 1,
-            generation,
-        }
-    }
-
-    #[test]
-    fn n1_targeted_ack_legacy_compat_ambiguous_and_stale() {
-        let b = n1_identity(
-            brain_store::SettlementTarget::Broadcast {
-                owner: "sess1".into(),
-            },
-            None,
-        );
-        let g = n1_identity(
-            brain_store::SettlementTarget::Group { name: "g".into() },
-            Some(3),
-        );
-        // Legacy ack, ordinary single-target session: valid.
-        assert!(TargetedAck::legacy(vec!["E1".into()])
-            .resolve(std::slice::from_ref(&b))
-            .is_ok());
-        // Legacy ack over broadcast+group overlap: ambiguous (A9).
-        assert!(matches!(
-            TargetedAck::legacy(vec!["E1".into()]).resolve(&[b.clone(), g.clone()]),
-            Err(BusError::AmbiguousAck(_))
-        ));
-        // Legacy ack over only a generation delivery: refused (A12).
-        assert!(TargetedAck::legacy(vec!["E1".into()])
-            .resolve(std::slice::from_ref(&g))
-            .is_err());
-        // Target-aware ack with the current generation resolves.
-        let ok = TargetedAck {
-            event_ids: vec!["E1".into()],
-            target: Some("group:g".into()),
-            generation: Some(3),
-        };
-        assert_eq!(ok.resolve(&[b, g.clone()]).unwrap().generation, Some(3));
-        // Target-aware ack with a stale generation refuses loudly.
-        let stale = TargetedAck {
-            event_ids: vec!["E1".into()],
-            target: Some("group:g".into()),
-            generation: Some(2),
-        };
-        assert!(matches!(
-            stale.resolve(std::slice::from_ref(&g)),
-            Err(BusError::StaleGeneration(_))
-        ));
-    }
-
-    #[test]
-    fn n1_preview_and_digest_never_ack() {
-        // Building a preview/digest is presentation only: no ack
-        // shape is constructed and no cursor type is touched.
-        let e = ev("E1", EventClass::Blocker, "space");
-        let preview = EventPreview::new("secret body");
-        assert_eq!(preview.text(), "secret body");
-        let digest =
-            BusDigest::new(vec![(EventClass::Blocker, 1)], vec!["E1".into()], false).unwrap();
-        assert_eq!(digest.oldest_unacked_event_ids(), ["E1"]);
-        let _ = e;
-    }
-
-    /// An event's source is the brain of its own row pointer
-    /// (`<brain>:events:<id>`; brain names never contain `:`).
-    fn source_of(event: &BusEvent) -> String {
-        event
-            .follow_ref
-            .split(':')
-            .next()
-            .unwrap_or_default()
-            .to_string()
-    }
-
-    #[derive(Default)]
-    struct FakeSession {
-        /// Deliverable events in seeded order (per-source ordered).
-        events: Vec<BusEvent>,
-        /// Source brain -> count acked within that source.
-        acked: BTreeMap<String, usize>,
-        /// Ids the pump reported actually sent (`mark_sent`).
-        sent: HashSet<String>,
-        /// Ids explicitly read (`read`); never moves the cursor.
-        read: HashSet<String>,
-    }
-
-    /// In-memory EventSource: finite per-session delivery in order.
-    /// Cursor = JSON `{"v":1,"pos":{<brain>:<acked count>}}`
-    /// mirroring E2's frozen v1 shape — a TEST format only (epic 8
-    /// owns the real one).
-    #[derive(Default)]
-    struct FakeSource {
-        inner: Mutex<HashMap<String, FakeSession>>,
-    }
-
-    fn encode_cursor(acked: &BTreeMap<String, usize>) -> OpaqueCursor {
-        OpaqueCursor(
-            serde_json::json!({ "v": 1, "pos": acked })
-                .to_string()
-                .into_bytes(),
-        )
-    }
-
-    /// Fallible: `None` (absent) is the fresh empty position, but
-    /// present bytes either decode whole as a v1 cursor or refuse
-    /// whole with the reason — no partial positions survive.
-    fn decode_cursor(cursor: Option<&OpaqueCursor>) -> Result<BTreeMap<String, usize>, String> {
-        let Some(c) = cursor else {
-            return Ok(BTreeMap::new());
-        };
-        let v: serde_json::Value = serde_json::from_slice(&c.0)
-            .map_err(|e| format!("malformed cursor (not valid JSON): {e}"))?;
-        let obj = v
-            .as_object()
-            .ok_or_else(|| "malformed cursor (not a JSON object)".to_string())?;
-        if obj.keys().any(|k| k != "v" && k != "pos") {
-            return Err("malformed cursor (unexpected fields)".into());
-        }
-        match obj.get("v") {
-            Some(v) if v.as_u64() == Some(1) => {}
-            Some(other) => return Err(format!("unsupported cursor version: {other}")),
-            None => return Err("malformed cursor (missing version)".into()),
-        }
-        let map = obj
-            .get("pos")
-            .and_then(|p| p.as_object())
-            .ok_or_else(|| "malformed cursor (pos is not an object)".to_string())?;
-        let mut pos = BTreeMap::new();
-        for (brain, n) in map {
-            if brain.is_empty() {
-                return Err("malformed cursor (empty source name)".into());
-            }
-            let n = n.as_u64().ok_or_else(|| {
-                format!("malformed cursor (position for {brain:?} is not a non-negative integer)")
-            })?;
-            let n = usize::try_from(n)
-                .map_err(|_| format!("malformed cursor (position for {brain:?} out of range)"))?;
-            pos.insert(brain.clone(), n);
-        }
-        Ok(pos)
-    }
-
-    impl FakeSource {
-        fn seed(&self, session: &str, events: Vec<BusEvent>) {
-            self.inner.lock().unwrap().insert(
-                session.into(),
-                FakeSession {
-                    events,
-                    ..Default::default()
-                },
-            );
-        }
-        fn cursor_of(&self, session: &str) -> OpaqueCursor {
-            encode_cursor(&self.inner.lock().unwrap()[session].acked)
-        }
-        fn read_ids(&self, session: &str) -> Vec<String> {
-            let g = self.inner.lock().unwrap();
-            let mut ids: Vec<String> = g[session].read.iter().cloned().collect();
-            ids.sort();
-            ids
-        }
-        /// Unknown anywhere refuses as unknown; known-but-another-
-        /// session's refuses as foreign.
-        fn classify(
-            sessions: &HashMap<String, FakeSession>,
-            session_id: &str,
-            id: &str,
-        ) -> Result<(), BusError> {
-            let known = sessions
-                .values()
-                .any(|s| s.events.iter().any(|e| e.event_id == id));
-            if !known {
-                return Err(BusError::UnknownEvent(id.into()));
-            }
-            let own = sessions[session_id].events.iter().any(|e| e.event_id == id);
-            if !own {
-                return Err(BusError::ForeignEvent(id.into()));
-            }
-            Ok(())
-        }
-    }
-
-    #[allow(clippy::double_must_use)] // async_trait boxes futures (cf. grpc.rs pb)
-    #[async_trait::async_trait]
-    impl EventSource for FakeSource {
-        async fn subscribe(
-            &self,
-            session_id: &str,
-            _prefixes: &[String],
-            cursor: Option<&OpaqueCursor>,
-        ) -> Result<BusEventReceiver, BusError> {
-            // Replay = every event at/after its OWN source's
-            // position. Subscribing marks nothing sent: the pump
-            // still has to write each frame and say so. A present
-            // but unusable cursor refuses whole as a resync from
-            // the session's current checkpoint (which does not
-            // move); only `None` means fresh-from-zero.
-            let events: Vec<BusEvent> = {
-                let g = self.inner.lock().unwrap();
-                let sess = g
-                    .get(session_id)
-                    .ok_or_else(|| BusError::Internal("unknown session".into()))?;
-                let pos = decode_cursor(cursor).map_err(|reason| BusError::ResyncRequired {
-                    reason,
-                    cursor: encode_cursor(&sess.acked),
-                })?;
-                // A well-formed cursor ahead of this session's
-                // acknowledged checkpoint claims delivery that
-                // never happened; honoring it would silently skip
-                // unacked events. Refuse the whole cursor (older
-                // checkpoints still replay as redelivery).
-                if let Some((src, n)) = pos
-                    .iter()
-                    .find(|(src, n)| **n > sess.acked.get(*src).copied().unwrap_or(0))
-                {
-                    return Err(BusError::ResyncRequired {
-                        reason: format!(
-                            "cursor position {n} for {src:?} is ahead of session checkpoint {}",
-                            sess.acked.get(src).copied().unwrap_or(0)
-                        ),
-                        cursor: encode_cursor(&sess.acked),
-                    });
-                }
-                let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-                let mut out = Vec::new();
-                for e in &sess.events {
-                    let src = source_of(e);
-                    let idx = seen.entry(src.clone()).or_insert(0);
-                    let at = *idx;
-                    *idx += 1;
-                    if at >= pos.get(&src).copied().unwrap_or(0) {
-                        out.push(e.clone());
-                    }
-                }
-                out
-            };
-            let (tx, rx) = mpsc::channel(events.len().max(1));
-            for e in events {
-                let _ = tx.send(Ok(DeliveredBusEvent::from(e))).await;
-            }
-            Ok(rx)
-        }
-
-        async fn mark_sent(&self, session_id: &str, event_ids: &[String]) -> Result<(), BusError> {
-            let mut g = self.inner.lock().unwrap();
-            if !g.contains_key(session_id) {
-                return Err(BusError::Internal("unknown session".into()));
-            }
-            for id in event_ids {
-                FakeSource::classify(&g, session_id, id)?;
-            }
-            let sess = g.get_mut(session_id).unwrap();
-            for id in event_ids {
-                sess.sent.insert(id.clone());
-            }
-            Ok(())
-        }
-
-        async fn ack(
-            &self,
-            session_id: &str,
-            event_ids: &[String],
-        ) -> Result<OpaqueCursor, BusError> {
-            let mut g = self.inner.lock().unwrap();
-            if !g.contains_key(session_id) {
-                return Err(BusError::Internal("unknown session".into()));
-            }
-            // Validate the WHOLE batch against tentative per-source
-            // positions; commit only if every id passes, so a
-            // refused ack (gap/duplicate after a valid prefix,
-            // unknown/foreign/unsent id) moves nothing.
-            let mut tentative = g[session_id].acked.clone();
-            for id in event_ids {
-                FakeSource::classify(&g, session_id, id)?;
-                let sess = &g[session_id];
-                if !sess.sent.contains(id) {
-                    return Err(BusError::UnsentEvent(id.clone()));
-                }
-                let event = sess
-                    .events
-                    .iter()
-                    .find(|e| &e.event_id == id)
-                    .expect("classify proved the event is this session's");
-                let src = source_of(event);
-                let next = tentative.get(&src).copied().unwrap_or(0);
-                let expected = sess.events.iter().filter(|e| source_of(e) == src).nth(next);
-                match expected {
-                    Some(e) if &e.event_id == id => {
-                        *tentative.entry(src).or_insert(0) += 1;
-                    }
-                    _ => return Err(BusError::NonContiguousAck(id.clone())),
-                }
-            }
-            let sess = g.get_mut(session_id).unwrap();
-            sess.acked = tentative;
-            Ok(encode_cursor(&sess.acked))
-        }
-
-        async fn read(
-            &self,
-            session_id: &str,
-            event_ids: &[String],
-        ) -> Result<Vec<BusEvent>, BusError> {
-            let mut g = self.inner.lock().unwrap();
-            if !g.contains_key(session_id) {
-                return Err(BusError::Internal("unknown session".into()));
-            }
-            for id in event_ids {
-                FakeSource::classify(&g, session_id, id)?;
-            }
-            let sess = g.get_mut(session_id).unwrap();
-            let mut out = Vec::new();
-            for id in event_ids {
-                sess.read.insert(id.clone());
-                out.push(
-                    sess.events
-                        .iter()
-                        .find(|e| &e.event_id == id)
-                        .expect("classify proved the event is this session's")
-                        .clone(),
-                );
-            }
-            Ok(out)
         }
     }
 
@@ -5947,183 +7064,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn fake_source_subscribe_ack_advances_cursor() {
-        let src = FakeSource::default();
-        src.seed(
-            "s1",
-            vec![
-                ev("e1", EventClass::Chat, "bus/"),
-                ev("e2", EventClass::Blocker, "bus/"),
-            ],
-        );
-        let mut rx = src.subscribe("s1", &["bus/".into()], None).await.unwrap();
-        let first = rx.recv().await.unwrap().unwrap();
-        let second = rx.recv().await.unwrap().unwrap();
-        assert_eq!(first.event_id, "e1");
-        assert_eq!(second.event_id, "e2");
-        assert!(rx.recv().await.is_none(), "finite fake stream ends");
-        // The pump wrote both frames to the stream: only now may
-        // the agent's ack name them.
-        src.mark_sent("s1", &["e1".into(), "e2".into()])
-            .await
-            .unwrap();
-
-        let before = src.cursor_of("s1");
-        let after = src.ack("s1", &["e1".into(), "e2".into()]).await.unwrap();
-        assert_ne!(before, after, "ack advances the cursor");
-        // Re-subscribing from the new cursor redelivers nothing.
-        let mut rx2 = src
-            .subscribe("s1", &["bus/".into()], Some(&after))
-            .await
-            .unwrap();
-        assert!(rx2.recv().await.is_none());
-        // …while the pre-ack cursor still replays both (redelivery
-        // of unacked events is correct).
-        let mut rx3 = src
-            .subscribe("s1", &["bus/".into()], Some(&before))
-            .await
-            .unwrap();
-        assert_eq!(rx3.recv().await.unwrap().unwrap().event_id, "e1");
-    }
-
-    #[tokio::test]
-    async fn ack_of_unknown_or_foreign_ids_refuses_and_holds_cursor() {
-        let src = FakeSource::default();
-        src.seed("s1", vec![ev("e1", EventClass::Chat, "bus/")]);
-        src.seed("s2", vec![ev("x1", EventClass::Chat, "bus/")]);
-        let before = src.cursor_of("s1");
-        assert_eq!(
-            src.ack("s1", &["nope".into()]).await,
-            Err(BusError::UnknownEvent("nope".into()))
-        );
-        assert_eq!(
-            src.ack("s1", &["x1".into()]).await,
-            Err(BusError::ForeignEvent("x1".into())),
-            "another session's event is foreign, not ackable"
-        );
-        assert_eq!(src.cursor_of("s1"), before, "refused ack moves nothing");
-    }
-
-    #[tokio::test]
-    async fn read_marks_without_advancing_the_cursor() {
-        let src = FakeSource::default();
-        src.seed("s1", vec![ev("b1", EventClass::Blocker, "bus/")]);
-        assert!(src.read_ids("s1").is_empty(), "nothing read yet");
-        let before = src.cursor_of("s1");
-        let got = src.read("s1", &["b1".into()]).await.unwrap();
-        assert_eq!(got[0].class, EventClass::Blocker);
-        assert_eq!(src.read_ids("s1"), ["b1"], "read state is recorded");
-        assert_eq!(src.cursor_of("s1"), before, "read never acks");
-        // And the event still replays (unacked) on re-subscribe.
-        let mut rx = src.subscribe("s1", &[], Some(&before)).await.unwrap();
-        assert_eq!(rx.recv().await.unwrap().unwrap().event_id, "b1");
-    }
-
-    // Review codex-20261127-100653-af71 finding 1: a batch with a
-    // valid prefix then a gap/duplicate must advance NOTHING — the
-    // batch validates against tentative positions and commits
-    // only whole.
-    #[tokio::test]
-    async fn rejected_ack_after_valid_prefix_advances_nothing() {
-        let src = FakeSource::default();
-        src.seed(
-            "s1",
-            vec![
-                ev("e1", EventClass::Chat, "bus/"),
-                ev("e2", EventClass::Chat, "bus/"),
-                ev("e3", EventClass::Chat, "bus/"),
-            ],
-        );
-        let mut rx = src.subscribe("s1", &[], None).await.unwrap();
-        while rx.recv().await.is_some() {}
-        src.mark_sent("s1", &["e1".into(), "e2".into(), "e3".into()])
-            .await
-            .unwrap();
-        let before = src.cursor_of("s1");
-        assert_eq!(
-            src.ack("s1", &["e1".into(), "e3".into()]).await,
-            Err(BusError::NonContiguousAck("e3".into()))
-        );
-        assert_eq!(src.cursor_of("s1"), before, "gap after prefix: no advance");
-        assert_eq!(
-            src.ack("s1", &["e1".into(), "e1".into()]).await,
-            Err(BusError::NonContiguousAck("e1".into()))
-        );
-        assert_eq!(src.cursor_of("s1"), before, "duplicate: no advance");
-        // Replay from the untouched cursor still yields everything.
-        let mut rx2 = src.subscribe("s1", &[], Some(&before)).await.unwrap();
-        assert_eq!(rx2.recv().await.unwrap().unwrap().event_id, "e1");
-        assert_eq!(rx2.recv().await.unwrap().unwrap().event_id, "e2");
-        assert_eq!(rx2.recv().await.unwrap().unwrap().event_id, "e3");
-    }
-
-    // Finding 1: progress is PER-SOURCE — source B acks while
-    // source A has earlier unacked events, and neither source's
-    // position ever leaks into the other.
-    #[tokio::test]
-    async fn ack_is_per_source_independent() {
-        let src = FakeSource::default();
-        src.seed(
-            "s1",
-            vec![sev("a1", "alpha"), sev("b1", "beta"), sev("a2", "alpha")],
-        );
-        let mut rx = src.subscribe("s1", &[], None).await.unwrap();
-        while rx.recv().await.is_some() {}
-        src.mark_sent("s1", &["a1".into(), "b1".into(), "a2".into()])
-            .await
-            .unwrap();
-        // beta advances while alpha is fully unacked…
-        let after_b = src.ack("s1", &["b1".into()]).await.unwrap();
-        // …and replay from there yields only alpha's events.
-        let mut rx2 = src.subscribe("s1", &[], Some(&after_b)).await.unwrap();
-        assert_eq!(rx2.recv().await.unwrap().unwrap().event_id, "a1");
-        assert_eq!(rx2.recv().await.unwrap().unwrap().event_id, "a2");
-        assert!(rx2.recv().await.is_none());
-        // Within alpha, contiguity still binds.
-        assert_eq!(
-            src.ack("s1", &["a2".into()]).await,
-            Err(BusError::NonContiguousAck("a2".into()))
-        );
-        assert_eq!(src.cursor_of("s1"), after_b);
-        let done = src.ack("s1", &["a1".into(), "a2".into()]).await.unwrap();
-        let mut rx3 = src.subscribe("s1", &[], Some(&done)).await.unwrap();
-        assert!(rx3.recv().await.is_none());
-    }
-
-    // Finding 3: a seeded-but-never-sent id cannot ack — not
-    // before subscribe, and not after subscribe queued it either
-    // (queued/coalesced/discarded is not sent). Only the pump's
-    // mark_sent makes an id ackable, and a refused ack leaves
-    // replay bit-identical.
-    #[tokio::test]
-    async fn seeded_but_unsent_id_cannot_ack() {
-        let src = FakeSource::default();
-        src.seed("s1", vec![ev("e1", EventClass::Chat, "bus/")]);
-        let before = src.cursor_of("s1");
-        assert_eq!(
-            src.ack("s1", &["e1".into()]).await,
-            Err(BusError::UnsentEvent("e1".into())),
-            "never even subscribed: unsent"
-        );
-        // The pump takes e1 off the queue but coalesces/discards
-        // it instead of writing the frame: still unmarked.
-        let mut rx = src.subscribe("s1", &[], None).await.unwrap();
-        assert_eq!(rx.recv().await.unwrap().unwrap().event_id, "e1");
-        assert_eq!(
-            src.ack("s1", &["e1".into()]).await,
-            Err(BusError::UnsentEvent("e1".into())),
-            "queued then discarded unsent: still refuses"
-        );
-        assert_eq!(src.cursor_of("s1"), before, "cursor unmoved throughout");
-        // Replay is unchanged: e1 redelivers, and once the pump
-        // actually sends it, the same ack succeeds.
-        let mut rx2 = src.subscribe("s1", &[], Some(&before)).await.unwrap();
-        assert_eq!(rx2.recv().await.unwrap().unwrap().event_id, "e1");
-        src.mark_sent("s1", &["e1".into()]).await.unwrap();
-        src.ack("s1", &["e1".into()]).await.unwrap();
-    }
-
     // Turn-2 finding 3: a digest listing the same id twice (or an
     // empty id) must not claim completeness against its counts.
     #[test]
@@ -6152,6 +7092,7 @@ mod tests {
             counts: Vec::new(),
             items: Vec::new(),
             truncated: false,
+            notices: Vec::new(),
         };
         assert_eq!(render_envelope_digest(&empty), "");
         assert_eq!(render_stream_digest(&[], &[], &[], &[], 0), "");
@@ -6173,6 +7114,7 @@ mod tests {
                 generation: None,
             }],
             truncated: false,
+            notices: Vec::new(),
         };
         let from_inbox = render_envelope_digest(&inbox);
         let from_stream = render_stream_digest(
@@ -6277,6 +7219,7 @@ mod tests {
             ],
             items,
             truncated: true,
+            notices: Vec::new(),
         }
     }
 
@@ -6442,7 +7385,7 @@ mod tests {
             scripts.iter().map(|(s, p)| est(&run_hook(s, p))).sum()
         };
         let claude_s1 = "claude-code/hooks/scripts/braind-session-start.sh";
-        let claude_bus_cost = |payload: &str| -> usize {
+        let claude_cost = |payload: &str| -> usize {
             let out = crate::hook::claude::session_start(payload.as_bytes())
                 .expect("claude session_start emitted no JSON");
             let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -6476,14 +7419,11 @@ mod tests {
                     ("agy/hooks/scripts/braind-bus-pointer.sh", agy),
                 ]),
             ),
-            (
-                "claude startup",
-                cost(&[(claude_s1, startup)]) + claude_bus_cost(startup),
-            ),
-            (
-                "claude compact",
-                cost(&[(claude_s1, compact)]) + claude_bus_cost(compact),
-            ),
+            ("claude startup", claude_cost(startup)),
+            ("claude compact", claude_cost(compact)),
+            // Without the plugin, the script is the only Claude hook.
+            ("claude script startup", cost(&[(claude_s1, startup)])),
+            ("claude script compact", cost(&[(claude_s1, compact)])),
         ]
     }
 
@@ -6511,6 +7451,7 @@ mod tests {
             counts: vec![(EventClass::OwnerQuestion, 1)],
             items: vec![p1_item("q1", EventClass::OwnerQuestion, "owner, decide?")],
             truncated: false,
+            notices: Vec::new(),
         });
         let heavy = render_envelope_digest(&p1_digest());
         // Item 71: the legacy HTTP envelope's archive-resync notice
@@ -6548,6 +7489,7 @@ mod tests {
             counts: vec![(EventClass::Chat, 10)],
             items,
             truncated: false,
+            notices: Vec::new(),
         }
     }
 
@@ -6627,6 +7569,7 @@ mod tests {
             counts: vec![(EventClass::OwnerQuestion, 1)],
             items: vec![p1_item("q1", EventClass::OwnerQuestion, "owner, decide?")],
             truncated: false,
+            notices: Vec::new(),
         })
     }
 
@@ -6727,6 +7670,7 @@ mod tests {
             floor_seq: 11,
             resume_seq: 11,
             eligible_archived: 10,
+            eligible_seqs: (1..=10).collect(),
             followable_ids: (0..10)
                 .map(|i| format!("01M8ZV9YBREAW194XVN9K{i:05}"))
                 .collect(),
@@ -6763,6 +7707,98 @@ mod tests {
         );
     }
 
+    /// A digest row whose ids, tag and ref have production widths.
+    fn wide_item(n: u32, class: EventClass, body: &str) -> InboxItem {
+        let id = format!("01M8ZV9YBREAW194XVN9K{n:05}");
+        let mut item = p1_item(&id, class, body);
+        item.tag = "plan/braind-hooks".into();
+        item.follow_ref = format!("plan/braind-hooks:events:{id}");
+        item
+    }
+
+    // A higher-priority line that does not fit whole is shortened,
+    // never skipped in favour of a smaller, lower-priority one.
+    #[test]
+    fn a_long_blocker_is_shortened_rather_than_displaced_by_chat() {
+        let blocker = wide_item(1, EventClass::Blocker, &"b".repeat(250));
+        let mut items = vec![blocker.clone()];
+        for n in 2..6 {
+            items.push(wide_item(n, EventClass::Chat, "ok"));
+        }
+        let digest = InboxDigest {
+            counts: vec![(EventClass::Chat, 4), (EventClass::Blocker, 1)],
+            items,
+            truncated: false,
+            notices: Vec::new(),
+        };
+        let named = format!("event_id={}", blocker.event_id);
+        for budget in ENVELOPE_MIN_TOKENS..=ENVELOPE_TOKEN_BUDGET {
+            let clamped = clamp_digest_for_envelope(&digest, SEAM_MAX_ITEMS, budget);
+            assert!(
+                clamped.items().first().map(|i| &i.event_id) == Some(&blocker.event_id)
+                    || clamped.items().is_empty(),
+                "budget {budget}: {:?}",
+                clamped.items()
+            );
+            assert_eq!(
+                clamp_digest_for_envelope(&clamped, SEAM_MAX_ITEMS, budget),
+                clamped,
+                "budget {budget}: the clamp is idempotent"
+            );
+        }
+        let envelope = render_envelope_digest(&digest);
+        assert!(envelope.contains(&named), "{envelope}");
+
+        // The same rule when notices share the budget, on both the
+        // stream render and the shim's recomposition of a rendered
+        // terminal digest.
+        let events: Vec<BusEvent> = digest
+            .items()
+            .iter()
+            .map(|i| {
+                let mut e = ev(&i.event_id, i.class, &i.tag);
+                e.follow_ref = i.follow_ref.clone();
+                e.preview = i.preview.clone();
+                e
+            })
+            .collect();
+        let resync = ["archive resync: 3 archived events; in plan/braind-hooks".to_string()];
+        let errors = ["ack refused: gap below the acked event in plan/braind-hooks".to_string()];
+        let stream = render_stream_digest(&events, &[gap20()], &resync, &errors, 7);
+        let terminal = render_digest_lines(
+            digest.counts(),
+            &digest
+                .items()
+                .iter()
+                .map(|i| digest_event_line(i.class, &i.tag, &i.event_id, &i.follow_ref, &i.preview))
+                .collect::<Vec<_>>(),
+            false,
+        );
+        let composed = compose_terminal_digest(&terminal, &[gap20()], &resync, &errors, 7);
+        for out in [stream, composed] {
+            assert!(out.contains(&named), "{out}");
+            assert!(
+                brain_core::chunk::est_tokens(&out) <= ENVELOPE_TOKEN_BUDGET,
+                "{out}"
+            );
+        }
+    }
+
+    // A pointer line never shows part of an id: a long reason is cut
+    // between words.
+    #[test]
+    fn resync_pointer_never_cuts_an_id() {
+        let id = "tester/testhost/room:events:01M8ZV9YBREAW194XVN9K00000";
+        for lead in 0..120 {
+            let reason = format!("{}{id} is no longer replayable", "x ".repeat(lead / 2));
+            let line = render_resync_envelope(&reason);
+            assert!(
+                line.contains(id) || !line.contains("tester/"),
+                "lead {lead}: {line}"
+            );
+        }
+    }
+
     // Item 71 (9026 F8/F10): tier selection prefers the tier that keeps
     // the higher-priority CLASSES, then the count. A 145-char blocker, a
     // 3-char chat and a 20-event coalescing gap: the long notice form
@@ -6793,116 +7829,361 @@ mod tests {
         );
     }
 
-    // Turn-2 finding 1: an ABSENT cursor replays from the start,
-    // but a present-but-unusable cursor (invalid JSON, unsupported
-    // version, malformed/mixed position map) must refuse with a
-    // resync — never a silent empty/partial replay — and the
-    // session checkpoint must not move.
+    // ── ack laws, against the daemon's own EventSource ──────────────
+
+    const LAW: &str = "sess-law";
+
+    /// `team/alpha` and `team/beta`, and one session subscribed to
+    /// `subs`.
+    async fn law_state(
+        home: &std::path::Path,
+        subs: &[&str],
+    ) -> std::sync::Arc<crate::state::AppState> {
+        let st = open_state(home);
+        for name in ["team/alpha", "team/beta"] {
+            st.create_brain(&BrainName::parse(name).unwrap(), "a")
+                .await
+                .unwrap();
+        }
+        b149_subscribe(&st, LAW, subs);
+        st
+    }
+
+    /// The ids one finite subscription delivers from `cursor`.
+    async fn replay(
+        st: &crate::state::AppState,
+        cursor: Option<&OpaqueCursor>,
+    ) -> Result<Vec<String>, BusError> {
+        let subs = st.session_snapshot(LAW).subscriptions;
+        let mut rx = EventSource::subscribe(st, LAW, &subs, cursor).await?;
+        let mut ids = Vec::new();
+        while let Some(frame) = rx.recv().await {
+            ids.push(frame?.event_id.clone());
+        }
+        Ok(ids)
+    }
+
+    /// Deliver everything unacked and report it all written.
+    async fn deliver_and_send(st: &crate::state::AppState) -> Vec<String> {
+        let ids = replay(st, None).await.unwrap();
+        EventSource::mark_sent(st, LAW, &ids).await.unwrap();
+        ids
+    }
+
+    fn checkpoint(st: &crate::state::AppState) -> Option<Vec<u8>> {
+        st.session_snapshot(LAW).cursor_blob
+    }
+
+    /// A cursor that has delivered nothing.
+    fn start() -> OpaqueCursor {
+        OpaqueCursor(brain_store::Cursor::new().encode())
+    }
+
+    /// What is still unacked: a replay from the stored checkpoint.
+    async fn unacked(st: &crate::state::AppState) -> Vec<String> {
+        let held = checkpoint(st).map_or_else(start, OpaqueCursor);
+        replay(st, Some(&held)).await.unwrap()
+    }
+
     #[tokio::test]
-    async fn fake_source_resyncs_on_malformed_cursor_and_holds_checkpoint() {
-        let src = FakeSource::default();
-        src.seed(
-            "s1",
-            vec![
-                ev("e1", EventClass::Chat, "bus/"),
-                ev("e2", EventClass::Chat, "bus/"),
-            ],
+    async fn subscribe_ack_advances_cursor() {
+        let home = tempfile::tempdir().unwrap();
+        let st = law_state(home.path(), &["team/"]).await;
+        let e1 = b149_append(&st, "team/alpha", 1, vec![]).await;
+        let e2 = b149_append(&st, "team/alpha", 2, vec![]).await;
+        let ids = deliver_and_send(&st).await;
+        assert_eq!(ids, [e1.clone(), e2.clone()]);
+
+        let before = checkpoint(&st);
+        let after = b149_ack(&st, LAW, &ids).await.unwrap();
+        assert_ne!(before.as_ref(), Some(&after.0), "ack advances the cursor");
+        assert_eq!(checkpoint(&st), Some(after.0.clone()));
+        // Re-subscribing from the new cursor redelivers nothing…
+        assert!(replay(&st, Some(&after)).await.unwrap().is_empty());
+        // …while an older cursor still replays both.
+        assert_eq!(replay(&st, Some(&start())).await.unwrap(), [e1, e2]);
+    }
+
+    #[tokio::test]
+    async fn ack_of_unknown_or_foreign_ids_refuses_and_holds_cursor() {
+        let home = tempfile::tempdir().unwrap();
+        let st = law_state(home.path(), &["team/alpha"]).await;
+        b149_append(&st, "team/alpha", 1, vec![]).await;
+        let other = b149_append(&st, "team/beta", 2, vec![]).await;
+        deliver_and_send(&st).await;
+        let before = checkpoint(&st);
+        let nope = b149_id(9999);
+        assert_eq!(
+            b149_ack(&st, LAW, std::slice::from_ref(&nope)).await,
+            Err(BusError::UnknownEvent(nope))
         );
-        // Establish a non-trivial checkpoint: e1 acked, e2 unacked.
-        let mut rx = src.subscribe("s1", &[], None).await.unwrap();
-        while rx.recv().await.is_some() {}
-        src.mark_sent("s1", &["e1".into()]).await.unwrap();
-        let checkpoint = src.ack("s1", &["e1".into()]).await.unwrap();
-        assert_eq!(src.cursor_of("s1"), checkpoint);
+        assert_eq!(
+            b149_ack(&st, LAW, std::slice::from_ref(&other)).await,
+            Err(BusError::ForeignEvent(other)),
+            "an event outside the subscription is foreign, not ackable"
+        );
+        assert_eq!(checkpoint(&st), before, "refused ack moves nothing");
+    }
 
-        // Absent is not invalid: None still subscribes (from zero).
-        let mut rx = src.subscribe("s1", &[], None).await.unwrap();
-        assert_eq!(rx.recv().await.unwrap().unwrap().event_id, "e1");
+    #[tokio::test]
+    async fn read_marks_without_advancing_the_cursor() {
+        let home = tempfile::tempdir().unwrap();
+        let st = law_state(home.path(), &["team/"]).await;
+        let e1 = b149_append(&st, "team/alpha", 1, vec![]).await;
+        assert_eq!(deliver_and_send(&st).await, [e1.clone()]);
+        let unread = st.inbox_page(LAW, 10).await.unwrap();
+        assert_eq!(unread[0].state, InboxState::Unread);
+        let before = checkpoint(&st);
+        let got = EventSource::read(&*st, LAW, std::slice::from_ref(&e1))
+            .await
+            .unwrap();
+        assert_eq!(got[0].event_id, e1);
+        let read = st.inbox_page(LAW, 10).await.unwrap();
+        assert_eq!(read[0].state, InboxState::Read, "read state is recorded");
+        assert_eq!(checkpoint(&st), before, "read never acks");
+        // And the event still replays (unacked) on re-subscribe.
+        assert_eq!(unacked(&st).await, [e1]);
+    }
 
-        let bad_cursors: Vec<Vec<u8>> = vec![
+    // A batch with a valid prefix then a gap must advance NOTHING:
+    // it validates whole and commits only whole.
+    #[tokio::test]
+    async fn rejected_ack_after_valid_prefix_advances_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let st = law_state(home.path(), &["team/"]).await;
+        for n in 1..=3 {
+            b149_append(&st, "team/alpha", n, vec![]).await;
+        }
+        let ids = deliver_and_send(&st).await;
+        let before = checkpoint(&st);
+        let gap = [ids[0].clone(), ids[2].clone()];
+        assert_eq!(
+            b149_ack(&st, LAW, &gap).await,
+            Err(BusError::NonContiguousAck(ids[2].clone()))
+        );
+        assert_eq!(checkpoint(&st), before, "gap after prefix: no advance");
+        // Replay still yields everything.
+        assert_eq!(unacked(&st).await, ids);
+    }
+
+    // A batch naming one id twice acks it once (`Cursor::advance`: a
+    // repeated event_id dedupes), exactly as naming it once would.
+    #[tokio::test]
+    async fn a_repeated_id_in_one_batch_acks_once() {
+        let home = tempfile::tempdir().unwrap();
+        let st = law_state(home.path(), &["team/"]).await;
+        let e1 = b149_append(&st, "team/alpha", 1, vec![]).await;
+        let e2 = b149_append(&st, "team/alpha", 2, vec![]).await;
+        deliver_and_send(&st).await;
+        let before = checkpoint(&st);
+        b149_ack(&st, LAW, &[e1.clone(), e1.clone()])
+            .await
+            .expect("a repeated id is one ack");
+        assert_ne!(checkpoint(&st), before, "the ack advanced");
+        assert_eq!(unacked(&st).await, [e2], "only the named event settled");
+    }
+
+    // Progress is PER-SOURCE: source B acks while source A has
+    // earlier unacked events, and neither position leaks into the
+    // other.
+    #[tokio::test]
+    async fn ack_is_per_source_independent() {
+        let home = tempfile::tempdir().unwrap();
+        let st = law_state(home.path(), &["team/"]).await;
+        let a1 = b149_append(&st, "team/alpha", 1, vec![]).await;
+        let b1 = b149_append(&st, "team/beta", 2, vec![]).await;
+        let a2 = b149_append(&st, "team/alpha", 3, vec![]).await;
+        deliver_and_send(&st).await;
+        // beta advances while alpha is fully unacked…
+        let after_b = b149_ack(&st, LAW, &[b1]).await.unwrap();
+        // …and replay from there yields only alpha's events.
+        assert_eq!(
+            replay(&st, Some(&after_b)).await.unwrap(),
+            [a1.clone(), a2.clone()]
+        );
+        // Within alpha, contiguity still binds.
+        assert_eq!(
+            b149_ack(&st, LAW, std::slice::from_ref(&a2)).await,
+            Err(BusError::NonContiguousAck(a2.clone()))
+        );
+        assert_eq!(checkpoint(&st), Some(after_b.0));
+        let done = b149_ack(&st, LAW, &[a1, a2]).await.unwrap();
+        assert!(replay(&st, Some(&done)).await.unwrap().is_empty());
+    }
+
+    // An event never written to the session cannot be acked, whether
+    // it was never delivered or only queued: only mark_sent makes it
+    // ackable, and a refused ack leaves replay as it was.
+    #[tokio::test]
+    async fn seeded_but_unsent_id_cannot_ack() {
+        let home = tempfile::tempdir().unwrap();
+        let st = law_state(home.path(), &["team/"]).await;
+        let e1 = b149_append(&st, "team/alpha", 1, vec![]).await;
+        let one = std::slice::from_ref(&e1);
+        let before = checkpoint(&st);
+        assert_eq!(
+            b149_ack(&st, LAW, one).await,
+            Err(BusError::UnsentEvent(e1.clone())),
+            "never even subscribed: unsent"
+        );
+        // Queued, then discarded before the write: still unmarked.
+        assert_eq!(replay(&st, None).await.unwrap(), one);
+        assert_eq!(
+            b149_ack(&st, LAW, one).await,
+            Err(BusError::UnsentEvent(e1.clone())),
+            "queued then discarded unsent: still refuses"
+        );
+        assert_eq!(checkpoint(&st), before, "cursor unmoved throughout");
+        assert_eq!(deliver_and_send(&st).await, one);
+        b149_ack(&st, LAW, one).await.unwrap();
+    }
+
+    // An ABSENT cursor replays from the start, but a present and
+    // unusable one refuses with a resync from the checkpoint, never
+    // a silent empty or partial replay, and the checkpoint holds.
+    #[tokio::test]
+    async fn resyncs_on_unusable_cursor_and_holds_checkpoint() {
+        let home = tempfile::tempdir().unwrap();
+        let st = law_state(home.path(), &["team/"]).await;
+        let e1 = b149_append(&st, "team/alpha", 1, vec![]).await;
+        let e2 = b149_append(&st, "team/alpha", 2, vec![]).await;
+        deliver_and_send(&st).await;
+        let acked = b149_ack(&st, LAW, std::slice::from_ref(&e1)).await.unwrap();
+        assert_eq!(replay(&st, None).await.unwrap(), [e1.clone(), e2.clone()]);
+
+        // Well formed, but ahead of the checkpoint: seq 2 of a log
+        // acked through 1 would silently skip e2.
+        let source = BrainName::parse("tester/testhost/team/alpha").unwrap();
+        let incarnation = b149_positions(&st, LAW)
+            .incarnation(&source)
+            .expect("the acked position is bound")
+            .to_string();
+        let ahead = b149_positions(&st, LAW)
+            .with_recovery_position(&source, 2, &incarnation)
+            .encode();
+        let unusable: [Vec<u8>; 10] = [
             b"not json".to_vec(),
             Vec::new(),
-            br#"{"v":99,"pos":{"space":2}}"#.to_vec(),
-            br#"{"pos":{"space":1}}"#.to_vec(),
+            br#"{"v":99,"pos":{"team/alpha":2}}"#.to_vec(),
+            br#"{"pos":{"team/alpha":1}}"#.to_vec(),
             br#"{"v":1}"#.to_vec(),
-            br#"{"v":1,"pos":{"space":1,"other":"x"}}"#.to_vec(),
-            br#"{"v":1,"pos":{"space":-1}}"#.to_vec(),
-            br#"{"v":1,"pos":{"space":1.5}}"#.to_vec(),
+            br#"{"v":1,"pos":{"team/alpha":1,"team/beta":"x"}}"#.to_vec(),
+            br#"{"v":1,"pos":{"team/alpha":-1}}"#.to_vec(),
+            br#"{"v":1,"pos":{"team/alpha":1.5}}"#.to_vec(),
             br#"{"v":1,"pos":[]}"#.to_vec(),
+            ahead,
         ];
-        for bad in bad_cursors {
-            let cursor = OpaqueCursor(bad.clone());
-            match src.subscribe("s1", &[], Some(&cursor)).await {
-                Err(BusError::ResyncRequired {
-                    reason,
-                    cursor: resync,
-                }) => {
-                    assert!(!reason.is_empty(), "resync for {bad:?} names a reason");
-                    assert_eq!(resync, checkpoint, "resync from checkpoint for {bad:?}");
-                }
-                Err(other) => panic!("cursor {bad:?}: expected ResyncRequired, got {other:?}"),
-                Ok(_) => panic!("cursor {bad:?}: expected ResyncRequired, got a subscription"),
-            }
-            assert_eq!(
-                src.cursor_of("s1"),
-                checkpoint,
-                "checkpoint unchanged after bad cursor {bad:?}"
-            );
+        for bad in unusable {
+            let got = replay(&st, Some(&OpaqueCursor(bad.clone()))).await;
+            let Err(BusError::ResyncRequired { reason, cursor }) = got else {
+                panic!("cursor {bad:?}: expected a resync, got {got:?}");
+            };
+            assert!(!reason.is_empty(), "resync for {bad:?} names a reason");
+            assert_eq!(cursor, acked, "resync from the checkpoint for {bad:?}");
+            assert_eq!(checkpoint(&st), Some(acked.0.clone()), "{bad:?}");
         }
 
-        // Turn-3 finding: a well-formed cursor AHEAD of the
-        // session checkpoint (space acked=1, cursor claims 2)
-        // must refuse whole as a resync from checkpoint 1 —
-        // never silently skip the unacked e2.
-        let ahead = OpaqueCursor(br#"{"v":1,"pos":{"space":2}}"#.to_vec());
-        match src.subscribe("s1", &[], Some(&ahead)).await {
-            Err(BusError::ResyncRequired {
-                reason,
-                cursor: resync,
-            }) => {
-                assert!(!reason.is_empty());
-                assert_eq!(resync, checkpoint);
-                assert_eq!(decode_cursor(Some(&resync)).unwrap()["space"], 1);
-            }
-            Err(other) => panic!("ahead cursor: expected ResyncRequired, got {other:?}"),
-            Ok(_) => panic!("ahead cursor: expected ResyncRequired, got a subscription"),
-        }
-        assert_eq!(src.cursor_of("s1"), checkpoint);
-
-        // An OLDER checkpoint still replays (redelivery, not resync).
-        let older = OpaqueCursor(br#"{"v":1,"pos":{"space":0}}"#.to_vec());
-        let mut rx = src.subscribe("s1", &[], Some(&older)).await.unwrap();
-        assert_eq!(rx.recv().await.unwrap().unwrap().event_id, "e1");
-        assert_eq!(rx.recv().await.unwrap().unwrap().event_id, "e2");
-        assert!(rx.recv().await.is_none());
-
-        // The valid checkpoint still replays exactly the unacked tail.
-        let mut rx = src.subscribe("s1", &[], Some(&checkpoint)).await.unwrap();
-        assert_eq!(rx.recv().await.unwrap().unwrap().event_id, "e2");
-        assert!(rx.recv().await.is_none());
+        // An OLDER cursor replays (redelivery, not resync), and the
+        // checkpoint itself replays exactly the unacked tail.
+        assert_eq!(replay(&st, Some(&start())).await.unwrap(), [e1, e2.clone()]);
+        assert_eq!(replay(&st, Some(&acked)).await.unwrap(), [e2]);
     }
 
     #[tokio::test]
     async fn non_contiguous_ack_refuses_whole() {
-        let src = FakeSource::default();
-        src.seed(
-            "s1",
-            vec![
-                ev("e1", EventClass::Chat, "bus/"),
-                ev("e2", EventClass::Chat, "bus/"),
-            ],
+        let home = tempfile::tempdir().unwrap();
+        let st = law_state(home.path(), &["team/"]).await;
+        b149_append(&st, "team/alpha", 1, vec![]).await;
+        let e2 = b149_append(&st, "team/alpha", 2, vec![]).await;
+        deliver_and_send(&st).await;
+        let before = checkpoint(&st);
+        assert_eq!(
+            b149_ack(&st, LAW, std::slice::from_ref(&e2)).await,
+            Err(BusError::NonContiguousAck(e2))
         );
-        let mut rx = src.subscribe("s1", &[], None).await.unwrap();
-        while rx.recv().await.is_some() {}
-        src.mark_sent("s1", &["e1".into(), "e2".into()])
+        assert_eq!(checkpoint(&st), before);
+    }
+
+    // A9/A10/A12: which target an ack settles, and when it refuses.
+    #[tokio::test]
+    async fn n1_targeted_ack_legacy_compat_ambiguous_and_stale() {
+        // Legacy ack, ordinary single-target session: valid.
+        let plain_home = tempfile::tempdir().unwrap();
+        let st = law_state(plain_home.path(), &["team/alpha"]).await;
+        let plain = b149_append(&st, "team/alpha", 1, vec![]).await;
+        deliver_and_send(&st).await;
+        st.ack_targeted(LAW, TargetedAck::legacy(vec![plain]))
             .await
             .unwrap();
-        let before = src.cursor_of("s1");
+
+        // One event owed both as broadcast and to a group, and one
+        // owed to a group alone.
+        let home = tempfile::tempdir().unwrap();
+        let st = law_state(
+            home.path(),
+            &[
+                "team/alpha",
+                "group:both=team/alpha",
+                "group:only=team/beta",
+            ],
+        )
+        .await;
+        let both = b149_append(&st, "team/alpha", 2, vec![]).await;
+        let only = b149_append(&st, "team/beta", 3, vec![]).await;
+        let page = st.inbox_page(LAW, 10).await.unwrap();
+        let generation = page
+            .iter()
+            .find(|i| i.settlement_target.as_deref() == Some("group:only"))
+            .and_then(|i| i.generation)
+            .expect("the sole member is assigned");
+        let before = checkpoint(&st);
+        for id in [&both, &only] {
+            let got = st
+                .ack_targeted(LAW, TargetedAck::legacy(vec![id.clone()]))
+                .await;
+            assert!(
+                matches!(got, Err(BusError::AmbiguousAck(_))),
+                "a legacy ack cannot settle a group delivery: {got:?}"
+            );
+        }
+        let ack = |generation| TargetedAck {
+            event_ids: vec![only.clone()],
+            target: Some("group:only".into()),
+            generation,
+        };
+        let omitted = st.ack_targeted(LAW, ack(None)).await;
+        let stale = st.ack_targeted(LAW, ack(Some(generation + 1))).await;
+        for got in [omitted, stale] {
+            assert!(matches!(got, Err(BusError::StaleGeneration(_))), "{got:?}");
+        }
+        assert_eq!(checkpoint(&st), before, "refused acks move nothing");
+        st.ack_targeted(LAW, ack(Some(generation))).await.unwrap();
+    }
+
+    // Building a digest is presentation only: it moves no cursor and
+    // hands nothing over.
+    #[tokio::test]
+    async fn n1_preview_and_digest_never_ack() {
+        let home = tempfile::tempdir().unwrap();
+        let st = law_state(home.path(), &["team/"]).await;
+        let e1 = b149_append(&st, "team/alpha", 1, vec![]).await;
+        deliver_and_send(&st).await;
+        b149_ack(&st, LAW, &[e1]).await.unwrap();
+        let e2 = b149_append(&st, "team/alpha", 2, vec![]).await;
+        let before = checkpoint(&st);
+        assert!(before.is_some());
+
+        let pulled = st.pull_digest(LAW).await.unwrap();
+        assert_eq!(pulled.items()[0].event_id, e2);
+        assert_eq!(checkpoint(&st), before, "pull_digest never acks");
+        let envelope = st.envelope_digest(LAW).await.unwrap();
+        assert_eq!(envelope.items()[0].event_id, e2);
+        assert_eq!(checkpoint(&st), before, "envelope_digest never acks");
         assert_eq!(
-            src.ack("s1", &["e2".into()]).await,
-            Err(BusError::NonContiguousAck("e2".into()))
+            b149_ack(&st, LAW, std::slice::from_ref(&e2)).await,
+            Err(BusError::UnsentEvent(e2)),
+            "a digest listing is not a delivery"
         );
-        assert_eq!(src.cursor_of("s1"), before);
     }
 
     // ── D2 (item 36): daemon docket transition + expiry sweep ──────
@@ -9113,14 +10394,73 @@ mod tests {
             .is_empty());
     }
 
+    // A pull that finds nothing archived for the session remembers how
+    // far it looked; a changed subscription looks again from the start.
+    #[tokio::test]
+    async fn archive_probe_is_remembered_for_one_scope_only() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let other = BrainName::parse("other").unwrap();
+        st.create_brain(&other, "o").await.unwrap();
+        let archived = b149_append(&st, "other", 7001, vec!["topic/x".into()]).await;
+        b149_archive_all(&st, "other").await;
+        b149_subscribe(&st, "sess-probe", &["team/"]);
+        let canonical = BrainName::parse("tester/testhost/other").unwrap();
+        let proven = || {
+            let key = agent_key("sess-probe", &st.session_snapshot("sess-probe"));
+            st.bus_sessions().with("sess-probe", &key, |d| {
+                d.probed.get(&canonical).map(|p| p.clear.through)
+            })
+        };
+        for _ in 0..2 {
+            assert!(st.inbox_page("sess-probe", 10).await.unwrap().is_empty());
+            assert_eq!(proven(), Some(1));
+        }
+        b149_subscribe(&st, "sess-probe", &["team/", "topic/x"]);
+        let err = st.inbox_page("sess-probe", 10).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("other:events:{archived}")),
+            "{err}"
+        );
+    }
+
+    // A stream names its own filters. What the session's inbox found
+    // clear under its subscriptions says nothing about them: an
+    // archived event only the stream's filter matches still resyncs.
+    #[tokio::test]
+    async fn archived_event_under_a_stream_only_filter_resyncs() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        st.create_brain(&BrainName::parse("other").unwrap(), "o")
+            .await
+            .unwrap();
+        b149_append(&st, "other", 7002, vec!["topic/x".into()]).await;
+        b149_archive_all(&st, "other").await;
+        b149_subscribe(&st, "sess-filter", &["team/"]);
+        assert!(st.inbox_page("sess-filter", 10).await.unwrap().is_empty());
+        let outcome = <crate::state::AppState as EventSource>::subscribe(
+            &st,
+            "sess-filter",
+            &["topic/x".into()],
+            None,
+        )
+        .await;
+        assert!(
+            matches!(outcome, Err(BusError::ResyncRequired { .. })),
+            "{:?}",
+            outcome.map(|_| "stream opened")
+        );
+    }
+
     // ── item 69 (codex review of 05fde0e, P2): a resync note is
     // ── valid only for the scope its pull aligned under ──
 
     /// Deterministic interleaving, no sleeps: pull 1 aligned under
     /// scope A; a subscription change plus pull 2 then aligned the
     /// registry to scope B (clearing the resync memory); pull 1's
-    /// note arrives LAST. Its A-scope floor must not be attributed
-    /// to B: B's archived event stays owed (told-through 0), so the
+    /// note arrives LAST. Its A-scope seqs must not be attributed
+    /// to B: B's archived event stays owed (nothing told), so the
     /// B pull surfaces a notice and the ack refuses until it.
     #[test]
     fn stale_scope_told_note_is_dropped_not_attributed_to_the_new_scope() {
@@ -9128,15 +10468,18 @@ mod tests {
         let src = BrainName::parse("tester/testhost/room").unwrap();
         reg.align_scope("s", "agent", "scope-a"); // pull 1 aligns
         reg.align_scope("s", "agent", "scope-b"); // change + pull 2 aligns
-        reg.note_told("s", "agent", "scope-a", &src, "inc-1", 5); // pull 1's late note
-        assert_eq!(
-            reg.told_through("s", "agent", &src, Some("inc-1")),
-            0,
-            "an A-scope floor must not suppress anything under B"
+        reg.note_told("s", "agent", "scope-a", &src, "inc-1", &[5]); // pull 1's late note
+        let told = || {
+            reg.surfaced("s", "agent", &src, Some("inc-1"), Surface::Pull)
+                .0
+        };
+        assert!(
+            told().is_empty(),
+            "an A-scope note must not suppress anything under B"
         );
         // Control: a note under the CURRENT scope still lands.
-        reg.note_told("s", "agent", "scope-b", &src, "inc-1", 5);
-        assert_eq!(reg.told_through("s", "agent", &src, Some("inc-1")), 5);
+        reg.note_told("s", "agent", "scope-b", &src, "inc-1", &[5]);
+        assert_eq!(*told(), BTreeSet::from([5]));
     }
 
     /// Same shape for the replay base: a stale scope's recovery note

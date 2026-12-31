@@ -505,7 +505,7 @@ async fn decide_many_compares_gemini_and_openai_agreement_and_divergence() {
     cfg.providers.insert(
         "fix_b".into(),
         ProviderProfileConfig {
-            kind: brain_decide::ProviderKind::Fixture,
+            kind: Some(brain_decide::ProviderKind::Fixture),
             ..ProviderProfileConfig::default()
         },
     );

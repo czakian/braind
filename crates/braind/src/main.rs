@@ -1,7 +1,6 @@
 //! braind — one binary, subcommands (DESIGN-v1 §8, §12): `serve` (the
 //! default) runs the daemon; the rest are tools around it. `corpus import`
-//! (gRPC by default in `--features grpc` builds, with `--transport http`
-//! selectable through soak), `shim` (gRPC) and `connect` (legacy HTTP) are
+//! (gRPC by default, with `--transport http` selectable through soak), `shim` (gRPC) and `connect` (legacy HTTP) are
 //! ordinary clients of the running daemon; `migrate` and `reembed` run
 //! standalone, holding the home's lock while the daemon is down, with the
 //! host's encoders.
@@ -23,12 +22,18 @@ USAGE:
   braind migrate --from <v0-home> [--only <v0-name>]... [--rename <v0>=<v1>]...
                  [--pin <v1-name>]... [--dry-run]
                                       import v0 brains (daemon stopped; --dry-run plans only)
-  braind reembed (<brain>... | --all) [--dry-run] rebuild partitions under the host model (daemon stopped; --dry-run counts only)
+  braind reembed (<brain>... | --all) [--dry-run] [--allow-missing-matrices]
+                                      rebuild partitions under the host model (daemon stopped;
+                                      --dry-run counts only). A rebuild with any missing vector is
+                                      refused; the flag accepts missing ColBERT matrices
   braind index (<brain>... | --all) [--rebuild]  build/refresh the IVF vector index (daemon stopped; BRAIND_ANN=on uses it)
+  braind maintain (<brain>... | --all) compact and prune a partition's vector tables, finishing
+                                      interrupted writes and hard forgets first (daemon stopped)
   braind corpus import <path>... --brain <name> [--create] [--description <text>] [--update]
                        [--transport auto|grpc|http] [--remote <url>]
                                       import seed markdown through the running daemon
-                                      (auto uses gRPC in --features grpc builds; http selectable)
+                                      (auto uses gRPC, and always when a remote is configured;
+                                      http targets the local daemon and refuses --remote)
   braind markdown export --brain <name> [--topic <prefix>] [--since <rfc3339>] --out <dir>
                                       export a brain (or topic/window subset) to Markdown
                                       files (standalone read; no daemon needed)
@@ -46,7 +51,7 @@ USAGE:
               [--persona <label>] [--parent-agent-id <id>] [--subscribe <spec>[,<spec>...]]
               [--wake off|seam|on] [--supervise <agy|claude>] [--supervised-program <path>]
                                       a stdio MCP server relayed to the running daemon over
-                                      gRPC ([grpc] listener or remote URL; needs --features grpc);
+                                      gRPC ([grpc] listener or remote URL; needs the grpc feature);
                                       holds the Session stream for bus digest delivery
   braind hook <event> --harness <name> | braind hook policy
                                       harness hook entry point: always exits 0 (fail-open);
@@ -268,6 +273,44 @@ async fn main() {
         "migrate" => migrate(home, args).await,
         "reembed" => reembed(home, args).await,
         "index" => index(home, args).await,
+        // `braind maintain (<brain>... | --all)`: compact and prune the
+        // Lance tables of stopped brains, finishing interrupted writes and
+        // hard forgets first.
+        "maintain" => {
+            let mut args = args;
+            let all = args.flag("--all");
+            let names = args.positional();
+            if all != names.is_empty() {
+                die(format!("maintain takes brain names or --all\n\n{USAGE}"));
+            }
+            let _lock = lock(&home);
+            let bh = BraindHome::new(&home);
+            let targets: Vec<brain_core::BrainName> = if all {
+                brain_store::Catalog::open(&bh.catalog_path())
+                    .and_then(|catalog| catalog.list())
+                    .unwrap_or_else(|e| die(e))
+                    .into_iter()
+                    .map(|b| b.name)
+                    .collect()
+            } else {
+                names
+                    .iter()
+                    .map(|n| brain_core::BrainName::parse(n).unwrap_or_else(|e| die(e)))
+                    .collect()
+            };
+            let mut reports = std::collections::BTreeMap::new();
+            for name in &targets {
+                let dir = bh.brain_dir(name);
+                match brain_store::maintain_at(&bh.brains_dir(), &dir).await {
+                    Ok(report) => reports.insert(name.to_string(), report),
+                    Err(e) => {
+                        print_json(&reports);
+                        die(format!("{name}: {e}"))
+                    }
+                };
+            }
+            print_json(&reports);
+        }
         "corpus" => corpus(home, args).await,
         "markdown" => markdown(home, args).await,
         "connect" => {
@@ -341,25 +384,15 @@ async fn serve(home_path: PathBuf) {
         let grpc_addr = grpc_listener
             .local_addr()
             .unwrap_or_else(|e| die(format!("grpc listener address: {e}")));
-        let required_token = if config.grpc.allow_remote {
-            Some(token.clone())
-        } else {
-            None
-        };
-        let mode = if required_token.is_some() {
-            "braind.v1, bearer auth"
-        } else {
-            "braind.v1"
-        };
         println!(
-            "braind {} listening on grpc://{grpc_addr} ({mode})",
+            "braind {} listening on grpc://{grpc_addr} (braind.v1, bearer auth)",
             env!("CARGO_PKG_VERSION")
         );
         Some(tokio::spawn(braind::grpc::serve_with_auth(
             state.clone(),
             grpc_listener,
             config.grpc.frame_budget_bytes,
-            required_token,
+            token.clone(),
         )))
     } else {
         None
@@ -444,6 +477,9 @@ async fn migrate(home: PathBuf, mut args: Args) {
 async fn reembed(home: PathBuf, mut args: Args) {
     let dry_run = args.flag("--dry-run");
     let all = args.flag("--all");
+    let options = braind::reembed::ReembedOptions {
+        allow_missing_matrices: args.flag("--allow-missing-matrices"),
+    };
     let names = args.positional();
     // Exactly one of: brain names, or --all.
     if all != names.is_empty() {
@@ -501,7 +537,7 @@ async fn reembed(home: PathBuf, mut args: Args) {
     };
     let mut reports = Vec::new();
     for name in &targets {
-        let run = braind::reembed::reembed(&state, name).await;
+        let run = braind::reembed::reembed_with(&state, name, options).await;
         match run {
             Ok(r) => reports.push(r),
             Err(e) => {
@@ -715,8 +751,14 @@ async fn corpus(home: PathBuf, mut args: Args) {
         .map(|f| braind::corpus::parse_seed(f, &root).unwrap_or_else(|e| die(e)))
         .collect();
     let config = load_config(&home);
+    let env_remote = std::env::var("BRAIND_GRPC_URL").ok();
     let resolved = requested_transport
-        .resolve(&config, cfg!(feature = "grpc"))
+        .resolve(
+            &config,
+            cfg!(feature = "grpc"),
+            remote.as_deref(),
+            env_remote.as_deref(),
+        )
         .unwrap_or_else(|e| die(e));
     let opts = braind::corpus::ImportOptions {
         brain,
@@ -803,7 +845,7 @@ async fn markdown(home: PathBuf, mut args: Args) {
             let create = args.flag("--create");
             let strict = args.flag("--strict");
             let description = args.value("--description");
-            let _remote = args.value("--remote");
+            let remote = args.value("--remote");
             let transport_arg = args
                 .value("--transport")
                 .or_else(|| std::env::var("BRAIND_CORPUS_TRANSPORT").ok());
@@ -827,8 +869,14 @@ async fn markdown(home: PathBuf, mut args: Args) {
                 })
                 .collect();
             let config = load_config(&home);
+            let env_remote = std::env::var("BRAIND_GRPC_URL").ok();
             let resolved = requested
-                .resolve(&config, cfg!(feature = "grpc"))
+                .resolve(
+                    &config,
+                    cfg!(feature = "grpc"),
+                    remote.as_deref(),
+                    env_remote.as_deref(),
+                )
                 .unwrap_or_else(|e| die(e));
             let opts = braind::markdown::MarkdownImportOptions {
                 brain,
@@ -840,12 +888,9 @@ async fn markdown(home: PathBuf, mut args: Args) {
                 braind::corpus::ResolvedTransport::Grpc => {
                     #[cfg(feature = "grpc")]
                     {
-                        let mut client = braind::corpus::GrpcCaller::for_home(
-                            &home,
-                            &config,
-                            _remote.as_deref(),
-                        )
-                        .unwrap_or_else(|e| die(e));
+                        let mut client =
+                            braind::corpus::GrpcCaller::for_home(&home, &config, remote.as_deref())
+                                .unwrap_or_else(|e| die(e));
                         braind::markdown::import_markdown(&mut client, &texts, &opts).await
                     }
                     #[cfg(not(feature = "grpc"))]
@@ -942,18 +987,6 @@ async fn decide_cli(home: PathBuf, mut args: Args) {
     print_json(&resp);
 }
 
-fn proof_evidence_refs(receipt: &brain_verify::VerificationReceipt) -> Result<Vec<String>, String> {
-    let sha_len = receipt.receipt_sha256.len().min(12);
-    let sha_prefix = &receipt.receipt_sha256[..sha_len];
-    receipt
-        .claims
-        .iter()
-        .map(|c| {
-            brain_core::standards::format_proof_ref(&receipt.manifest_path, &c.theorem, sha_prefix)
-        })
-        .collect()
-}
-
 fn validate_manifest_arg(manifest: &str, repo_root: &Path) -> Result<(), String> {
     let mp = Path::new(manifest);
     let file_name = mp
@@ -969,7 +1002,9 @@ fn validate_manifest_arg(manifest: &str, repo_root: &Path) -> Result<(), String>
         brain_core::standards::format_proof_ref(rel, "Probe", "000000")
             .map(|_| ())
             .map_err(|e| {
-                format!("manifest relative path {rel:?} violates reserved proof-reference grammar: {e}")
+                format!(
+                    "manifest relative path {rel:?} violates reserved proof-reference grammar: {e}"
+                )
             })
     };
     if !mp.is_absolute() {
@@ -1041,12 +1076,12 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
             let bundle = input
                 .into_bundle(&prove_cfg)
                 .unwrap_or_else(|e| die(e.to_string()));
-            let registry =
-                brain_decide::DecisionRegistry::from_config(&config.decide, Some(&home))
-                    .unwrap_or_else(|e| die(format!("[decide] {e}")));
+            let registry = brain_decide::DecisionRegistry::from_config(&config.decide, Some(&home))
+                .unwrap_or_else(|e| die(format!("[decide] {e}")));
             let selected = if let Some(csv) = profiles_csv {
                 let profiles: Vec<String> = csv.split(',').map(|s| s.trim().to_string()).collect();
-                brain_decide::validate_profile_list(&profiles).unwrap_or_else(|e| die(e.to_string()));
+                brain_decide::validate_profile_list(&profiles)
+                    .unwrap_or_else(|e| die(e.to_string()));
                 let mut out = Vec::with_capacity(profiles.len());
                 for p in &profiles {
                     out.push(
@@ -1079,8 +1114,9 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
             let partition_generated = !args.flag("--no-partition");
             let reuse_proofs = !args.flag("--no-proof-reuse");
             let jobs = args.value("--jobs").map(|raw| {
-                raw.parse::<std::num::NonZeroUsize>()
-                    .unwrap_or_else(|_| die(format!("--jobs needs a positive integer, got {raw:?}")))
+                raw.parse::<std::num::NonZeroUsize>().unwrap_or_else(|_| {
+                    die(format!("--jobs needs a positive integer, got {raw:?}"))
+                })
             });
             let memoize = !args.flag("--no-memoize");
             let refresh = args.flag("--refresh");
@@ -1088,12 +1124,10 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
                 die("--refresh conflicts with --no-memoize");
             }
             let timeout_secs = prove_cfg
-                .resolve_replay_timeout_secs(
-                    args.value("--timeout-secs").map(|raw| {
-                        raw.parse::<u64>()
-                            .unwrap_or_else(|_| die(format!("invalid --timeout-secs {raw:?}")))
-                    }),
-                )
+                .resolve_replay_timeout_secs(args.value("--timeout-secs").map(|raw| {
+                    raw.parse::<u64>()
+                        .unwrap_or_else(|_| die(format!("invalid --timeout-secs {raw:?}")))
+                }))
                 .unwrap_or_else(|e| die(e.to_string()));
             let pos = args.positional();
             if pos.len() != 1 {
@@ -1131,9 +1165,11 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
                     eprintln!("{hint}");
                 }
             }
-            let refs = proof_evidence_refs(&receipt).unwrap_or_else(|e| die(e));
-            let mut out = serde_json::to_value(&receipt).unwrap_or_else(|e| die(e));
-            out["proof_evidence_refs"] = serde_json::json!(refs);
+            let mut out = brain_verify::receipt_with_proof_evidence(
+                &receipt,
+                brain_core::standards::format_proof_ref,
+            )
+            .unwrap_or_else(|e| die(e));
             if check {
                 out = serde_json::json!({"profile": profile, "receipt": out});
             }
@@ -1197,8 +1233,7 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
                     let baseline =
                         brain_verify::freeze_manifest_baseline(Path::new(&pos[0]), &canon_root)
                             .unwrap_or_else(|e| die(e.to_string()));
-                    let out =
-                        serde_json::to_string_pretty(&baseline).unwrap_or_else(|e| die(e));
+                    let out = serde_json::to_string_pretty(&baseline).unwrap_or_else(|e| die(e));
                     if let Some(path) = out_path {
                         std::fs::write(&path, format!("{out}\n")).unwrap_or_else(|e| die(e));
                     } else {
@@ -1215,9 +1250,8 @@ async fn verify_cli(home: PathBuf, mut args: Args) {
                     }
                     let baseline = brain_verify::load_baseline_file(Path::new(&baseline_path))
                         .unwrap_or_else(|e| die(e.to_string()));
-                    let report =
-                        brain_verify::check_manifest_baseline(&canon_root, &baseline)
-                            .unwrap_or_else(|e| die(e.to_string()));
+                    let report = brain_verify::check_manifest_baseline(&canon_root, &baseline)
+                        .unwrap_or_else(|e| die(e.to_string()));
                     print_json(&report);
                     if !report.clean {
                         die(format!(

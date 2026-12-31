@@ -153,7 +153,7 @@ Every record has two ids (ULIDs) and an explicit order key:
 | v0 verb | v1 semantics |
 |---|---|
 | `relearn` (patch **or** supersede) | append a new version with the same `entity_id`, `reason` required — the storage-level patch/supersede distinction disappears; newest wins |
-| `forget` | append a version with `tombstone = true` (reason required); physical reclamation happens only at compaction |
+| `forget` | append a version with `tombstone = true` (reason required) and no body; history stays. `hard: true` erases the content at once (§8) |
 | `feedback` (rides `relearn {ref, outcome}`) | append a row to `state.sqlite feedback`; folded into the utility term at read time — records are never touched |
 
 **The shadow index** (`state.sqlite shadow`) maps `entity_id → (current
@@ -184,9 +184,18 @@ Retrieval scope = **pinned ∪ window**, applied as Lance predicates:
 **Distillation** is the sole surviving lifecycle job, offline and optional:
 compress an aged window into seed-tier summary records (tier inheritance:
 strongest input tier wins — distilling one seed input yields seed), then
-compact (physically drop shadowed versions, tombstoned entities, and
-distilled-away learned records). Run by hand or a cron one-shot; the system
-is correct without it, just fatter.
+physically drop shadowed versions, tombstoned entities, and
+distilled-away learned records. Run by hand or a cron one-shot; it is not
+implemented yet, and the system is correct without it, just fatter.
+
+**Table maintenance** is separate and keeps every row. Each Lance write
+adds a fragment and a table version, and a delete only marks rows, so
+maintenance compacts `records`, `chunks` and `state_index` (rewriting any
+fragment with deletions), prunes every table version but the latest, and
+moves the `lance_version` stamp with them. It runs under the brain's write
+lock, with reads of that brain held off while files are removed: after a
+hard forget, at open once any table passes 128 fragments, and on demand
+with `braind maintain (<brain>... | --all)` while the daemon is stopped.
 
 ## 5. Lance schemas (semantic plane)
 
@@ -200,7 +209,7 @@ dim come from the model pin in the brain manifest; **vectors from
 different models never mix** — a model migration is a rebuild of the
 Lance tables (nothing authoritative is lost; bodies re-embed).
 
-**`records`** — one row per version, never deleted outside compaction:
+**`records`** — one row per version; only a hard forget deletes rows:
 
 | column | type | notes |
 |---|---|---|
@@ -224,9 +233,14 @@ Lance tables (nothing authoritative is lost; bodies re-embed).
 | query | string (nullable) | `view` records only: JSON `{brain, sql, params}` — one `SELECT` with positional params (exactly the shape `braind:query` takes, so the echoed query reruns verbatim) against a named partition, its brain persisted **canonically** (§2). Every other kind stores null |
 
 **`chunks`** — one row per embedded chunk of a **current** version (the
-retrieval unit; the v0 chunker is reused unchanged — ~300 tok,
-structure-aware, breadcrumbs). Revision writes delete the prior version's
-rows; tombstones delete the entity's rows:
+retrieval unit; the chunker is structure-aware with breadcrumbs — ~300 tok
+at most as priced by `TokenCounter`, zero overlap, each chunk's text a
+verbatim slice of the body with its heading line kept). A record body is
+chunked by one rule wherever it is chunked (`brain_core::chunk::chunk_body`):
+`source` bodies, and bodies priced over that bound, go through the chunker;
+anything else is one headingless chunk; there is always at least one.
+Revision writes delete the prior version's rows; tombstones delete the
+entity's rows:
 
 | column | type | notes |
 |---|---|---|
@@ -252,6 +266,19 @@ deleted whenever the projected text re-embeds:
 | description_hash | string | re-embed only when the description changes; envelope assembly cross-checks it as a residual staleness guard |
 | embedded_at | timestamp | |
 
+**A chunk without a dense vector is stored, not lost.** When the dense
+embedder fails at write time the chunk row lands with a null `dense`, which
+stage-1 search cannot find; `learn` then reports `search: "deferred"` with
+`unembedded_chunks`. Those rows are re-embedded at brain open and before the
+next write to the brain (revision, new record, pin, or ledger write), under
+the write lock. A revision whose chunks cannot all be embedded is refused,
+with nothing published, while the current version is still searchable.
+
+**Point-in-time search** (`think {as_of}`) scores a version that is still
+current by its stored chunk vectors and embeds only what has none —
+superseded and tombstoned versions, and deferred chunks. A text that cannot
+be embedded drops out of the ranking without failing the search.
+
 **Knowledge format stamp.** The manifest carries `knowledge_format`
 (this build: 5 — nullable matrices, `row_ref`, ancestor-expanded topics,
 `record` evidence + link targets persisted under canonical brain names,
@@ -274,7 +301,7 @@ index built by an older derivation from a current one.
 
 Search mode: **flat scan** until a partition exceeds ~50k chunks (v0's §4
 stance held: exact brute force is design-conformant at this scale), then a
-Lance IVF index built at compaction time. Embedding failure isolation
+Lance IVF index built by `braind index`. Embedding failure isolation
 carries over: batch → per-text retry → empty vector + warn; an
 unembeddable record must never brick a brain (empty-dense chunks are
 skipped in stage 1, exactly as v0).
@@ -592,10 +619,10 @@ hit is a paragraph or a row.
 
 | tool | shape | semantics |
 |---|---|---|
-| `braind:think` | **search** `{query?, where?, brains?, n?, filter?: {kind, topics, tags, min_confidence, window}, budget_tokens?, offset?, focus?}` · **follow** `{ref, view?, before?, after?, budget_tokens?, offset?}` | one verb, two modes. *Search* is the **unified query surface** (§8.3): `query` alone ranks semantically over the merged space (records + projected rows); `where` alone is an exact query over the ledger/collections with no embedding involved; both together intersect — the filter narrows the SQL side before it joins the candidate pool, the text ranks it. Every envelope says which index answered it. `where` is `{collection?, filters?, ready?}` and selects rows only (§8.3). Envelopes for `view` hits (`source: view`) carry the query and a live **`result`** backfilled at assembly. *Follow* is progressive disclosure of one pointer, dispatched on its type — and for a record on its kind: `result` (default) · `record` · `evidence` · `chain` for view records; `record` · `evidence` · `chain` for records; **`outline`** (breadcrumb tree with chunk ranges and token counts, no bodies) · **`context`** (the chunk ± `before`/`after` neighbors in document order) · **`section`** (every chunk under one breadcrumb, cursor-paged) for chunks (§8.5); `row` for ledger rows and documents (live). Every follow reports its token cost and stops at the budget |
-| `braind:learn` | `{brain?, title, body, kind, topics?, tags?, evidence?, links?, confidence?, tier?, strict?, query?}` | version 1 of a new entity; title dup-gated against current versions (the refusal names the holder as `(ref: …)`, so a caller relearns it without searching); `brain` defaults to the session's write target and **refuses** when neither is set. Enforces the data standards (§8.4): body cap for non-source kinds, `record` evidence must resolve, `strict` turns the evidence-contract flag into a refusal. `kind: view` requires `query` (`{brain?, sql, params?}`), every other kind refuses one, and the query must run when learned; stored canonically (§8.3) |
-| `braind:relearn` | `{ref, changes?, reason?, outcome?}` | `changes` + `reason` appends a revision (newest wins — no patch/supersede split); `outcome` alone (`used` \| `misleading` \| `stale`) appends a feedback event; both at once is refused. A revision inherits the current version's evidence, which must PARSE — a malformed stored blob refuses (`changes.evidence` is the repair path), never launders into "no evidence" |
-| `braind:forget` | `{ref, reason, hard?}` | appends a tombstone version; `hard` records a durable drop intent (`pending_hard_forgets`) **before** the tombstone publishes — a crash between the two can only leave an intent on a live entity, which heal rolls back, never acts on; a failed publish rolls it back inline. `hard` on an already-tombstoned entity is the retry path (marks the intent, reports `already_tombstoned`); a soft forget on one refuses. Compaction performs the physical drop and clears the intent |
+| `braind:think` | **search** `{query?, where?, brains?, n?, filter?: {kind, topics, tags, min_confidence, window}, budget_tokens?, offset?, focus?}` · **follow** `{ref, view?, before?, after?, budget_tokens?, offset?}` | one verb, two modes. *Search* is the **unified query surface** (§8.3): `query` alone ranks semantically over the merged space (records + projected rows); `where` alone is an exact query over the ledger/collections with no embedding involved; both together intersect — the filter narrows the SQL side before it joins the candidate pool, the text ranks it. Every envelope says which index answered it. A page ends at `n` or at `budget_tokens`; with no budget given it is sized to hold `n` ordinary results (never below 4096). `truncated` says more matched, and `next_offset` pages on; `truncated` without `next_offset` means the rest lies outside the candidate pool, so narrow the query or filter. `where` is `{collection?, filters?, ready?}` and selects rows only (§8.3). Envelopes for `view` hits (`source: view`) carry the query and a live **`result`** backfilled at assembly. *Follow* is progressive disclosure of one pointer, dispatched on its type — and for a record on its kind: `result` (default) · `record` · `evidence` · `chain` · `backlinks` for view records; `record` · `evidence` · `chain` · `backlinks` for records; **`outline`** (breadcrumb tree with chunk ranges and token counts, no bodies) · **`context`** (the chunk ± `before`/`after` neighbors in document order) · **`section`** (every chunk under one breadcrumb, cursor-paged) for chunks (§8.5); `row` for ledger rows and documents (live). Every follow reports its token `cost` (the content returned, not the fixed header fields) and stops at the budget (default 2048). A `record` body over budget comes back as a prefix with `truncated: true` and `next`, the exact chunk range that continues it (none for a forgotten or `view` record: raise the budget); its `links` and `evidence` take at most half, `citations_next_offset` resuming them in `evidence`. `evidence`, `chain` and `backlinks` page by `offset` → `next_offset`. A `row` over budget cuts long fields and shortens lists, and `offset` pages its longest field. `record` and `evidence` carry the current revision's `reason` (and a `forgotten` marker with reason, time and writer on a tombstone); each `chain` entry, oldest first, carries `title`, `reason` and `origin`. What cites a record is looked up in its own brain and in `brains` (default: attached) |
+| `braind:learn` | `{brain?, title, body, kind, topics?, tags?, evidence?, links?, confidence?, tier?, strict?, query?}` | version 1 of a new entity; title dup-gated against current versions (the refusal names the holder as `(ref: …)`, so a caller relearns it without searching); `brain` defaults to the session's write target and **refuses** when neither is set. Enforces the data standards (§8.4): body cap for non-source kinds, `record` evidence must resolve, `strict` turns the evidence-contract flag into a refusal. `kind: view` requires `query` (`{brain?, sql, params?}`), every other kind refuses one, and the query must run when learned; stored canonically (§8.3). Replies `{ref, rev, version_id, search: indexed \| deferred, unembedded_chunks, needs_evidence}` (§5, §8.4); `interactive_ok` on evidence is server-set, so a client's value is stored as false |
+| `braind:relearn` | `{ref, changes?, reason?, outcome?}` | `changes` + `reason` appends a revision (newest wins — no patch/supersede split); `outcome` alone (`used` \| `misleading` \| `stale`) appends a feedback event; both at once is refused. A revision inherits the current version's evidence, which must PARSE — a malformed stored blob refuses (`changes.evidence` is the repair path), never launders into "no evidence". A revision replies `{ref, rev, search, unembedded_chunks, needs_evidence}` and is refused, retryably, if it cannot be embedded and the current version is searchable (§5). Feedback given through a migrated alias is filed under the record's own id, with `reason` as its note |
+| `braind:forget` | `{ref, reason, hard?}` | appends a tombstone version. A soft forget keeps the history, and its tombstone carries no body (the `record` view reads it from the last live version). `hard` erases the content before replying (§8, *hard forget*). `hard` on an already-tombstoned entity erases what remains and reports `already_tombstoned`; a soft forget on one refuses. The reply lists what cites the record (`cited_by`, up to 50 of `cited_by_total`) across its brain and the attached ones (`searched`); an attached brain that cannot be opened does not refuse the forget and is named in `unsearched` |
 
 *Partition plane:*
 
@@ -603,15 +630,15 @@ hit is a paragraph or a row.
 |---|---|---|
 | `braind:attach` | `{brains?, cwd?, auto?, window?, create?, write?, description?}` | bind partitions **or prefixes** to this MCP session, composing its merged search space; per-brain `window` override; `create: true` creates-then-attaches a named missing brain (stamping origin and `description` — what discover ranks it by); `write` names the session's default `learn` target, validated against the prospective union of prior + new attachments BEFORE anything is opened or created (a refusal leaves the session untouched); attachments and the write target land in ONE session update, and the auto-attach cwd default is decided under that same lock so it can never clobber a concurrent explicit choice. Refuses a partition whose model pin differs from the host's (fix: `braind reembed <brain>`) |
 | `braind:detach` | `{brains}` | unbind names or prefixes from the session |
-| `braind:discover` | `{query?, cwd?, rescan?, attach?}` | the catalog verb: list partitions with manifest detail (description, origin, model, counts, pinned). With `query` (or `cwd` context — the project brain its `.braind/brain.toml` maps to, the directory's name, the opening of its README) partitions are **ranked semantically**: each one's name (read as words) plus description is embedded on the fly and scored by cosine against the query, highest first (`score`, `ranked_by`). `attach: <threshold>` (a cosine in [0, 1]) attaches those at or above it, the cwd-mapped brain (`mapped`), and the `skills/` subscription (`always`) through the ordinary attach path — the `/discover` playbook confirms with the user first. Ranking without attach degrades to the plain listing plus `ranking_error` if the embedder is down; with attach it refuses. `rescan` rebuilds the catalog from the recursive walk. Open item: a per-candidate probe `think` as a second signal if descriptions prove too thin |
+| `braind:discover` | `{query?, cwd?, rescan?, attach?}` | the catalog verb: list partitions with manifest detail (description, origin, model, counts, pinned). Record and item counts are read from each partition as it is listed; one that cannot be opened reports the counts of the last catalog scan, dated by `counts_as_of`. With `query` (or `cwd` context — the project brain its `.braind/brain.toml` maps to, the directory's name, the opening of its README) partitions are **ranked semantically**: each one's name (read as words) plus description is embedded on the fly and scored by cosine against the query, highest first (`score`, `ranked_by`). `attach: <threshold>` (a cosine in [0, 1]) attaches those at or above it, the cwd-mapped brain (`mapped`), and the `skills/` subscription (`always`) through the ordinary attach path — the `/discover` playbook confirms with the user first. Ranking without attach degrades to the plain listing plus `ranking_error` if the embedder is down; with attach it refuses. `rescan` rebuilds the catalog from the recursive walk. Open item: a per-candidate probe `think` as a second signal if descriptions prove too thin |
 | `braind:delete` | `{brain, confirm: "<brain name>"}` | retire a partition: daemon drains sessions, closes handles, removes the directory (an interior node's children survive), updates the catalog; refuses without the echoed confirm |
 
 *Exact plane:*
 
 | tool | shape | semantics |
 |---|---|---|
-| `braind:plan` | `{brain, op, ...}` with `op ∈ add \| update \| get \| list \| link` | the ledger, one verb: `add {item_type, title, description?, priority?, requires?, data?}`; `update {id, status?, title?, description?, priority?, data?, add_refs?: [{type, ref}], note?, expect_status?}` (status change appends an event, description change re-projects, refs wire commits/records/files to the task); `list {item_type?, status?, ready?}` (`ready` runs the frontier query); `get {id, related?, brains?}` (row + deps + refs + recent events — **the dispatch contract**: an assignment is `brain` + id, fetched exact — plus `related`: one semantic hop using the title and description as the query, so the records near a task arrive without the agent composing anything, §8.3); `link {id, requires}` (refuses cycles). The ledger's first `add` generates its view descriptor |
-| `braind:state` | `{brain, op, collection?, ...}` with `op ∈ declare \| put \| get \| delete \| list \| collections` (a closed enum in the schema) | collections (§6): `declare {schema, description}` creates the collection and its indexes and generates its `view` descriptor (§8.3); `put {key, body}` validates against the schema and re-projects declared `project` fields under the brain's write lock (`projection: current \| deferred \| none`); `get` / `delete {key}` (delete drops the projection); `list {where?, limit?}` filtered on declared fields with the closed op vocabulary, `truncated` when more exist; `collections` lists every collection with its schema and count. Unknown fields, ops, and undeclared filter fields refuse |
+| `braind:plan` | `{brain, op, ...}` with `op ∈ add \| update \| get \| list \| link` | the ledger, one verb: `add {item_type, title, description?, priority?, requires?, data?}`; `update {id, status?, title?, description?, priority?, data?, add_refs?: [{type, ref}], note?, expect_status?}` (a status change or a note appends an event, description change re-projects, refs wire commits/records/files to the task); `list {item_type?, status?, ready?}` (`ready` runs the frontier query); `get {id, related?, brains?}` (row + deps + refs + the newest 20 events, with `events_truncated` and `events_total` when there are more — **the dispatch contract**: an assignment is `brain` + id, fetched exact — plus `related`: one semantic hop using the title and description as the query, so the records near a task arrive without the agent composing anything, §8.3); `link {id, requires}` (refuses cycles). The docket ops `claim \| release \| propose \| accept \| reject` take `note?` too, stored on the transition's event. Each argument is accepted only by the ops that consume it and refused elsewhere. An edit claim holds its worktree, and every claim one of its agent's slots, while in progress, blocked within its lease, or awaiting review. The ledger's first `add` generates its view descriptor |
+| `braind:state` | `{brain, op, collection?, ...}` with `op ∈ declare \| put \| get \| delete \| list \| collections` (a closed enum in the schema) | collections (§6): `declare {schema, description}` creates the collection and its indexes and generates its `view` descriptor (§8.3); `put {key, body}` validates against the schema and re-projects declared `project` fields under the brain's write lock (`projection: current \| deferred \| none`); `get` / `delete {key}` (delete drops the projection); `list {where?, limit?}` filtered on declared fields with the closed op vocabulary, `truncated` when more exist; `collections` lists every collection with its schema and count. Unknown fields, ops, undeclared filter fields, and filter values of the wrong type refuse |
 | `braind:query` | `{brain, sql, params?, limit?}` | read-only `SELECT` against one partition's `state.sqlite` (§6): authorizer-enforced, 2 s timeout, 1 MiB value cap, 128-byte LIKE/GLOB patterns, superlinear built-ins refused, 64 columns, 4 MiB result, row cap (default 100, max 1000), run off the async workers; returns `{columns, rows, truncated}`. The exact interface a `view` descriptor points the agent at |
 
 Export/import are **not tools**: a partition is a directory, so `cp`/rsync
@@ -644,7 +671,9 @@ was declared by the architect so there is nothing to translate.
 default — fields `id`, `item_type`, `title`, `status`, `priority`,
 `created_at`, `updated_at`; `ready` is the derived frontier) or a declared
 collection (its declared fields), with the same closed op vocabulary as
-`state list`. `where` alone pages through every match (each partition
+`state list`. A collection filter's value must have the field's declared
+type, and `contains` applies to `string` and `text` fields only; anything
+else refuses, naming the field and the expected type. `where` alone pages through every match (each partition
 contributes the rows the page can reach, no cap). With a query, the whole
 selection is ranked: up to 1,000 rows ride the projection search as an
 `IN` prefilter, a larger selection is ranked by a full scan of the
@@ -658,10 +687,20 @@ text — `where` alone lists them.
 **Crossing back from exact to semantic is pointers, not queries.** An item
 already carries refs to records, so `plan get` returns the knowledge
 grounding it, and its `related` block is one semantic hop. A record
-envelope, symmetrically, lists the items and documents that cite it as
-leads — the link index holds all three edge directions (row → record via
-`item_refs`; record → chunk range via `record` evidence; record → row via
-`record` evidence on a row ref).
+envelope, symmetrically, lists the ledger items and records that cite it
+as leads — the link index and `item_refs` between them hold all three edge
+directions (row → record via `item_refs`; record → chunk range via
+`record` evidence; record → row via `record` evidence on a row ref).
+`plan update add_refs` stores a `record` ref that names a record or chunk
+under the cited brain's canonical name and resolved entity id, as
+citations are stored, and refuses one that is not a pointer. An envelope
+caps these leads at five: citations covering the hit chunk first, then
+items and records in turn. `think {ref, view: "backlinks"}` pages the full
+set. Only the searched (or, on a follow, named or attached) partitions are
+consulted. A follow or a forget depends on the record's own brain: an
+attached partition that cannot be opened is named in the reply's
+`unsearched` (brain and reason) and the rest is answered; a partition
+named in `brains` that cannot be opened refuses.
 
 **View descriptors** are how a *question* reaches the vector space
 (projections are how a *row* does; both are kept — the envelope's pointer
@@ -702,7 +741,9 @@ an explicit `brains` list, or — for a dispatched agent's fresh session
 with nothing attached — the plan's own brain; up to five compact pointers
 (`ref` — a record for knowledge, the pointer itself for rows and views —
 `source`, `brain`, `title`, `score`), the item itself excluded,
-`related: false` to skip. An unavailable search is reported as
+`related: false` to skip. Only the pointers return, so no text budget
+applies: a long item description never crowds them out. An unavailable
+search is reported as
 `related: {error}`, never a failed exact read: the dispatch contract
 holds when the embedder does not.
 
@@ -726,7 +767,10 @@ everywhere:
   being smuggled into facts; closed status vocabularies stop facts being
   smuggled into state.
 - **Evidence contracts** exist per kind and by default *flag*
-  (`needs_evidence`). `learn {strict: true}` / `relearn {strict: true}`
+  (`needs_evidence`) and cap the stored confidence at 0.5 — `learn`,
+  `relearn` and `bus pin` alike, the seed tier exempt. Adding the evidence
+  later clears the flag; the confidence stays until a revision sets it.
+  `learn {strict: true}` / `relearn {strict: true}`
   refuse instead; `/create-brain` and `corpus import` always run strict.
   Ordinary session learns keep the flag — an agent may store a hypothesis
   at low confidence. `record` evidence satisfies the contracts of the
@@ -785,7 +829,9 @@ first, the span in the note): its chapter summary arrives before the
 book summary and before the other chapters'. Citations resolve inside the
 writing brain's lock, so a same-brain forget cannot land between the
 check and the publish. Every navigation response reports its token cost and honors the
-budget, so the agent always knows what a step costs before taking it.
+budget, so the agent always knows what a step costs before taking it. A
+page always holds at least one chunk, list entry or version, so paging
+advances even when one entry alone exceeds the budget.
 
 ### 8.6 The `/scheme` lifecycle
 
@@ -806,18 +852,28 @@ budget, so the agent always knows what a step costs before taking it.
 **think pipeline (v1):** encode query (dense + ColBERT, `tokio::join!`) →
 per attached brain, Lance search on `chunks.dense` with pushed-down
 predicates (window ∪ pinned, kind/topics/tags, min_confidence — all
-denormalized on chunks) → union top-K. The chunk set contains only
-current versions by construction (§5), so the top-K pool cannot be
-crowded by obsolete revisions; the shadow index is applied as a cheap
-residual filter covering only the crash window between a `records`
-append and its chunk delete → parallel small-K search of `state_index`
-tables (skipped when the query filters on record vocabulary, §6) →
+denormalized on chunks) → union top-K. The pool is measured in distinct
+records as well as candidates: it holds the K nearest, plus the nearest
+of each further record until K records are in it, and a partition whose
+nearest chunks come from few records is searched again without them, so
+one large source cannot occupy the pool. A search that had to leave a
+record out reports `truncated`. The chunk set contains only current
+versions by construction (§5), so obsolete revisions cannot crowd the
+pool; the shadow index is applied as a cheap residual filter covering
+only the crash window between a `records` append and its chunk delete →
+parallel search of `state_index` tables and of view descriptors at the
+same pool size (rows are skipped when the query filters on record
+vocabulary, §6) →
 MaxSim rerank (existing `Reranker`, f16 matrices decoded; an **empty**
 matrix — the write path's encoder-failure isolation — is a valid shape
 scoring 0, never an abort) →
-blend `0.7·z(MaxSim) + 0.1·conf + 0.1·recency + 0.1·utility` (utility
+blend `0.4·z(MaxSim) + 0.3·z(dense) + 0.1·conf + 0.1·recency + 0.1·utility`
+under bge-m3, and `0.7·z(MaxSim)` with no dense term under a dense model
+whose share has not been measured (utility
 now derived from feedback events) → envelope assembly under token budget
-with cursor paging and leads from `link_index` + topic neighbors, each
+with cursor paging and leads from `link_index` + topic neighbors (with
+no `budget_tokens`, the budget is sized to hold `n` ordinary results,
+never below 4096), each
 envelope a typed pointer with a `follow` hint; `view` hits run their
 query and inline the bounded result (§8.3). A `where` clause pre-filters
 the SQL side before its projections join the pool; `where` without
@@ -853,6 +909,31 @@ releasing the mutex, and poisons the partition handle (further writes
 refuse until reopen) if the catch-up itself fails — so a subsequent
 write can never mint a duplicate `rev`. No path loses data or publishes
 a chunkless current version.
+
+A publication runs in its own task, so a request dropped mid-way (a client
+that disconnects) cannot stop it between the `records` append and the
+`shadow` update; the next holder of the write mutex waits for it before
+reading. At open, the `lance_version` stamp is compared with the records
+table *before* intents are reconciled: completing one intent stamps the
+current version and must not vouch for other versions nothing indexed.
+
+**hard forget** — under the write mutex, in the same detached task: **(1)**
+record the intent (`pending_hard_forgets`) → **(2)** publish a tombstone
+that keeps only the entity id, kind, tier, reason and timestamps, flagged
+`forgotten` in its origin (title, body, topics, tags, links and evidence
+empty) → **(3)** delete every other `records` row and every `chunks` row
+of the entity → **(4)** compact, retrain the dense index if there is one,
+and prune all old table versions → **(5)** delete its feedback,
+`link_index`, `topic_index`, pending rows and non-ULID aliases from
+state.sqlite, `VACUUM`, and truncate the WAL → **(6)** clear the intent.
+Every intent found at open is completed the same way, so a crash finishes
+on the next open; a failed publish clears the intent, and a failed removal
+keeps it for the next open or `forget {hard: true}`. Every follow of a
+forgotten ref, in any view, returns only `{forgotten, tombstoned, kind,
+reason, rev, created_at}`, and `as_of` search does not see the entity.
+Removal covers the brain directory. It does not reach copies made outside
+it (markdown or knowledge-sync exports), or bus events, which name a
+record's ref and topic paths.
 
 ## 9. Bridges: the device-driver model
 
@@ -986,8 +1067,9 @@ and `brain-embed` unchanged; `braind` reborn as the thin daemon binary.
    `corpus import` · `help`; `migrate` and `reembed` run standalone under
    the home's lock, `corpus import` is an MCP client of the running
    daemon. **migrate** parses `brains/*/store/records.jsonl`, cross-checks
-   each snapshot against a replay of its journal (a lagging snapshot is
-   refused), collapses supersede chains under the head's id with the other
+   each snapshot against a replay of its journal (a missing or lagging
+   snapshot is refused by brain name; a journal that exists but cannot be
+   read is an error), collapses supersede chains under the head's id with the other
    members as aliases, embeds only current versions, rewrites links
    through the chain table to canonical pointers, maps `plan--x` →
    `plan/x`, pins `toolbox` + `personas`, and carries legacy records that
@@ -1006,10 +1088,16 @@ and `brain-embed` unchanged; `braind` reborn as the thin daemon binary.
    state resumes on rerun, and the daemon refuses a partition caught
    mid-swap; a rebuild in which any current record fails to embed is
    refused before the swap (the write path tolerates a vectorless chunk,
-   a rebuild must not trade a working index for one). **corpus import** reads markdown with a closed frontmatter
+   a rebuild must not trade a working index for one), and so is one with any
+   chunk or row projection lacking a ColBERT matrix, unless
+   `--allow-missing-matrices` accepts that. Current versions are re-chunked
+   from their record bodies, and records are encoded and committed in
+   batches. **corpus import** reads markdown with a closed frontmatter
    (title, kind, topics, tags, tier, confidence, summary, evidence; v0's
    requires/see_also/role_type ignored), learns strict with a
-   `path@sha256` file citation, and runs the blueprint for a file over
+   `path@sha256` file citation, revises under `--update` the record that
+   holds a title (refusing a changed `kind` or `tier`, which a revision
+   cannot carry), and runs the blueprint for a file over
    the body cap: the file as a `source`, the frontmatter `summary` as the
    record of its kind, grounded on the source's chunk range. The nine
    procedures ship in `seeds/braind/` (a skill owes a runnable command, so
@@ -1022,8 +1110,8 @@ and `brain-embed` unchanged; `braind` reborn as the thin daemon binary.
    text names retired verbs (`list_brains`, `suggest_brains`) and
    plan-as-brain, so it is rewritten for v1 first; the v0 `skills/`
    playbooks are superseded by `seeds/braind`.)*
-7. **P7 — client cutover**: plugin `.mcp.json` points at the v1 daemon
-   (same URL shape as v0, minus every session workaround); restructure
+7. **P7 — client cutover**: clients register the v1 daemon (minus every
+   v0 session workaround); restructure
    the plugin around the **nine user-facing skills** (§8.1) with the
    procedures seeded into `skills/braind` on first run (collapsing the v0
    `commands/` stubs + `skills/` playbooks), which also retires the
@@ -1034,18 +1122,15 @@ and `brain-embed` unchanged; `braind` reborn as the thin daemon binary.
    *(The repo half landed: `clients/claude-code` carries the nine skills
    as `skills/<name>/SKILL.md` contracts (invoked `/braind:<name>`; each
    fetches its procedure from `skills/braind`, and says how to seed it if
-   missing), the v0 `commands/` stubs are gone, `.mcp.json` declares the
-   `brains` server with a `headersHelper` that reads the token from the
-   home at connect time (`BRAIND_URL` / `BRAIND_HOME` override), the
+   missing), the v0 `commands/` stubs are gone, the plugin declares no MCP
+   server (`install.sh` registers `brains` for Claude Code as the stdio
+   shim), the
    `braind-agent` speaks the v1 dispatch contract (`plan get` first,
    explicit scope, typed pointers), the personas are rewritten for the
    v1 surface and import through the blueprint, and `smoke.sh` grows the
    live round trip (gated on the server exposing the v1 verbs; a
-   models-free `smoke_daemon` example serves it in tests). Tool names
-   depend on the registrant — `mcp__brains__*` user-scope,
-   `mcp__plugin_braind_brains__*` plugin-provided, deduplicated by
-   endpoint with user scope winning — so the skills accept both and the
-   cutover registers exactly one. The host half landed on onyx on
+   models-free `smoke_daemon` example serves it in tests). Tools are
+   `mcp__brains__*` from that one user-scope registration. The host half landed on onyx on
    2026-10-15: v1 replaced the v0 unit on the same port, `~/.braind` was
    migrated fresh (13 brains, 3,008 entities, 0 unresolved links; v0 is
    kept at `~/.braind-v0` with its units, binaries and client pieces
@@ -1064,7 +1149,7 @@ the abstraction is real, and it must not grow past three until they say so.
 ## 12. Decided-by-default (flag if you disagree)
 
 - ColBERT matrices stored **f16** (space halves; MaxSim delta negligible).
-- **Flat scan** below ~50k chunks; IVF at compaction beyond that.
+- **Flat scan** below ~50k chunks; IVF (`braind index`) beyond that.
 - Ledger `status` vocabulary is closed at five values (`open`,
   `in_progress`, `blocked`, `done`, `dropped` — readiness is derived,
   never stored); `item_type` is a free slug; `data` JSON is the escape
@@ -1139,7 +1224,7 @@ the abstraction is real, and it must not grow past three until they say so.
   race — finalized in P4.
 - **One binary, subcommands**: `braind` (serve, the default) plus
   `braind corpus import`, `braind migrate` (v0 stores), `braind reembed`,
-  `braind distill`, `braind connect` — the non-serve subcommands run as
+  `braind maintain`, `braind distill`, `braind connect` — the non-serve subcommands run as
   MCP clients of the daemon, or standalone by taking `braind.lock` while
   it is down. `connect` is a stdio MCP server relayed to the daemon, for
   clients that cannot run a headersHelper (Codex, agy): the token stays

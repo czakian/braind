@@ -8,7 +8,7 @@
     {
       "name": "braind",
       "source": "./clients/claude-code",
-      "description": "braind v1 client: the nine knowledge skills, the braind-agent dispatch definition, and the host daemon's MCP server."
+      "description": "braind v1 client: the nine knowledge skills, and the braind-agent dispatch definition. The daemon's MCP server is registered by install.sh."
     }
   ]
 }

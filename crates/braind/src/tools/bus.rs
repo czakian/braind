@@ -24,7 +24,9 @@
 //! arg-level and transport-level keys can never collide. A retry
 //! with the same id and payload replays the stored result (the
 //! original `ref`, one event) on every transport; the same id with
-//! a different payload refuses. There is no second dedupe.
+//! a different payload refuses. There is no second dedupe. A refusal
+//! that may pass on its own (rate caps, a busy or failing store)
+//! stores nothing, so the same id retries the append.
 
 use brain_store::partition::PartitionKind;
 use brain_store::{EventClass as StoreClass, NewEvent, ReceiptClaim};
@@ -52,7 +54,7 @@ const INBOX_MAX: usize = 500;
 enum BusOp {
     /// Append one event to a brain's log.
     Publish,
-    /// Inbox page (never advances the cursor).
+    /// Inbox page (never advances the cursor); truncated/remaining report what it left.
     Inbox,
     /// Advance the cursor over event_ids.
     Ack,
@@ -165,9 +167,11 @@ struct BusArgs {
     #[serde(default)]
     /// ack: assignment generation for a group delivery.
     generation: Option<u64>,
+    // Optional only in the schema: an omitted set is refused, so a
+    // call that forgot it can never clear the stored one.
     #[serde(default)]
-    /// subscribe: subscription set (brain/prefix or `group:<name>=<filter>`).
-    subscriptions: Vec<String>,
+    /// subscribe: required; replaces the stored set (brain/prefix or `group:<name>=<filter>`), [] clears.
+    subscriptions: Option<Vec<String>>,
 }
 
 fn bus_err(e: BusError) -> ToolError {
@@ -202,11 +206,15 @@ fn digest_json(digest: &InboxDigest) -> Value {
     for (class, n) in digest.counts() {
         counts.insert(class.as_str().to_string(), json!(n));
     }
-    json!({
+    let mut v = json!({
         "counts": counts,
         "items": digest.items().iter().map(item_json).collect::<Vec<_>>(),
         "truncated": digest.truncated(),
-    })
+    });
+    if !digest.notices().is_empty() {
+        v["notices"] = json!(digest.notices());
+    }
+    v
 }
 
 /// The receipt payload fingerprint for one logical publish:
@@ -250,9 +258,14 @@ pub async fn bus(state: &AppState, session_id: &str, args: Value) -> Result<Valu
         BusOp::Delegate => delegate(state, session_id, a).await,
         BusOp::Inbox => {
             let limit = a.limit.unwrap_or(INBOX_DEFAULT).clamp(1, INBOX_MAX);
-            let items = state.inbox_page(session_id, limit).await.map_err(bus_err)?;
+            let page = state
+                .inbox_page_with_remaining(session_id, limit)
+                .await
+                .map_err(bus_err)?;
             Ok(json!({
-                "items": items.iter().map(item_json).collect::<Vec<_>>(),
+                "items": page.items.iter().map(item_json).collect::<Vec<_>>(),
+                "truncated": page.remaining > 0,
+                "remaining": page.remaining,
             }))
         }
         BusOp::Ack => {
@@ -279,14 +292,17 @@ pub async fn bus(state: &AppState, session_id: &str, args: Value) -> Result<Valu
             Ok(json!({ "acked": a.event_ids }))
         }
         BusOp::Subscribe => {
+            let subscriptions = a
+                .subscriptions
+                .ok_or_else(|| refuse("bus subscribe requires subscriptions (pass [] to clear)"))?;
             // Refusal-at-subscribe: validate syntax and group scope
             // BEFORE any durable subscription state is written, so a
             // refused subscribe leaves the stored set untouched.
             state
-                .precheck_subscriptions(&a.subscriptions)
+                .precheck_subscriptions(&subscriptions)
                 .map_err(bus_err)?;
             state
-                .set_subscriptions(session_id, a.subscriptions.clone())
+                .set_subscriptions(session_id, subscriptions.clone())
                 .map_err(|e| refuse(e.to_string()))?;
             let (groups, joins) = state
                 .ensure_group_membership_at_tail_joins(session_id)
@@ -306,7 +322,7 @@ pub async fn bus(state: &AppState, session_id: &str, args: Value) -> Result<Valu
                 .iter()
                 .map(|(n, j)| (n.clone(), json!(j.starts_at_live_tail)))
                 .collect();
-            Ok(json!({ "subscriptions": a.subscriptions, "groups": names,
+            Ok(json!({ "subscriptions": subscriptions, "groups": names,
                         "starts_at_live_tail": starts_at_live_tail }))
         }
         BusOp::ReadAck => {
@@ -519,10 +535,19 @@ async fn publish(state: &AppState, session_id: &str, a: BusArgs) -> Result<Value
                 .to_string(),
         })
     });
-    // Completion commits before the caller sees the result — for a
-    // refusal too, exactly as the transport receipts store it, so
-    // the retry replays the same outcome instead of re-deciding.
+    // Completion commits before the caller sees the result, for a
+    // refusal the request itself decides too, so the retry replays
+    // the same outcome instead of re-deciding. A passing refusal
+    // wrote nothing and releases the claim, so the same id retries.
     if let Some(key) = &receipt_key {
+        if matches!(&outcome, Err(ToolError::Store(e)) if e.is_transient()) {
+            // A claim that cannot be released reads as indeterminate
+            // on retry; the caller still gets the refusal itself.
+            if let Err(e) = state.registry.receipt_release(session_id, key) {
+                tracing::warn!(error = %e, "could not release a refused publish receipt");
+            }
+            return outcome;
+        }
         let (result_json, is_error) = match &outcome {
             Ok(v) => (v.to_string(), false),
             Err(e) => (json!({ "error": e.to_string() }).to_string(), true),
@@ -1078,10 +1103,23 @@ async fn pin(state: &AppState, session_id: &str, a: BusArgs) -> Result<Value> {
     if let Some(pin) = &paired {
         match brain.partition.resolve(&pin.decision_entity)? {
             Some(shadow) if !shadow.tombstoned => {
-                return Ok(json!({
-                    "ref": record_ref(&name, &pin.decision_entity),
-                    "event_ref": ev_ref,
-                }));
+                let version = &shadow.current_version_id;
+                let rows = brain
+                    .knowledge
+                    .fetch_records(std::slice::from_ref(version))
+                    .await?;
+                let decision = rows
+                    .first()
+                    .ok_or_else(|| refuse(format!("version {version} vanished")))?;
+                let unembedded = brain.knowledge.version_chunk_count(version).await?
+                    - brain.knowledge.searchable_chunk_count(version).await?;
+                return Ok(pin_reply(
+                    &name,
+                    &pin.decision_entity,
+                    &ev_ref,
+                    decision.needs_evidence,
+                    unembedded,
+                ));
             }
             Some(_) => {
                 return Err(refuse(format!(
@@ -1126,7 +1164,7 @@ async fn pin(state: &AppState, session_id: &str, a: BusArgs) -> Result<Value> {
         interactive_ok: false,
     }];
     let verdict = check_standards(Kind::Decision, &body, &evidence, false)?;
-    resolve_record_evidence(state, &mut evidence, &verdict.record_pointers).await?;
+    let grounding = ground_evidence(state, "learned", &verdict, &mut evidence, 0.7).await?;
 
     // Pair first, publish second: from here a crash leaves a
     // discoverable half-pin the next pin completes, above.
@@ -1147,7 +1185,7 @@ async fn pin(state: &AppState, session_id: &str, a: BusArgs) -> Result<Value> {
                 .decision_entity
         }
     };
-    super::learn::publish_new_record(
+    let published = super::learn::publish_new_record(
         state,
         session_id,
         &session,
@@ -1161,16 +1199,36 @@ async fn pin(state: &AppState, session_id: &str, a: BusArgs) -> Result<Value> {
             tier: "learned".to_string(),
             topics: event.tags.clone(),
             tags: vec![],
-            confidence: 0.7,
-            needs_evidence: verdict.needs_evidence,
+            confidence: grounding.confidence,
+            needs_evidence: grounding.needs_evidence,
             evidence,
             links: vec![],
             query: None,
         },
     )
     .await?;
-    Ok(json!({
-        "ref": record_ref(&name, &entity_id),
-        "event_ref": ev_ref,
-    }))
+    Ok(pin_reply(
+        &name,
+        &entity_id,
+        &ev_ref,
+        grounding.needs_evidence,
+        published.unembedded_chunks,
+    ))
+}
+
+/// What a pin reports, on the call that publishes and on every retry.
+fn pin_reply(
+    name: &BrainName,
+    entity_id: &str,
+    event_ref: &str,
+    needs_evidence: bool,
+    unembedded_chunks: usize,
+) -> Value {
+    json!({
+        "ref": record_ref(name, entity_id),
+        "event_ref": event_ref,
+        "needs_evidence": needs_evidence,
+        "search": super::learn::search_state(unembedded_chunks),
+        "unembedded_chunks": unembedded_chunks,
+    })
 }

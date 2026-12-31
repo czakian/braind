@@ -939,6 +939,10 @@ impl DecisionProvider for OpenAiDecisionsProvider {
         &self.cfg.model
     }
 
+    fn endpoint(&self) -> Option<&str> {
+        Some(&self.cfg.endpoint)
+    }
+
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             max_questions: MAX_OPENAI_DECISIONS_QUESTIONS,

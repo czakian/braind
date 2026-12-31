@@ -10,9 +10,8 @@ tool list):
 
 ToolSearch "+brains think learn relearn forget plan state query"
 
-(The server is `brains`: its tools are `mcp__brains__<verb>` when it is
-registered for the user, `mcp__plugin_braind_brains__<verb>` when the
-plugin provides it — load whichever exist.) Everything you write is
+(The server is `brains`, registered for the user by `install.sh`: its
+tools are `mcp__brains__<verb>`.) Everything you write is
 immediately searchable by every other agent; everything prior agents
 learned is one `think` away.
 

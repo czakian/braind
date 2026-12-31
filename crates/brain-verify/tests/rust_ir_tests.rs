@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use brain_decide::{DecisionAnswer, DecisionQuestion, FixtureProvider};
 use brain_verify::{
-    build_rubric_v2_request, compute_llbc_target_provenance, discover_kani_harnesses_checked,
+    build_rubric_v2_request, classify_contract_status, compute_llbc_target_provenance,
+    discover_kani_harnesses_checked, ContractStatus,
     execute_trusted_repo_tool, has_any_check, inspect_rust_ir, resolve_contained_cargo_package,
     resolve_user_tool, triage_v2, CoverageState, DomainSpec, IncompleteReason, LlvmSymbolState,
     Obs, ObligationOrigin, PanicKind, PanicPolicy, ProofGoalSpec, ProveRsConfig, RustIrOptions,
@@ -666,7 +667,8 @@ pub fn c3(x: u32) -> u32 { helper(x.saturating_add(3)) }
     assert_eq!(rep_bin.coverage, CoverageState::SupportedConfirmed);
     assert!(rep_bin.checks.mir_complete);
 
-    // Honest fan-in: Pass B alone returns Incomplete(TargetSliceOnly), Pass C returns Complete(3).
+    // Honest fan-in: Pass B alone returns Incomplete(TargetSliceOnly). Pass C counts
+    // the three callers, as a lower bound because `helper` is public.
     let rep_slice = inspect_rust_ir(
         dir.path(),
         "helper",
@@ -695,12 +697,32 @@ pub fn c3(x: u32) -> u32 { helper(x.saturating_add(3)) }
         &cfg,
     )
     .unwrap();
-    assert_eq!(rep_full.fan_in_obs, Obs::Complete(3));
+    assert_eq!(
+        rep_full.fan_in_obs,
+        Obs::Incomplete {
+            reason: IncompleteReason::UncountedCallersPossible { lower_bound: 3 }
+        }
+    );
+}
+
+/// A test whose tool is missing fails, so it is never reported as passed
+/// without having run; `BRAIND_ALLOW_MISSING_TEST_TOOLS=1` accepts the gap and
+/// skips it instead.
+fn require_tool(name: &str) -> bool {
+    let found = resolve_user_tool(name).is_file();
+    if !found {
+        assert!(
+            std::env::var_os("BRAIND_ALLOW_MISSING_TEST_TOOLS").is_some(),
+            "this test needs {name}; set BRAIND_ALLOW_MISSING_TEST_TOOLS=1 to skip it"
+        );
+        eprintln!("SKIPPED: needs {name}");
+    }
+    found
 }
 
 #[test]
 fn kani_list_discovers_known_harness_without_dirtying_crate() {
-    if !brain_verify::resolve_user_tool("cargo-kani").is_file() {
+    if !require_tool("cargo-kani") {
         return;
     }
     let dir = tempdir().unwrap();
@@ -817,7 +839,12 @@ pub fn real_caller(x: Option<u32>) -> u32 {
     .unwrap();
     assert!(rep.checks.mir_complete, "{rep:?}");
     assert_eq!(rep.checks.known_mir_and_attributed.unwrap_or_expect, 1);
-    assert_eq!(rep.fan_in_obs, Obs::Complete(1));
+    assert_eq!(
+        rep.fan_in_obs,
+        Obs::Incomplete {
+            reason: IncompleteReason::UncountedCallersPossible { lower_bound: 1 }
+        }
+    );
 }
 
 #[test]
@@ -986,4 +1013,448 @@ pub fn second_fn(o: MyStruct) -> u32 { o.x.saturating_add(1) }
     .unwrap();
     assert_eq!(full_prov.decl_source_file, "src/lib.rs");
     assert_eq!(Some(full_prov.impl_digest), ir.target_impl_digest);
+}
+
+fn pass_c_report(dir: &Path, symbol: &str) -> brain_verify::RustIrReport {
+    let cfg = ProveRsConfig {
+        trusted_repo_roots: vec![dir.to_path_buf()],
+        default_ir_timeout_secs: 90,
+        ..Default::default()
+    };
+    inspect_rust_ir(
+        dir,
+        symbol,
+        &RustIrOptions {
+            run_clippy: false,
+            run_pass_c: true,
+            ..Default::default()
+        },
+        &cfg,
+    )
+    .unwrap()
+}
+
+#[test]
+fn trait_method_and_function_pointer_calls_are_unresolved_dispatch() {
+    let dir = tempdir().unwrap();
+    make_fixture_crate(
+        dir.path(),
+        r#"
+pub trait Shape {
+    fn area(&self) -> u32;
+}
+#[inline(never)]
+pub fn total<T: Shape>(a: &T) -> u32 {
+    a.area()
+}
+#[inline(never)]
+pub fn apply(f: fn(u32) -> u32, x: u32) -> u32 {
+    f(x)
+}
+"#,
+    );
+
+    for symbol in ["total", "apply"] {
+        let rep = pass_c_report(dir.path(), symbol);
+        assert!(
+            rep.checks
+                .incomplete_reasons
+                .contains(&IncompleteReason::UnresolvedDynamicCall),
+            "{symbol}: {:?}",
+            rep.checks.incomplete_reasons
+        );
+        assert!(!rep.checks.mir_complete, "{symbol}");
+        assert_ne!(rep.coverage, CoverageState::SupportedConfirmed, "{symbol}");
+    }
+    assert!(pass_c_report(dir.path(), "apply").has_dyn_dispatch);
+}
+
+fn no_panic_status(rep: &brain_verify::RustIrReport) -> ContractStatus {
+    classify_contract_status(
+        &DomainSpec::Unrestricted,
+        &PanicPolicy::NoPanic,
+        &rep.checks,
+        &BTreeMap::new(),
+    )
+    .0
+}
+
+#[test]
+fn indexing_and_range_slicing_calls_are_bounds_sites() {
+    let dir = tempdir().unwrap();
+    make_fixture_crate(
+        dir.path(),
+        r#"
+#[inline(never)]
+pub fn nth(v: &Vec<u32>, i: usize) -> u32 {
+    v[i]
+}
+#[inline(never)]
+pub fn set_nth(v: &mut Vec<u32>, i: usize) {
+    v[i] = 1
+}
+#[inline(never)]
+pub fn mid(v: &Vec<u32>, a: usize, b: usize) -> &[u32] {
+    &v[a..b]
+}
+#[inline(never)]
+pub fn mid_bytes(s: &[u8], a: usize, b: usize) -> &[u8] {
+    &s[a..b]
+}
+"#,
+    );
+    for symbol in ["nth", "set_nth", "mid", "mid_bytes"] {
+        let rep = pass_c_report(dir.path(), symbol);
+        assert_eq!(
+            rep.checks.known_mir_and_attributed.bounds, 1,
+            "{symbol}: {:?}",
+            rep.checks
+        );
+        assert!(rep.checks.mir_complete, "{symbol}: {:?}", rep.checks);
+        assert_eq!(
+            no_panic_status(&rep),
+            ContractStatus::ImplOrContractObligation(PanicKind::Bounds),
+            "{symbol}"
+        );
+    }
+    let surviving = pass_c_report(dir.path(), "mid_bytes").checks.surviving_opt_checks;
+    assert!(surviving.bounds >= 1, "{surviving:?}");
+}
+
+#[test]
+fn callee_panics_are_walked_or_the_census_is_incomplete() {
+    let dir = tempdir().unwrap();
+    make_fixture_crate(
+        dir.path(),
+        r#"
+#[inline(never)]
+fn divide(x: u32, y: u32) -> u32 {
+    x / y
+}
+#[inline(never)]
+pub fn through_helper(x: u32, y: u32) -> u32 {
+    divide(x, y)
+}
+pub struct Meter(pub u32);
+impl Meter {
+    #[inline(never)]
+    pub fn per(&self, y: u32) -> u32 {
+        self.0 / y
+    }
+}
+#[inline(never)]
+pub fn through_method(m: &Meter, y: u32) -> u32 {
+    m.per(y)
+}
+pub struct Fuse;
+impl Drop for Fuse {
+    fn drop(&mut self) {
+        panic!("blown");
+    }
+}
+#[inline(never)]
+pub fn through_drop(_fuse: Fuse) {}
+#[inline(never)]
+pub fn through_std(v: &mut [u32], w: &[u32]) {
+    v.copy_from_slice(w)
+}
+#[inline(never)]
+pub fn total_std(x: Option<u32>, s: &[u32]) -> usize {
+    let mut n = x.unwrap_or(0).saturating_add(1) as usize;
+    for e in s.iter() {
+        n = n.saturating_add(*e as usize);
+    }
+    for i in 0..s.len() {
+        n = n.wrapping_add(i);
+    }
+    n
+}
+"#,
+    );
+
+    let walked = pass_c_report(dir.path(), "through_helper");
+    assert_eq!(
+        walked.checks.known_mir_and_attributed.div_by_zero, 1,
+        "{:?}",
+        walked.checks
+    );
+    assert!(walked.checks.mir_complete, "{:?}", walked.checks);
+    assert_eq!(
+        no_panic_status(&walked),
+        ContractStatus::ImplOrContractObligation(PanicKind::DivByZero)
+    );
+
+    for symbol in ["through_method", "through_drop", "through_std"] {
+        let rep = pass_c_report(dir.path(), symbol);
+        assert!(!rep.checks.mir_complete, "{symbol}: {:?}", rep.checks);
+        assert!(
+            rep.checks
+                .incomplete_reasons
+                .iter()
+                .any(|r| matches!(r, IncompleteReason::UnanalyzedCallee { .. })),
+            "{symbol}: {:?}",
+            rep.checks
+        );
+        assert_ne!(
+            no_panic_status(&rep),
+            ContractStatus::NoObservedPanics,
+            "{symbol}"
+        );
+    }
+
+    let clean = pass_c_report(dir.path(), "total_std");
+    assert!(clean.checks.mir_complete, "{:?}", clean.checks);
+    assert_eq!(no_panic_status(&clean), ContractStatus::NoObservedPanics);
+}
+
+#[test]
+fn a_panic_that_unwinds_through_a_cleanup_block_is_counted() {
+    let dir = tempdir().unwrap();
+    make_fixture_crate(
+        dir.path(),
+        r#"
+#[inline(never)]
+pub fn guarded(n: u32) -> usize {
+    let v: Vec<u32> = Vec::new();
+    if n > 3 {
+        panic!("too large");
+    }
+    v.len()
+}
+"#,
+    );
+    let rep = pass_c_report(dir.path(), "guarded");
+    assert_eq!(
+        rep.checks.known_mir_and_attributed.explicit_panic, 1,
+        "{:?}",
+        rep.checks
+    );
+    assert!(rep.checks.mir_complete, "{:?}", rep.checks);
+}
+
+#[test]
+fn backend_modeled_std_methods_do_not_block_coverage() {
+    let dir = tempdir().unwrap();
+    make_fixture_crate(
+        dir.path(),
+        r#"
+#[inline(never)]
+pub fn option_ops(x: Option<u32>) -> Result<u32, u32> {
+    let mut y = x.map(Some).unwrap_or(None);
+    if y.is_some() && !y.is_none() {
+        return y.take().ok_or(0);
+    }
+    Ok(x.unwrap())
+}
+#[inline(never)]
+pub fn result_ops(x: Result<u32, u32>, y: Result<u32, u32>) -> u32 {
+    if x.is_ok() {
+        x.map_err(Some).unwrap_or(0)
+    } else {
+        y.expect("present")
+    }
+}
+#[inline(never)]
+pub fn vec_ops(xs: &[u32]) -> usize {
+    let mut v: Vec<u32> = Vec::with_capacity(xs.len());
+    v.push(1);
+    v.extend_from_slice(xs);
+    v.insert(0, 2);
+    v.resize(8, 0);
+    let w: Vec<u32> = Vec::new();
+    if v.is_empty() || w.is_empty() {
+        return 0;
+    }
+    v.len()
+}
+#[inline(never)]
+pub fn slice_ops(xs: &mut [u32], ys: &[u32]) -> Option<u32> {
+    if ys.is_empty() || ys.contains(&0) {
+        return None;
+    }
+    xs.swap(0, 1);
+    xs.reverse();
+    xs.fill(0);
+    xs.copy_from_slice(ys);
+    let (a, _) = ys.split_at(1);
+    let copy = a.to_vec();
+    ys.get(copy.len()).map(|y| *y)
+}
+#[inline(never)]
+pub fn iter_ops(ys: &[u32]) -> u32 {
+    let mut total = 0u32;
+    for y in ys.iter() {
+        total = total.wrapping_add(*y);
+    }
+    total
+}
+#[inline(never)]
+pub fn range_ops(n: u32) -> u32 {
+    let mut total = 0u32;
+    for i in 0..n {
+        total = total.wrapping_add(i);
+    }
+    total
+}
+#[inline(never)]
+pub fn unmodeled(v: &mut Vec<u32>) {
+    v.truncate(1)
+}
+"#,
+    );
+    for symbol in [
+        "option_ops",
+        "result_ops",
+        "vec_ops",
+        "slice_ops",
+        "iter_ops",
+        "range_ops",
+    ] {
+        let rep = pass_c_report(dir.path(), symbol);
+        assert_eq!(
+            rep.coverage,
+            CoverageState::SupportedConfirmed,
+            "{symbol}: {:?}",
+            rep.coverage_reasons
+        );
+    }
+    assert_eq!(
+        pass_c_report(dir.path(), "unmodeled").coverage,
+        CoverageState::Blocked
+    );
+}
+
+#[test]
+fn local_code_handed_to_std_methods_is_walked() {
+    let dir = tempdir().unwrap();
+    make_fixture_crate(
+        dir.path(),
+        r#"
+fn peek(v: u32) -> u32 {
+    let all = [v];
+    unsafe { *all.get_unchecked(0) }
+}
+#[inline(never)]
+pub fn unsafe_item(x: Option<u32>) -> Option<u32> {
+    x.map(peek)
+}
+#[inline(never)]
+pub fn unsafe_item_again(x: Option<u32>) -> Option<u32> {
+    x.map(peek)
+}
+#[inline(never)]
+pub fn dynamic_closure(x: Option<u32>, f: fn(u32) -> u32) -> Option<u32> {
+    x.map(|v| f(v))
+}
+pub struct Sly(u32);
+impl Clone for Sly {
+    fn clone(&self) -> Self {
+        Sly(peek(self.0))
+    }
+}
+#[inline(never)]
+pub fn unsafe_clone(v: &Vec<Sly>) -> Vec<Sly> {
+    v.clone()
+}
+"#,
+    );
+    for symbol in ["unsafe_item", "unsafe_item_again", "unsafe_clone"] {
+        let rep = pass_c_report(dir.path(), symbol);
+        assert!(rep.has_unsafe_body, "{symbol}: {:?}", rep.coverage_reasons);
+        assert_eq!(rep.coverage, CoverageState::Blocked, "{symbol}");
+    }
+    let rep = pass_c_report(dir.path(), "dynamic_closure");
+    assert!(rep.has_dyn_dispatch, "{:?}", rep.coverage_reasons);
+    assert_ne!(rep.coverage, CoverageState::SupportedConfirmed);
+}
+
+#[test]
+fn types_with_interior_mutability_are_reported() {
+    let dir = tempdir().unwrap();
+    make_fixture_crate(
+        dir.path(),
+        r#"
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::AtomicUsize;
+pub struct Ledger {
+    pub entries: RefCell<u32>,
+}
+pub struct Outer {
+    pub inner: Vec<Ledger>,
+}
+pub struct Plain {
+    pub total: u32,
+}
+#[inline(never)]
+pub fn by_reference(c: &Cell<u32>) -> usize {
+    let _ = c;
+    1
+}
+#[inline(never)]
+pub fn by_field(o: &Outer) -> usize {
+    o.inner.len()
+}
+#[inline(never)]
+pub fn local_only() -> usize {
+    let hits: Option<AtomicUsize> = None;
+    match hits {
+        Some(_) => 1,
+        None => 0,
+    }
+}
+#[inline(never)]
+pub fn plain(p: &Plain) -> u32 {
+    p.total
+}
+"#,
+    );
+    for symbol in ["by_reference", "by_field", "local_only"] {
+        let rep = pass_c_report(dir.path(), symbol);
+        assert!(rep.has_interior_mut, "{symbol}: {:?}", rep.coverage_reasons);
+        assert_ne!(rep.coverage, CoverageState::SupportedConfirmed, "{symbol}");
+    }
+    assert!(!pass_c_report(dir.path(), "plain").has_interior_mut);
+}
+
+#[test]
+fn fan_in_is_complete_only_when_every_caller_is_a_counted_direct_call() {
+    let dir = tempdir().unwrap();
+    make_fixture_crate(
+        dir.path(),
+        r#"
+fn private(x: u32) -> u32 { x.wrapping_add(1) }
+pub(crate) fn crate_only(x: u32) -> u32 { x.wrapping_add(2) }
+pub fn public(x: u32) -> u32 { x.wrapping_add(3) }
+pub fn public_unused(x: u32) -> u32 { x.wrapping_add(4) }
+fn passed_to_std(x: u32) -> u32 { x.wrapping_add(5) }
+fn coerced(x: u32) -> u32 { x.wrapping_add(6) }
+fn in_table(x: u32) -> u32 { x.wrapping_add(7) }
+#[no_mangle]
+extern "C" fn exported(x: u32) -> u32 { x.wrapping_add(8) }
+
+pub static TABLE: [fn(u32) -> u32; 1] = [in_table];
+pub fn one(x: u32) -> u32 {
+    private(x) + crate_only(x) + public(x) + passed_to_std(x) + exported(x)
+}
+pub fn two(x: u32) -> u32 { private(x) }
+pub fn hand_over(x: Option<u32>) -> Option<u32> { x.map(passed_to_std) }
+pub fn pointer() -> fn(u32) -> u32 { coerced }
+"#,
+    );
+    let at_least = |lower_bound| Obs::Incomplete {
+        reason: IncompleteReason::UncountedCallersPossible { lower_bound },
+    };
+    for (symbol, expected) in [
+        ("private", Obs::Complete(2)),
+        ("crate_only", Obs::Complete(1)),
+        ("public", at_least(1)),
+        ("public_unused", at_least(0)),
+        ("passed_to_std", at_least(1)),
+        ("coerced", at_least(0)),
+        ("in_table", at_least(0)),
+        ("exported", at_least(1)),
+    ] {
+        let rep = pass_c_report(dir.path(), symbol);
+        assert_eq!(rep.fan_in_obs, expected, "{symbol}: {rep:?}");
+    }
 }

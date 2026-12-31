@@ -5,6 +5,11 @@
 //! payload-enum discriminants (`E0732`) so Charon and Aeneas extract it
 //! directly into Lean 4 with zero `core.fmt` axioms.
 //!
+//! An unanswered signal (`Absent` or `Unknown`) is never scored as zero. A
+//! weighted mean renormalises over the signals present, and a score whose
+//! dominant signal is unanswered is `Unassessed`. Compiler facts (coverage,
+//! loops, check sites) always count.
+//!
 //! Error codes returned in `Err(u8)`:
 //! - `1`: any `Signal::Known(v)` or basis-point input exceeds `10_000`.
 
@@ -121,6 +126,21 @@ fn sig0(s: Signal) -> u16 {
     }
 }
 
+fn is_known(s: Signal) -> bool {
+    match s {
+        Signal::Known(_) => true,
+        Signal::Absent | Signal::Unknown => false,
+    }
+}
+
+/// The weight of a signal in a weighted mean: zero when it is unanswered.
+fn known_weight(s: Signal, w: u16) -> u16 {
+    match s {
+        Signal::Known(_) => w,
+        Signal::Absent | Signal::Unknown => 0,
+    }
+}
+
 fn missing_bit(s: Signal) -> u8 {
     match s {
         Signal::Known(_) => 0,
@@ -197,9 +217,9 @@ pub fn eval_triage_v2(inp: TriageKernelInput) -> Result<TriageKernelOut, u8> {
             10_000,
             2,
             sig0(inp.non_vacuous),
-            1,
+            known_weight(inp.non_vacuous, 1),
             sig0(inp.postcond_rejects_trivial),
-            1,
+            known_weight(inp.postcond_rejects_trivial, 1),
         )),
     };
 
@@ -207,9 +227,18 @@ pub fn eval_triage_v2(inp: TriageKernelInput) -> Result<TriageKernelOut, u8> {
         ScoreOut::Unassessed
     } else if !inp.checks.surviving_opt_any {
         ScoreOut::Assessed(0)
+    } else if !is_known(inp.payoff_elision) {
+        ScoreOut::Unassessed
     } else {
         ScoreOut::Assessed(mul_bp(
-            wavg3(10_000, 1, sig0(inp.payoff_elision), 6, sig0(inp.blast_radius), 3),
+            wavg3(
+                10_000,
+                1,
+                sig0(inp.payoff_elision),
+                6,
+                sig0(inp.blast_radius),
+                known_weight(inp.blast_radius, 3),
+            ),
             f_bp,
         ))
     };
@@ -222,33 +251,62 @@ pub fn eval_triage_v2(inp: TriageKernelInput) -> Result<TriageKernelOut, u8> {
         } => {
             if !has_loops && !is_recursive {
                 ScoreOut::Assessed(0)
+            } else if !is_known(inp.payoff_halting) {
+                ScoreOut::Unassessed
             } else {
                 ScoreOut::Assessed(mul_bp(
-                    wavg3(10_000, 1, sig0(inp.payoff_halting), 6, sig0(inp.blast_radius), 3),
+                    wavg3(
+                        10_000,
+                        1,
+                        sig0(inp.payoff_halting),
+                        6,
+                        sig0(inp.blast_radius),
+                        known_weight(inp.blast_radius, 3),
+                    ),
                     f_bp,
                 ))
             }
         }
     };
 
-    let envelope_retry_payoff = ScoreOut::Assessed(wavg2(
-        sig0(inp.payoff_retry),
-        7,
-        sig0(inp.blast_radius),
-        3,
-    ));
+    let envelope_retry_payoff = if !is_known(inp.payoff_retry) {
+        ScoreOut::Unassessed
+    } else {
+        ScoreOut::Assessed(wavg2(
+            sig0(inp.payoff_retry),
+            7,
+            sig0(inp.blast_radius),
+            known_weight(inp.blast_radius, 3),
+        ))
+    };
 
     let upstack_refinement_payoff = match inp.fan_in_obs {
         ObsU32::Incomplete => ScoreOut::Unassessed,
-        ObsU32::Complete(_) => ScoreOut::Assessed(mul_bp(
-            wavg2(sig0(inp.payoff_fast_path), 5, sig0(inp.payoff_upstream), 5),
-            f_bp,
-        )),
+        ObsU32::Complete(_) => {
+            if !is_known(inp.payoff_fast_path) && !is_known(inp.payoff_upstream) {
+                ScoreOut::Unassessed
+            } else {
+                ScoreOut::Assessed(mul_bp(
+                    wavg2(
+                        sig0(inp.payoff_fast_path),
+                        known_weight(inp.payoff_fast_path, 5),
+                        sig0(inp.payoff_upstream),
+                        known_weight(inp.payoff_upstream, 5),
+                    ),
+                    f_bp,
+                ))
+            }
+        }
     };
 
+    // An unanswered signal reads as zero here, so it never wins the maximum.
     let oracle = sig0(inp.has_exec_oracle);
     let meta = sig0(inp.has_metamorphic);
-    let proptest_fit = ScoreOut::Assessed(if oracle >= meta { oracle } else { meta });
+    let proptest_fit = if !is_known(inp.has_exec_oracle) && !is_known(inp.has_metamorphic) {
+        ScoreOut::Unassessed
+    } else {
+        ScoreOut::Assessed(if oracle >= meta { oracle } else { meta })
+    };
 
     let kani_fit = match inp.coverage {
         Coverage::Unknown => ScoreOut::Unassessed,
@@ -263,7 +321,12 @@ pub fn eval_triage_v2(inp: TriageKernelInput) -> Result<TriageKernelOut, u8> {
                 } else {
                     5_000
                 };
-                ScoreOut::Assessed(wavg2(base, 6, sig0(inp.blast_radius), 4))
+                ScoreOut::Assessed(wavg2(
+                    base,
+                    6,
+                    sig0(inp.blast_radius),
+                    known_weight(inp.blast_radius, 4),
+                ))
             }
         }
     };

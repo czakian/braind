@@ -63,7 +63,7 @@ if [ -f "$SRC" ]; then
   has "BRAIND.md: persona ladder" "persona" "$SRC"
   has "BRAIND.md: KB at selection" "selection" "$SRC"
   has "BRAIND.md: claude PLUGIN label" "PLUGIN" "$SRC"
-  has "BRAIND.md: .mcp.json cited" "clients/claude-code/.mcp.json" "$SRC"
+  has "BRAIND.md: plugin ships no server" "PLUGIN ships no MCP server" "$SRC"
   has "BRAIND.md: --name spelled" "--name" "$SRC"
   has "BRAIND.md: version stamp" "BRAIND.md v1" "$SRC"
   lacks "BRAIND.md: no \$BRAIND_HOME literal" '$BRAIND_HOME' "$SRC"
@@ -235,7 +235,7 @@ check "root: marker holds source digest" "$(cat "$RBH/.BRAIND.md.braind" 2>/dev/
 has "root: hint prints resolved BRAIND.md path" "$RBH/BRAIND.md" "$RH.root.out"
 check "root: pre-installed AGENTS bytes unchanged" "$(digest_of "$RH/.agents/AGENTS.md")" "$agents_before"
 [ -f "$RH/.config/systemd/user/braind.service" ] && ok "root: unit written under scratch HOME only" || bad "root: unit written under scratch HOME only"
-grep -qx "mcp add brains --user -e BRAIND_HOME=$RBH -- $RPREFIX/bin/braind connect" "$MUSE_LOG" \
+grep -qx "mcp add brains --user -e BRAIND_HOME=$RBH -- $RPREFIX/bin/braind shim --harness muse" "$MUSE_LOG" \
   && ok "root: muse stub recorded exact brains registration args" || bad "root: muse stub recorded exact brains registration args"
 has "root: cargo stub (not real build) recorded" "build --release" "$CARGO_LOG"
 root2_out="$SCRATCH/root2.out"

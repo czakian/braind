@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -609,14 +610,28 @@ pub fn select_adapter(
     }
 }
 
+/// The wait before the first retry of a protected wake that did not
+/// land; it doubles on each further failure.
+const RETRY_BASE: Duration = Duration::from_secs(1);
+/// The longest wait between retries.
+const RETRY_CAP: Duration = Duration::from_secs(60);
+
+/// A protected wake still to be delivered, and when to try it next.
+struct PendingWake {
+    ev: BusEvent,
+    delay: Duration,
+    due: Instant,
+}
+
 /// Serialized dispatcher core (synchronously testable): dedupe on
 /// the full logical delivery identity (target, incarnation,
-/// event_id, generation), protected pending retention, outcomes.
+/// event_id, generation), protected pending retention and retry
+/// schedule, outcomes.
 pub struct WakeDispatcher {
     adapter: Box<dyn WakeAdapter>,
     seen: HashSet<crate::bus::DeliveryKey>,
     seen_order: VecDeque<crate::bus::DeliveryKey>,
-    pending_protected: VecDeque<BusEvent>,
+    pending_protected: VecDeque<PendingWake>,
     /// Bound for pending_protected (set by spawn_worker from the
     /// channel cap); oldest eviction is counted, never silent.
     pending_cap: usize,
@@ -646,7 +661,7 @@ impl WakeDispatcher {
     }
     pub fn remove_pending(&mut self, ids: &[String]) {
         self.pending_protected
-            .retain(|e| !ids.contains(&e.event_id));
+            .retain(|p| !ids.contains(&p.ev.event_id));
     }
     pub fn remove_pending_identity(
         &mut self,
@@ -654,7 +669,7 @@ impl WakeDispatcher {
         target: Option<&str>,
         generation: Option<u64>,
     ) {
-        self.pending_protected.retain(|e| {
+        self.pending_protected.retain(|PendingWake { ev: e, .. }| {
             if !ids.contains(&e.event_id) {
                 return true;
             }
@@ -673,7 +688,7 @@ impl WakeDispatcher {
     pub fn pending_protected_ids(&self) -> Vec<String> {
         self.pending_protected
             .iter()
-            .map(|e| e.event_id.clone())
+            .map(|p| p.ev.event_id.clone())
             .collect()
     }
     pub fn dropped_chat(&self) -> usize {
@@ -718,37 +733,75 @@ impl WakeDispatcher {
                 break;
             }
         }
-        let rendered = render_wake(ev);
-        let out = self.adapter.inject(ev, &rendered);
-        let (kind, reason) = out.kind_reason();
+        let (out, record) = self.inject(ev);
         if !out.is_terminal() && protected(ev.class) {
             // Recoverable pending: never preview-buffer loss for protected.
             if !self
                 .pending_protected
                 .iter()
-                .any(|e| e.dedupe_key() == ev.dedupe_key())
+                .any(|p| p.ev.dedupe_key() == ev.dedupe_key())
             {
                 while self.pending_protected.len() >= self.pending_cap.max(1) {
                     if let Some(evicted) = self.pending_protected.pop_front() {
                         self.dropped_protected += 1;
                         tracing::warn!(
-                            event_id = %evicted.event_id,
-                            class = ?evicted.class,
+                            event_id = %evicted.ev.event_id,
+                            class = ?evicted.ev.class,
                             cap = self.pending_cap,
                             "pending protected wake queue full; evicted oldest entry"
                         );
                     }
                 }
-                self.pending_protected.push_back(ev.clone());
+                self.pending_protected.push_back(PendingWake {
+                    ev: ev.clone(),
+                    delay: RETRY_BASE,
+                    due: Instant::now() + RETRY_BASE,
+                });
             }
         }
-        Some(self.record(ev, kind, reason))
+        Some(record)
     }
 
-    /// Redeliver pending protected at-least-once (on reconnect/retry trigger).
+    fn inject(&mut self, ev: &BusEvent) -> (InjectOutcome, WakeOutcomeRecord) {
+        let rendered = render_wake(ev);
+        let out = self.adapter.inject(ev, &rendered);
+        let (kind, reason) = out.kind_reason();
+        let record = self.record(ev, kind, reason);
+        (out, record)
+    }
+
+    /// When the earliest scheduled retry falls due.
+    pub fn next_retry_due(&self) -> Option<Instant> {
+        self.pending_protected.iter().map(|p| p.due).min()
+    }
+
+    /// Retry the pending wake that has been due longest, if one is due
+    /// by `now`. It leaves the queue once it lands (or an ack removes
+    /// it); otherwise its wait doubles, up to the cap.
+    pub fn retry_due(&mut self, now: Instant) -> Option<WakeOutcomeRecord> {
+        let (i, _) = self
+            .pending_protected
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.due <= now)
+            .min_by_key(|(_, p)| p.due)?;
+        let ev = self.pending_protected[i].ev.clone();
+        let (out, record) = self.inject(&ev);
+        if out.is_terminal() {
+            self.pending_protected.remove(i);
+        } else {
+            let pending = &mut self.pending_protected[i];
+            pending.delay = (pending.delay * 2).min(RETRY_CAP);
+            pending.due = Instant::now() + pending.delay;
+        }
+        Some(record)
+    }
+
+    /// Redeliver every pending protected wake now, whatever its schedule
+    /// (the reconnect trigger); those that fail again start over.
     /// Seen is cleared for those identities so re-injection actually runs.
     pub fn retry_pending(&mut self) -> Vec<WakeOutcomeRecord> {
-        let pending: Vec<BusEvent> = self.pending_protected.drain(..).collect();
+        let pending: Vec<BusEvent> = self.pending_protected.drain(..).map(|p| p.ev).collect();
         let mut out = Vec::new();
         for ev in pending {
             // Prune the order queue too: dispatch re-appends the
@@ -797,30 +850,52 @@ pub fn spawn_worker(
         dispatcher.pending_cap = cap.max(1);
         // Bounded queue is the sync_channel itself; protected overflow is
         // retained inside dispatcher, chat overflow counted by sender side.
-        while let Ok(job) = rx.recv() {
-            // Drop sets this: queued jobs must not execute (spawning
-            // adapter subprocesses) after the shim is gone.
-            if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+        // Drop sets this: queued jobs and scheduled retries must not
+        // execute (spawning adapter subprocesses) after the shim is gone.
+        let gone = || shutdown.load(std::sync::atomic::Ordering::SeqCst);
+        loop {
+            // A waiting job is taken first, so an ack can withdraw a
+            // retry before it runs.
+            let job = match dispatcher.next_retry_due() {
+                Some(due) => match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                    Ok(job) => Some(job),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                },
+                None => match rx.recv() {
+                    Ok(job) => Some(job),
+                    Err(_) => break,
+                },
+            };
+            if gone() {
                 break;
             }
             match job {
-                WakeJob::Event(ev) => {
+                Some(WakeJob::Event(ev)) => {
                     if let Some(rec) = dispatcher.dispatch(&ev) {
                         let _ = outcome_tx.blocking_send(rec);
                     }
                 }
-                WakeJob::RetryPending => {
+                Some(WakeJob::RetryPending) => {
                     for rec in dispatcher.retry_pending() {
                         let _ = outcome_tx.blocking_send(rec);
                     }
                 }
-                WakeJob::Acked(ids) => dispatcher.remove_pending(&ids),
-                WakeJob::AckedIdentity {
+                Some(WakeJob::Acked(ids)) => dispatcher.remove_pending(&ids),
+                Some(WakeJob::AckedIdentity {
                     ids,
                     target,
                     generation,
-                } => dispatcher.remove_pending_identity(&ids, target.as_deref(), generation),
-                WakeJob::Shutdown => break,
+                }) => dispatcher.remove_pending_identity(&ids, target.as_deref(), generation),
+                Some(WakeJob::Shutdown) => break,
+                None => {}
+            }
+            // One due retry per turn: neither new jobs nor retries can
+            // starve the other.
+            if !gone() {
+                if let Some(rec) = dispatcher.retry_due(Instant::now()) {
+                    let _ = outcome_tx.blocking_send(rec);
+                }
             }
         }
     });
@@ -1312,5 +1387,124 @@ mod tests {
             d.pending_protected_ids(),
             vec!["p2".to_string(), "p3".to_string()]
         );
+    }
+
+    /// Fails its first `failures` calls, then accepts; records when it
+    /// was called.
+    struct FlakySink {
+        calls: Arc<Mutex<Vec<Instant>>>,
+        failures: usize,
+    }
+    impl WakeAdapter for FlakySink {
+        fn name(&self) -> &'static str {
+            "flaky"
+        }
+        fn inject(&mut self, _ev: &BusEvent, _r: &str) -> InjectOutcome {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(Instant::now());
+            if calls.len() <= self.failures {
+                InjectOutcome::Failed("sink unavailable".into())
+            } else {
+                InjectOutcome::Accepted
+            }
+        }
+    }
+
+    type FlakyWorker = (
+        std::sync::mpsc::SyncSender<WakeJob>,
+        tokio::sync::mpsc::Receiver<WakeOutcomeRecord>,
+        Arc<Mutex<Vec<Instant>>>,
+    );
+
+    fn flaky_worker(failures: usize) -> FlakyWorker {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (outcome_tx, outcomes) = tokio::sync::mpsc::channel(16);
+        let tx = spawn_worker(
+            Box::new(FlakySink {
+                calls: calls.clone(),
+                failures,
+            }),
+            8,
+            outcome_tx,
+            Arc::default(),
+            Arc::default(),
+        );
+        (tx, outcomes, calls)
+    }
+
+    fn next_outcome(
+        outcomes: &mut tokio::sync::mpsc::Receiver<WakeOutcomeRecord>,
+    ) -> Option<WakeOutcomeKind> {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            if let Ok(rec) = outcomes.try_recv() {
+                return Some(rec.outcome);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    }
+
+    #[test]
+    fn a_failed_protected_wake_is_retried_with_backoff_until_it_lands() {
+        let (tx, mut outcomes, calls) = flaky_worker(2);
+        tx.send(WakeJob::Event(Box::new(ev(
+            "b1",
+            EventClass::Blocker,
+            "inc1",
+        ))))
+        .unwrap();
+        for want in [
+            WakeOutcomeKind::Failed,
+            WakeOutcomeKind::Failed,
+            WakeOutcomeKind::Accepted,
+        ] {
+            assert_eq!(next_outcome(&mut outcomes), Some(want));
+        }
+        let calls = calls.lock().unwrap();
+        let (first, second) = (calls[1] - calls[0], calls[2] - calls[1]);
+        assert!(first >= Duration::from_millis(900), "{first:?}");
+        assert!(second >= Duration::from_millis(1800), "{second:?}");
+    }
+
+    #[test]
+    fn an_acked_wake_is_not_retried() {
+        let (tx, mut outcomes, calls) = flaky_worker(usize::MAX);
+        tx.send(WakeJob::Event(Box::new(ev(
+            "b1",
+            EventClass::Blocker,
+            "inc1",
+        ))))
+        .unwrap();
+        assert_eq!(next_outcome(&mut outcomes), Some(WakeOutcomeKind::Failed));
+        tx.send(WakeJob::Acked(vec!["b1".into()])).unwrap();
+        std::thread::sleep(Duration::from_millis(1600));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn retry_waits_double_up_to_the_cap_and_chat_is_not_retried() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut d = WakeDispatcher::new(Box::new(FlakySink {
+            calls,
+            failures: 10,
+        }));
+        d.dispatch(&ev("c1", EventClass::Chat, "inc1")).unwrap();
+        assert!(d.next_retry_due().is_none(), "chat is not retried");
+        d.dispatch(&ev("b1", EventClass::Delegation, "inc1"))
+            .unwrap();
+        assert!(d.retry_due(Instant::now()).is_none(), "not due yet");
+        let later = Instant::now() + Duration::from_secs(3600);
+        for want in [2u64, 4, 8, 16, 32, 60, 60] {
+            d.retry_due(later).unwrap();
+            let wait = d.next_retry_due().unwrap() - Instant::now();
+            assert_eq!(wait.as_secs_f64().round() as u64, want, "{wait:?}");
+        }
+        // The sink recovers: the wake lands and leaves the schedule.
+        d.retry_due(later).unwrap();
+        let landed = d.retry_due(later).unwrap();
+        assert_eq!(landed.outcome, WakeOutcomeKind::Accepted);
+        assert!(d.next_retry_due().is_none());
+        assert!(d.pending_protected_ids().is_empty());
     }
 }

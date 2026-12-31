@@ -8,20 +8,22 @@
 //! typed-pointer envelope under a token budget. The pipeline never
 //! matches on a source.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use brain_core::record::Kind;
 use brain_core::{BrainName, Pointer};
 use brain_embed::codec::colbert_from_f16_bytes;
+use brain_embed::write::embed_dense;
 use brain_embed::{
     BlockedMaxSim, Embedder, LateInteractionEncoder, MaxSimMode, NaiveMaxSim, Reranker, TokenMatrix,
 };
-use brain_store::{Knowledge, Partition, RowQuery, SearchSpec};
+use brain_store::{ChunkVector, Knowledge, Partition, RowQuery, SearchSpec};
 
 use crate::bridge::{bridges, Bridge, Found, Space, ViewRunner, ROW_BRIDGE};
 use crate::bridges::row::RowFound;
 use crate::envelope::{
-    bounded_lead_note, dedupe_leads, AbstentionSignal, Envelope, FocusReport, Payload,
-    ThinkResponse,
+    bounded_lead_note, dedupe_leads, envelope_overhead_tokens, AbstentionSignal, Envelope,
+    FocusReport, Payload, ThinkResponse, MAX_BACKLINKS, MAX_LEAD_NOTE_CHARS, MAX_TOPIC_NEIGHBORS,
 };
 use crate::error::{invalid, Result};
 
@@ -30,6 +32,7 @@ mod page;
 // §5.3: global pool size and blend weights.
 const TOP_K: usize = 100;
 const DEFAULT_N: usize = 8;
+/// Floor of the default page budget (see [`default_budget`]).
 const DEFAULT_BUDGET: usize = 4096;
 const W_MAXSIM: f32 = 0.7;
 const W_CONF: f32 = 0.1;
@@ -40,8 +43,9 @@ const W_MAXSIM_SPARSE: f32 = 0.62;
 const W_SPARSE: f32 = 0.18;
 const W_PRIOR_SPARSE: f32 = 0.2 / 3.0;
 
-/// M7 blend/pool calibration config. `Default` is the inherited full
-/// blend (dense path); [`BlendConfig::full`] gives the sparse variant.
+/// M7 blend/pool calibration config. `Default` is the full blend with
+/// the relevance weight on the rerank alone; [`BlendConfig::full`] gives
+/// the sparse variant and [`BlendConfig::shipped`] what `think` ranks with.
 /// Ablation arms differ only in these fields (plus `ThinkArgs::sparse`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BlendConfig {
@@ -51,7 +55,8 @@ pub struct BlendConfig {
     pub w_recency: f32,
     pub w_utility: f32,
     pub w_sparse: f32,
-    /// Weight on z-scored `-distance` (dense-only and dense+sparse arms).
+    /// Weight on the first-stage dense score: `-distance`, z-scored over
+    /// the candidate pool.
     pub w_dense: f32,
     /// Rank by dense distance alone (no MaxSim, no priors, no sparse).
     pub dense_only: bool,
@@ -92,6 +97,27 @@ impl BlendConfig {
                 use_maxsim: true,
             }
         }
+    }
+    /// The blend `think` ranks with under dense model `dense`: the full
+    /// blend, with the model's measured share of the relevance weight read
+    /// from its first-stage score instead of the rerank
+    /// ([`brain_embed::dense_rank_share`]). A model without a measurement
+    /// keeps [`BlendConfig::full`].
+    pub fn shipped(sparse: bool, dense: &brain_embed::ModelId) -> Self {
+        Self::full(sparse).with_dense(brain_embed::dense_rank_share(dense))
+    }
+    /// Read `w` of the relevance weight (MaxSim plus dense) from the
+    /// first-stage dense score; the rest stays on MaxSim.
+    pub fn with_dense(mut self, w: f32) -> Self {
+        let relevance = self.w_maxsim + self.w_dense;
+        let w = if w.is_finite() {
+            w.clamp(0.0, relevance)
+        } else {
+            0.0
+        };
+        self.w_dense = w;
+        self.w_maxsim = relevance - w;
+        self
     }
     pub fn dense_only() -> Self {
         Self {
@@ -203,8 +229,8 @@ pub struct ThinkArgs {
     pub rows: Option<RowQuery>,
     /// M5: run the BM25 lexical leg and fuse it before MaxSim.
     pub sparse: bool,
-    /// M7: blend/pool config. `None` resolves to `full(sparse)`, which
-    /// reproduces the pre-M7 ranking exactly.
+    /// M7: blend/pool config. `None` resolves to
+    /// [`BlendConfig::shipped`] for the dense model in use.
     pub blend: Option<BlendConfig>,
     /// M9: answer as of this instant from derived validity intervals.
     /// `None` (default) is byte-identical to pre-M9 behaviour.
@@ -212,6 +238,18 @@ pub struct ThinkArgs {
     /// M9: emit the typed abstention signal when only shadowed/tombstoned
     /// versions match (flag-gated, `BRAIND_ABSTENTION` at the daemon).
     pub abstention: bool,
+}
+
+/// The budget of a page whose caller set none: room for `n` ordinary
+/// results, never less than [`DEFAULT_BUDGET`]. An ordinary result is a
+/// full chunk, the envelope overhead and a full set of derived leads, each
+/// lead a target and a note no longer than the note bound.
+fn default_budget(n: usize) -> usize {
+    let lead = 2 * MAX_LEAD_NOTE_CHARS.div_ceil(4) + 2;
+    let result = brain_core::chunk::DEFAULT_MAX_TOKENS
+        + envelope_overhead_tokens()
+        + (MAX_BACKLINKS + MAX_TOPIC_NEIGHBORS) * lead;
+    n.saturating_mul(result).max(DEFAULT_BUDGET)
 }
 
 /// Population mean/σ for z-scoring the MaxSim pool (§5.3).
@@ -297,6 +335,12 @@ pub async fn think(
             }
         }
     }
+    let n = args.n.unwrap_or(DEFAULT_N).max(1);
+    let budget = args.budget_tokens.unwrap_or_else(|| default_budget(n));
+    let args = &ThinkArgs {
+        budget_tokens: Some(budget),
+        ..args.clone()
+    };
     // M9 point-in-time: derived-validity search over the append-only
     // history. Additive — the default (no as_of) path below is unchanged.
     if let Some(as_of) = args.as_of {
@@ -310,12 +354,22 @@ pub async fn think(
         }
         return historical_think(stores, embedder, args, as_of).await;
     }
-    let (candidates, ranked, channels) = if args.query.trim().is_empty() {
+    let Ranking {
+        candidates,
+        ranked,
+        channels,
+        pool_limited,
+    } = if args.query.trim().is_empty() {
         let Some(rows) = &args.rows else {
             return Err(invalid("a search needs a query, a where, or both"));
         };
-        let (c, r) = exact_candidates(stores, rows, args)?;
-        (c, r, BTreeMap::new())
+        let (candidates, ranked) = exact_candidates(stores, rows, args)?;
+        Ranking {
+            candidates,
+            ranked,
+            channels: BTreeMap::new(),
+            pool_limited: false,
+        }
     } else {
         semantic_candidates(stores, embedder, encoder, args).await?
     };
@@ -365,8 +419,6 @@ pub async fn think(
     // Assembly under the token budget: each survivor's bridge answers
     // from its source, live.
     let space = Space { stores, views };
-    let n = args.n.unwrap_or(DEFAULT_N).max(1);
-    let budget = args.budget_tokens.unwrap_or(DEFAULT_BUDGET);
     let mut results = Vec::new();
     let mut spent = 0usize;
     let mut truncated = false;
@@ -415,6 +467,9 @@ pub async fn think(
         spent += cost;
         results.push(envelope);
     }
+    // Matches the pool could not hold are on no page: the response is
+    // incomplete even when the last ranked result is on this one.
+    truncated |= pool_limited;
 
     // M9 abstention (flag-gated): a lexical match that exists only in
     // shadowed/tombstoned versions is signalled, never surfaced as current.
@@ -455,9 +510,20 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+/// One scorable chunk of a version valid at `as_of`.
+struct Excerpt {
+    doc: usize,
+    chunk_index: u32,
+    breadcrumb: String,
+    text: String,
+    /// `None` until embedded, or when the text cannot be.
+    vector: Option<Vec<f32>>,
+}
+
 /// M9: point-in-time search. For each entity the version valid at `as_of`
-/// (derived, never stored) is embedded on the fly — shadowed versions have
-/// no chunk rows left — and ranked by cosine against the query.
+/// (derived, never stored) is ranked by cosine against the query. A version
+/// that is still current is scored by its stored chunk vectors; a shadowed
+/// one has no chunk rows left, so its body is chunked and embedded here.
 async fn historical_think(
     stores: &[AttachedBrain<'_>],
     embedder: &dyn Embedder,
@@ -473,14 +539,26 @@ async fn historical_think(
         ));
     }
     let query_vec = embedder.embed_query(&args.query).await?;
-    let mut docs: Vec<(usize, brain_store::RecordRow, bool)> = Vec::new();
+    // (brain, the version, stale, its stored chunks if it is current)
+    let mut docs: Vec<(usize, brain_store::RecordRow, bool, Vec<ChunkVector>)> = Vec::new();
     for (brain_idx, store) in stores.iter().enumerate() {
         let records = store.knowledge.scan_records().await?;
+        let mut stored: HashMap<String, Vec<ChunkVector>> = HashMap::new();
+        for chunk in store.knowledge.chunk_vectors().await? {
+            stored
+                .entry(chunk.version_id.clone())
+                .or_default()
+                .push(chunk);
+        }
         let mut by_entity: BTreeMap<String, Vec<brain_store::RecordRow>> = BTreeMap::new();
         for r in records {
             by_entity.entry(r.entity_id.clone()).or_default().push(r);
         }
         for (entity, versions) in by_entity {
+            // Forgotten at any time means absent at every time.
+            if versions.iter().any(|r| r.is_forgotten()) {
+                continue;
+            }
             let events: Vec<VersionEvent> = versions
                 .iter()
                 .filter_map(|r| {
@@ -512,56 +590,83 @@ async fn historical_think(
                 .partition
                 .resolve(&entity)?
                 .is_some_and(|s| s.current_version_id == row.version_id && !s.tombstoned);
-            docs.push((brain_idx, row.clone(), !is_current));
+            let chunks = if is_current {
+                stored.remove(&row.version_id).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            docs.push((brain_idx, row.clone(), !is_current, chunks));
         }
     }
-    // Bounded excerpts through the one embed-text composition (M4):
-    // chunk every live-at-as_of body and score all chunks, retaining the
-    // best-scoring chunk per entity so content past chunk 0 is reachable.
-    let mut chunk_entries: Vec<(usize, u32, String, String)> = Vec::new();
-    let mut texts: Vec<String> = Vec::new();
-    for (doc_idx, (_, r, _)) in docs.iter().enumerate() {
-        let mut chunks = brain_core::chunk::chunk(
-            &r.body,
-            brain_core::chunk::ContentType::Markdown,
-            brain_core::chunk::DEFAULT_MAX_TOKENS,
-        );
-        if chunks.is_empty() {
-            chunks.push(brain_core::chunk::Chunk {
-                index: 0,
-                breadcrumb: String::new(),
-                text: String::new(),
+    // Every chunk is scored and the best one per entity retained, so content
+    // past chunk 0 is reachable. Only chunks without a stored vector are
+    // embedded, through the one embed-text composition (M4) and the write
+    // path's chunking.
+    let mut excerpts: Vec<Excerpt> = Vec::new();
+    // Positions in `excerpts` still to be embedded, and their texts.
+    let (mut pending, mut texts) = (Vec::new(), Vec::new());
+    // Whether a hit's chunk pointer addresses a stored chunk.
+    let mut followable = Vec::with_capacity(docs.len());
+    for (doc, (_, r, _, stored)) in docs.iter_mut().enumerate() {
+        followable.push(!stored.is_empty());
+        let chunks = if stored.is_empty() {
+            let kind = serde_json::from_value::<Kind>(serde_json::Value::String(r.kind.clone()))
+                .unwrap_or(Kind::Source);
+            brain_core::chunk::chunk_body(&r.body, kind)
+                .into_iter()
+                .map(|c| (c.index as u32, c.breadcrumb, c.text, None))
+                .collect()
+        } else {
+            std::mem::take(stored)
+                .into_iter()
+                .map(|c| (c.chunk_index as u32, c.breadcrumb, c.text, c.dense))
+                .collect::<Vec<_>>()
+        };
+        for (chunk_index, breadcrumb, text, vector) in chunks {
+            if vector.is_none() {
+                let composed = brain_embed::embed_text_current(&r.title, &breadcrumb, &text);
+                if composed.trim().is_empty() {
+                    continue;
+                }
+                pending.push(excerpts.len());
+                texts.push(composed);
+            }
+            excerpts.push(Excerpt {
+                doc,
+                chunk_index,
+                breadcrumb,
+                text,
+                vector,
             });
         }
-        for c in chunks {
-            let composed = brain_embed::embed_text_current(&r.title, &c.breadcrumb, &c.text);
-            if composed.trim().is_empty() {
-                continue;
-            }
-            texts.push(composed);
-            chunk_entries.push((doc_idx, c.index as u32, c.breadcrumb, c.text));
-        }
     }
-    let vecs = if texts.is_empty() {
-        Vec::new()
-    } else {
-        embedder.embed_docs(&texts).await?
-    };
+    // A text that cannot be embedded drops out of the ranking by itself.
+    for (i, vector) in pending.into_iter().zip(embed_dense(embedder, &texts).await) {
+        excerpts[i].vector = vector.ok();
+    }
     let mut best_per_doc: Vec<Option<(f32, u32, String, String)>> = vec![None; docs.len()];
-    for ((doc_idx, chunk_idx, breadcrumb, excerpt), vec) in chunk_entries.into_iter().zip(vecs) {
-        let score = cosine(&query_vec, &vec);
+    for e in excerpts {
+        let Some(vector) = &e.vector else {
+            continue;
+        };
+        let score = cosine(&query_vec, vector);
         if !score.is_finite() {
             continue;
         }
-        if best_per_doc[doc_idx]
+        // Ties go to the earliest chunk; stored rows arrive in no order.
+        if best_per_doc[e.doc]
             .as_ref()
-            .is_none_or(|(prev, _, _, _)| score > *prev)
+            .is_none_or(|(prev, index, _, _)| {
+                score > *prev || (score == *prev && e.chunk_index < *index)
+            })
         {
-            best_per_doc[doc_idx] = Some((score, chunk_idx, breadcrumb, excerpt));
+            best_per_doc[e.doc] = Some((score, e.chunk_index, e.breadcrumb, e.text));
         }
     }
     let mut envelopes: Vec<Envelope> = Vec::new();
-    for ((brain_idx, row, stale), best) in docs.into_iter().zip(best_per_doc) {
+    for (((brain_idx, row, stale, _), best), followable) in
+        docs.into_iter().zip(best_per_doc).zip(followable)
+    {
         let Some((score, chunk_index, breadcrumb, excerpt)) = best else {
             continue;
         };
@@ -578,9 +683,10 @@ async fn historical_think(
         .map(|k| k.semantics().flagged_raw)
         .unwrap_or(true);
         // A stale hit's chunk pointer would follow into the CURRENT
-        // version (or fail on a tombstone): follow its record instead,
-        // where record/chain views answer for the entity itself.
-        let (pointer, follow) = if stale {
+        // version (or fail on a tombstone), and a version with no stored
+        // chunks has none to address: follow the record instead, where
+        // record/chain views answer for the entity itself.
+        let (pointer, follow) = if stale || !followable {
             (
                 record_ptr.clone(),
                 crate::envelope::Follow {
@@ -762,6 +868,9 @@ async fn detect_abstention(
             by_entity.entry(r.entity_id.clone()).or_default().push(r);
         }
         for (entity, versions) in by_entity {
+            if versions.iter().any(|r| r.is_forgotten()) {
+                continue;
+            }
             let Some(shadow) = store.partition.resolve(&entity)? else {
                 continue;
             };
@@ -809,7 +918,8 @@ async fn detect_abstention(
 }
 
 /// `where` without a query: the selected rows of every attached partition,
-/// newest first (ties by brain, then reference) — no embedding involved.
+/// newest first (ties by brain, then each partition's own order: the larger
+/// ledger id or document key first) — no embedding involved.
 /// Each partition contributes at most what the page could reach.
 fn exact_candidates(
     stores: &[AttachedBrain<'_>],
@@ -828,12 +938,9 @@ fn exact_candidates(
             selected.push((brain_idx, m));
         }
     }
-    selected.sort_by(|(ba, a), (bb, b)| {
-        b.updated_at
-            .cmp(&a.updated_at)
-            .then(ba.cmp(bb))
-            .then(b.row_ref.cmp(&a.row_ref))
-    });
+    // A stable sort: tied rows of one partition stay in the order its
+    // limit cut them in, so every page reads one sequence.
+    selected.sort_by(|(ba, a), (bb, b)| b.updated_at.cmp(&a.updated_at).then(ba.cmp(bb)));
     let mut candidates = Vec::with_capacity(selected.len());
     for (brain_idx, m) in selected {
         let Ok(pointer) = Pointer::from_row_ref(stores[brain_idx].brain.clone(), &m.row_ref) else {
@@ -851,6 +958,88 @@ fn exact_candidates(
     Ok((candidates, ranked))
 }
 
+/// The pooled candidates of one search and the order a page reads them in.
+struct Ranking {
+    candidates: Vec<Candidate>,
+    ranked: Vec<usize>,
+    channels: BTreeMap<String, usize>,
+    /// The pool left some matching group out: no page can reach it.
+    pool_limited: bool,
+}
+
+/// One bridge's candidates in one partition, spanning at least `spec.k`
+/// groups wherever the source holds that many. A full fetch taken up by a
+/// few groups is followed by fetches that exclude the groups already held,
+/// so one large record cannot stand in for the rest of its partition. A
+/// later fetch contributes only the nearest candidate of each new group:
+/// its other candidates are farther than the `spec.k` first fetched and
+/// could never enter the pool.
+async fn fetch_groups(
+    bridge: &dyn Bridge,
+    store: &AttachedBrain<'_>,
+    query_dense: &[f32],
+    spec: &SearchSpec,
+) -> Result<Vec<Found>> {
+    let mut found = bridge.find(store, query_dense, spec).await?;
+    let mut full = found.len() >= spec.k;
+    let mut groups: BTreeSet<String> = found.iter().map(|f| f.group.clone()).collect();
+    let mut rest = spec.clone();
+    while full && groups.len() < spec.k {
+        rest.exclude_entities = groups.iter().cloned().collect();
+        let more = bridge.find(store, query_dense, &rest).await?;
+        full = more.len() >= spec.k;
+        let held = groups.len();
+        found.extend(more.into_iter().filter(|f| groups.insert(f.group.clone())));
+        if groups.len() == held {
+            break;
+        }
+    }
+    Ok(found)
+}
+
+/// [`fetch_groups`] for the lexical leg. BM25 scores depend on the set they
+/// are computed over, so this leg widens its top-k instead of excluding
+/// groups from the corpus.
+async fn fetch_lexical_groups(
+    bridge: &dyn Bridge,
+    store: &AttachedBrain<'_>,
+    query: &str,
+    spec: &SearchSpec,
+) -> Result<Vec<Found>> {
+    let mut wider = spec.clone();
+    loop {
+        let found = bridge.find_lexical(store, query, &wider).await?;
+        let groups: HashSet<&str> = found.iter().map(|f| f.group.as_str()).collect();
+        if found.len() < wider.k || groups.len() >= spec.k {
+            return Ok(found);
+        }
+        wider.k = wider.k.saturating_mul(4);
+    }
+}
+
+/// Cut `candidates`, already in best-first order, to the rerank pool: the
+/// `pool` best, plus the best candidate of each further group until `pool`
+/// groups are held. Returns whether any group was left out.
+fn cut_pool(candidates: &mut Vec<Candidate>, pool: usize) -> bool {
+    let mut held: HashSet<(usize, String)> = HashSet::new();
+    let mut left_out = false;
+    let mut rank = 0usize;
+    candidates.retain(|c| {
+        let among_best = rank < pool;
+        rank += 1;
+        let key = (c.brain_idx, c.found.group.clone());
+        if held.contains(&key) {
+            among_best
+        } else if held.len() < pool {
+            held.insert(key)
+        } else {
+            left_out = true;
+            false
+        }
+    });
+    left_out
+}
+
 /// The text ranks: every bridge finds in every partition, one global
 /// pool, late-interaction rerank, the §5.3 blend, best per group.
 async fn semantic_candidates(
@@ -858,20 +1047,25 @@ async fn semantic_candidates(
     embedder: &dyn Embedder,
     encoder: &dyn LateInteractionEncoder,
     args: &ThinkArgs,
-) -> Result<(Vec<Candidate>, Vec<usize>, BTreeMap<String, usize>)> {
+) -> Result<Ranking> {
     let (dense, tokens) = tokio::join!(
         embedder.embed_query(&args.query),
         encoder.encode_query(&args.query)
     );
     let (query_dense, query_tokens) = (dense?, tokens?);
 
-    let blend = args.blend.unwrap_or_else(|| BlendConfig::full(args.sparse));
+    let blend = args
+        .blend
+        .unwrap_or_else(|| BlendConfig::shipped(args.sparse, embedder.id()));
     // Stage 1: every bridge finds in every partition.
+    // Each source fetches one group more than the pool holds, so the cut
+    // below can tell whether it left anything out.
     let spec = SearchSpec {
-        k: blend.top_k,
+        k: blend.top_k.saturating_add(1),
         window_floor: None,
         kind: args.kind.clone(),
         exclude_kind: None,
+        exclude_entities: Vec::new(),
         topics: args.topics.clone(),
         tags: args.tags.clone(),
         min_confidence: args.min_confidence,
@@ -888,7 +1082,7 @@ async fn semantic_candidates(
                 (
                     base * 2 + offset,
                     bridge,
-                    bridge.find(store, query, spec).await,
+                    fetch_groups(bridge, store, query, spec).await,
                 )
             })
         });
@@ -905,13 +1099,13 @@ async fn semantic_candidates(
         }
     }
 
-    // One GLOBAL top-K pool: each partition contributed up to TOP_K, and
-    // reranking the whole union would let an attached-but-irrelevant brain
-    // shift the z-score statistics (and never read `absent` in the focus
-    // report). Merge by stage-1 distance, then truncate.
-    let dense_count = candidates.len();
+    // One GLOBAL top-K pool: each source in each partition brought its own
+    // top-K records, and reranking the whole union would let an
+    // attached-but-irrelevant brain shift the z-score statistics (and never
+    // read `absent` in the focus report). Merge by stage-1 distance, then
+    // cut.
     candidates.sort_by(|a, b| a.found.distance.total_cmp(&b.found.distance));
-    candidates.truncate(blend.top_k);
+    let mut pool_limited = cut_pool(&mut candidates, blend.top_k);
 
     // M5 lexical leg: BM25 candidates widen the pool BEFORE MaxSim.
     // A lexical hit already in the dense pool only gains its sparse score;
@@ -919,7 +1113,7 @@ async fn semantic_candidates(
     // MaxSim + fusion below. Pure punctuation/stopword queries tokenize
     // empty and skip the leg entirely (dense-only result set).
     let mut channels: BTreeMap<String, usize> = BTreeMap::new();
-    channels.insert("dense".to_string(), dense_count.min(blend.top_k));
+    channels.insert("dense".to_string(), candidates.len());
     if args.sparse {
         let mut sparse_count = 0usize;
         let mut by_ptr: HashMap<(usize, Pointer), usize> = candidates
@@ -930,7 +1124,7 @@ async fn semantic_candidates(
         let mut added_sparse: Vec<Candidate> = Vec::new();
         for (brain_idx, store) in stores.iter().enumerate() {
             for bridge in bridges() {
-                for found in bridge.find_lexical(store, &args.query, &spec).await? {
+                for found in fetch_lexical_groups(bridge, store, &args.query, &spec).await? {
                     sparse_count += 1;
                     let key = (brain_idx, found.pointer.clone());
                     if let Some(&idx) = by_ptr.get(&key) {
@@ -956,7 +1150,7 @@ async fn semantic_candidates(
                     .unwrap_or(0.0)
                     .total_cmp(&a.found.sparse.unwrap_or(0.0))
             });
-            added_sparse.truncate(blend.top_k);
+            pool_limited |= cut_pool(&mut added_sparse, blend.top_k);
         }
         for c in added_sparse {
             let key = (c.brain_idx, c.found.pointer.clone());
@@ -1104,7 +1298,12 @@ async fn semantic_candidates(
     }
     let mut ranked: Vec<usize> = best.into_values().collect();
     ranked.sort_by(|a, b| candidates[*b].blended.total_cmp(&candidates[*a].blended));
-    Ok((candidates, ranked, channels))
+    Ok(Ranking {
+        candidates,
+        ranked,
+        channels,
+        pool_limited,
+    })
 }
 
 #[cfg(test)]
@@ -1515,6 +1714,41 @@ mod tests {
             }
             assert_eq!(loo, expect, "{prior}");
         }
+        // The shipped blend moves a measured model's share from MaxSim to
+        // the dense score and changes nothing else; both stay a simplex.
+        let bge = brain_embed::ModelId {
+            model: brain_embed::BGE_M3_REPO.into(),
+            revision: "r".into(),
+            dim: 1024,
+        };
+        let shipped = BlendConfig::shipped(false, &bge);
+        assert!((shipped.w_maxsim - 0.4).abs() < 1e-6 && shipped.w_dense == 0.3);
+        assert_eq!(
+            BlendConfig {
+                w_maxsim: full.w_maxsim,
+                w_dense: 0.0,
+                ..shipped
+            },
+            full
+        );
+        let shipped_sparse = BlendConfig::shipped(true, &bge);
+        assert!((shipped_sparse.w_maxsim - 0.32).abs() < 1e-6);
+        assert_eq!(
+            (shipped_sparse.w_dense, shipped_sparse.w_sparse),
+            (0.3, 0.18)
+        );
+        for c in [shipped, shipped_sparse] {
+            let total =
+                c.w_maxsim + c.w_dense + c.w_sparse + c.w_confidence + c.w_recency + c.w_utility;
+            assert!((total - 1.0).abs() < 1e-6, "{c:?}");
+        }
+        let hash = HashEmbedder::new(DIM);
+        assert_eq!(BlendConfig::shipped(false, Embedder::id(&hash)), full);
+        assert_eq!(BlendConfig::shipped(true, Embedder::id(&hash)), sparse);
+        // A share is bounded by the relevance weight it is taken from.
+        assert_eq!(full.with_dense(2.0).w_maxsim, 0.0);
+        assert_eq!(full.with_dense(f32::NAN), full);
+        assert_eq!(full.with_dense(-1.0), full);
         let d = BlendConfig::dense_only();
         assert!(d.dense_only && !d.use_maxsim && d.w_maxsim == 0.0);
         let m = BlendConfig::maxsim_only();
@@ -1522,6 +1756,81 @@ mod tests {
         // Non-finite / empty inputs: defaults stay finite.
         assert!(full.w_maxsim.is_finite() && sparse.w_sparse.is_finite());
         assert_eq!(BlendConfig::default().with_top_k(0).top_k, 1);
+    }
+
+    /// Hash vectors under another dense model's name.
+    struct Named(HashEmbedder, brain_embed::ModelId);
+
+    #[async_trait::async_trait]
+    impl Embedder for Named {
+        fn id(&self) -> &brain_embed::ModelId {
+            &self.1
+        }
+        fn dim(&self) -> usize {
+            self.0.dim()
+        }
+        async fn embed_docs(&self, texts: &[String]) -> brain_embed::Result<Vec<Vec<f32>>> {
+            self.0.embed_docs(texts).await
+        }
+        async fn embed_query(&self, text: &str) -> brain_embed::Result<Vec<f32>> {
+            self.0.embed_query(text).await
+        }
+    }
+
+    // Two records the reranker cannot tell apart. Under a dense model with
+    // a measured share the default blend reads its score and the nearer
+    // record leads; under any other model the records are only reranked.
+    #[tokio::test]
+    async fn the_default_blend_reads_the_dense_score_of_a_measured_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let e = HashEmbedder::new(DIM);
+        // Both hold every query token, so MaxSim ties exactly. The padded
+        // record is the farther dense match; it is also the newer one and
+        // has the smaller entity id, which is all a rerank has to go on.
+        learn(&p, &k, &e, "z-exact", "v1", "exact", "tokio mpsc", &[], &[]).await;
+        learn(
+            &p,
+            &k,
+            &e,
+            "a-padded",
+            "v2",
+            "padded",
+            "tokio mpsc alongside nine other unrelated words that dilute the vector",
+            &[],
+            &[],
+        )
+        .await;
+        let stores = [store(&p, &k)];
+        let first = |embedder: Named| {
+            let (stores, e) = (&stores, &e);
+            async move {
+                let page = think(
+                    stores,
+                    &embedder,
+                    e,
+                    &AttachedViews(stores),
+                    &ThinkArgs {
+                        query: "tokio mpsc".into(),
+                        n: Some(2),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(page.results.len(), 2);
+                page.results[0].title().to_string()
+            }
+        };
+        let model = |name: &str| brain_embed::ModelId {
+            model: name.into(),
+            revision: "test".into(),
+            dim: DIM,
+        };
+        let measured = Named(HashEmbedder::new(DIM), model(brain_embed::BGE_M3_REPO));
+        assert_eq!(first(measured).await, "exact");
+        let unmeasured = Named(HashEmbedder::new(DIM), model("braind/hash-embed"));
+        assert_eq!(first(unmeasured).await, "padded");
     }
 
     #[tokio::test]
@@ -2202,7 +2511,8 @@ mod tests {
         };
         let mut full = vec![];
         for (idx, store) in stores.iter().enumerate() {
-            for i in 0..7 {
+            // Two-digit ids: their numeric and text orders differ.
+            for i in 0..12 {
                 store
                     .partition
                     .ledger()
@@ -2221,12 +2531,10 @@ mod tests {
                 .unwrap()
                 .execute("UPDATE items SET updated_at = '2026-01-01T00:00:00Z'", [])
                 .unwrap();
-            for row in store.partition.select_rows(&rows, None).unwrap().unwrap() {
-                full.push((idx, row.row_ref));
-            }
+            // Tied rows read brain by brain, the larger ledger id first.
+            full.extend((1..=12).rev().map(|id| (idx, format!("items:{id}"))));
         }
-        full.sort_by_key(|(idx, key)| (*idx, std::cmp::Reverse(key.clone())));
-        for offset in 0..=15 {
+        for offset in 0..=25 {
             for size in [0, 1, 3, 8, usize::MAX] {
                 let args = ThinkArgs {
                     offset,
@@ -2272,7 +2580,9 @@ mod tests {
             blend: Some(BlendConfig::maxsim_only()),
             ..Default::default()
         };
-        let (candidates, ranked, _) = semantic_candidates(&stores, &e, &e, &args).await.unwrap();
+        let Ranking {
+            candidates, ranked, ..
+        } = semantic_candidates(&stores, &e, &e, &args).await.unwrap();
         assert_eq!(ranked.len(), 2);
         let (winner, other) = (&candidates[ranked[0]], &candidates[ranked[1]]);
         assert_eq!((winner.brain_idx, other.brain_idx), (1, 0));
@@ -2360,12 +2670,12 @@ mod tests {
             hits.into_iter().map(|h| h.row_ref).collect()
         };
         let prefiltered = refs(
-            crate::bridges::row::rank_within(&k, &q, &selected, 10)
+            crate::bridges::row::rank_within(&k, &q, &selected, TOP_K, 10)
                 .await
                 .unwrap(),
         );
         let scanned = refs(
-            crate::bridges::row::rank_within(&k, &q, &selected, 2)
+            crate::bridges::row::rank_within(&k, &q, &selected, TOP_K, 2)
                 .await
                 .unwrap(),
         );
@@ -2742,8 +3052,11 @@ mod tests {
         .is_err());
         // Chain follow shows intervals.
         let chain = crate::bridge::follow(
-            &stores[0],
-            &AttachedViews(&stores),
+            &crate::bridge::Space {
+                stores: &stores,
+                views: &AttachedViews(&stores),
+            },
+            0,
             &Pointer::parse("b:e1").unwrap(),
             Some("chain"),
             &crate::bridge::FollowOpts::default(),
@@ -3103,6 +3416,46 @@ mod tests {
         )
         .await;
 
+        // Publication deletes the older chunks. Put the superseded ones back,
+        // as they stand between a records append and its chunk delete, each
+        // a stronger lexical match than the live record.
+        let stale: Vec<ChunkRow> = (0..8)
+            .map(|rev| ChunkRow {
+                version_id: format!("c{rev}"),
+                entity_id: "churn".into(),
+                chunk_index: 0,
+                breadcrumb: String::new(),
+                text: "cobalt_azimuth_beacon cobalt_azimuth_beacon".into(),
+                dense: None,
+                colbert: None,
+                colbert_tokens: 0,
+                created_at: now_ts(),
+                tier: "learned".into(),
+                kind: "insight".into(),
+                topics: vec![],
+                tags: vec![],
+                confidence: 0.8,
+            })
+            .collect();
+        k.append_chunks(&stale).await.unwrap();
+
+        let hits = crate::bridge::CHUNK_BRIDGE
+            .find_lexical(
+                &stores[0],
+                "cobalt_azimuth_beacon",
+                &SearchSpec {
+                    k: 2,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.group.as_str()).collect::<Vec<_>>(),
+            ["live_beacon"],
+            "superseded chunks are dropped before the top-k cut"
+        );
+
         let live = think(
             &stores,
             &e,
@@ -3124,5 +3477,430 @@ mod tests {
                 .any(|r| r.record().unwrap().to_string() == "b:live_beacon"),
             "live lexical match should not be crowded out by superseded revisions"
         );
+    }
+
+    /// Publish one version of `entity` holding one chunk per text.
+    #[allow(clippy::too_many_arguments)] // test fixture, clarity over grouping
+    async fn learn_chunks(
+        p: &Partition,
+        k: &Knowledge,
+        embedder: &HashEmbedder,
+        entity: &str,
+        kind: &str,
+        query: Option<String>,
+        texts: &[String],
+    ) {
+        let version = format!("{entity}v1");
+        let mut chunks = Vec::with_capacity(texts.len());
+        for (i, text) in texts.iter().enumerate() {
+            let dense = embedder
+                .embed_docs(std::slice::from_ref(text))
+                .await
+                .unwrap()
+                .remove(0);
+            let mat = encoder_docs(embedder, text).await;
+            chunks.push(ChunkRow {
+                version_id: version.clone(),
+                entity_id: entity.into(),
+                chunk_index: i as i32,
+                breadcrumb: String::new(),
+                text: text.clone(),
+                dense: Some(dense),
+                colbert: Some(colbert_to_f16_bytes(&mat)),
+                colbert_tokens: mat.tokens() as i32,
+                created_at: now_ts(),
+                tier: "learned".into(),
+                kind: kind.into(),
+                topics: vec![],
+                tags: vec![],
+                confidence: 0.8,
+            });
+        }
+        let record = RecordRow {
+            entity_id: entity.into(),
+            version_id: version,
+            rev: 0,
+            created_at: now_ts(),
+            kind: kind.into(),
+            tier: "learned".into(),
+            title: format!("title {entity}"),
+            body: texts.join("\n\n"),
+            topics: vec![],
+            tags: vec![],
+            confidence: 0.8,
+            needs_evidence: false,
+            evidence: "[]".into(),
+            links: vec![],
+            origin: "{}".into(),
+            tombstone: false,
+            reason: None,
+            query,
+        };
+        publish(p, k, record, chunks).await.unwrap();
+    }
+
+    async fn search(stores: &[AttachedBrain<'_>], args: ThinkArgs) -> ThinkResponse {
+        let e = HashEmbedder::new(DIM);
+        think(stores, &e, &e, &AttachedViews(stores), &args)
+            .await
+            .unwrap()
+    }
+
+    fn record_refs(resp: &ThinkResponse) -> std::collections::BTreeSet<String> {
+        resp.results
+            .iter()
+            .map(|r| r.record().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn one_large_source_does_not_occupy_the_candidate_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let e = HashEmbedder::new(DIM);
+        let book: Vec<String> = (0..400)
+            .map(|i| format!("shared theme words variant {i}"))
+            .collect();
+        learn_chunks(&p, &k, &e, "book", "source", None, &book).await;
+        for i in 0..12 {
+            let text = format!("shared compost almanac entry {i} tomatoes pruning rainfall");
+            learn_chunks(&p, &k, &e, &format!("n{i:02}"), "insight", None, &[text]).await;
+        }
+        let stores = [store(&p, &k)];
+        let resp = search(
+            &stores,
+            ThinkArgs {
+                query: "shared theme words".into(),
+                n: Some(10),
+                budget_tokens: Some(1_000_000),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(resp.results.len(), 10);
+        assert_eq!(record_refs(&resp).len(), 10, "ten distinct records");
+        assert!(record_refs(&resp).contains("b:book"));
+        assert!(resp.truncated);
+        assert_eq!(resp.next_offset, Some(10));
+        let rest = search(
+            &stores,
+            ThinkArgs {
+                query: "shared theme words".into(),
+                n: Some(10),
+                offset: 10,
+                budget_tokens: Some(1_000_000),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(rest.results.len(), 3, "every record is reachable");
+        assert!(!rest.truncated);
+    }
+
+    #[tokio::test]
+    async fn the_lexical_leg_collapses_chunks_before_its_pool_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        // Chunks without a dense vector are reachable lexically only.
+        let row = |entity: &str, index: i32, text: &str| ChunkRow {
+            version_id: format!("{entity}v1"),
+            entity_id: entity.into(),
+            chunk_index: index,
+            breadcrumb: String::new(),
+            text: text.into(),
+            dense: None,
+            colbert: None,
+            colbert_tokens: 0,
+            created_at: now_ts(),
+            tier: "learned".into(),
+            kind: "insight".into(),
+            topics: vec![],
+            tags: vec![],
+            confidence: 0.8,
+        };
+        let e = HashEmbedder::new(DIM);
+        for (entity, chunks) in [("book", 40), ("n1", 1), ("n2", 1), ("n3", 1)] {
+            let text = if entity == "book" {
+                "cobalt cobalt cobalt"
+            } else {
+                "cobalt among several other unrelated words"
+            };
+            learn_chunks(&p, &k, &e, entity, "insight", None, &["placeholder".into()]).await;
+            k.delete_version_chunks(&format!("{entity}v1"))
+                .await
+                .unwrap();
+            let rows: Vec<ChunkRow> = (0..chunks).map(|i| row(entity, i, text)).collect();
+            k.append_chunks(&rows).await.unwrap();
+        }
+        let stores = [store(&p, &k)];
+        let resp = search(
+            &stores,
+            ThinkArgs {
+                query: "cobalt".into(),
+                sparse: true,
+                blend: Some(BlendConfig::full(true).with_top_k(5)),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(record_refs(&resp).len(), 4, "{:?}", record_refs(&resp));
+    }
+
+    #[tokio::test]
+    async fn a_full_candidate_pool_is_reported_as_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let e = HashEmbedder::new(DIM);
+        for i in 0..8 {
+            let text = format!("shared theme words record {i}");
+            learn_chunks(&p, &k, &e, &format!("n{i}"), "insight", None, &[text]).await;
+        }
+        let stores = [store(&p, &k)];
+        let page = |pool: usize| ThinkArgs {
+            query: "shared theme words".into(),
+            n: Some(10),
+            blend: Some(BlendConfig::full(false).with_top_k(pool)),
+            ..Default::default()
+        };
+        let cut = search(&stores, page(5)).await;
+        assert_eq!(cut.results.len(), 5);
+        assert!(cut.truncated, "records were left out of the pool");
+        assert_eq!(cut.next_offset, None, "no page holds them");
+        let whole = search(&stores, page(8)).await;
+        assert_eq!(whole.results.len(), 8);
+        assert!(
+            !whole.truncated,
+            "a pool that holds every record is complete"
+        );
+    }
+
+    /// `count` ledger items on one theme, each with its projection.
+    async fn projected_items(p: &Partition, k: &Knowledge, count: usize) {
+        let e = HashEmbedder::new(DIM);
+        for i in 0..count {
+            let item = p
+                .ledger()
+                .add(
+                    &brain_store::NewItem {
+                        item_type: "task".into(),
+                        title: format!("shared theme words task {i}"),
+                        ..Default::default()
+                    },
+                    "test",
+                )
+                .unwrap();
+            let (id, text) = (item.id, item.projection_text());
+            let dense = e
+                .embed_docs(std::slice::from_ref(&text))
+                .await
+                .unwrap()
+                .remove(0);
+            k.upsert_state_projection(&brain_store::StateRow {
+                row_ref: format!("items:{id}"),
+                description_hash: crate::hash::content_hash(&text),
+                text,
+                dense: Some(dense),
+                colbert: None,
+                colbert_tokens: 0,
+                embedded_at: now_ts(),
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_row_leg_returns_as_many_rows_as_the_page_asks_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        projected_items(&p, &k, 20).await;
+        let stores = [store(&p, &k)];
+        let page = |pool: usize| ThinkArgs {
+            query: "shared theme words".into(),
+            n: Some(20),
+            budget_tokens: Some(1_000_000),
+            blend: Some(BlendConfig::full(false).with_top_k(pool)),
+            ..Default::default()
+        };
+        let resp = search(&stores, page(TOP_K)).await;
+        assert_eq!(resp.results.len(), 20);
+        assert!(resp.results.iter().all(Envelope::is_row));
+        assert!(!resp.truncated);
+        let cut = search(&stores, page(12)).await;
+        assert_eq!(cut.results.len(), 12);
+        assert!(cut.truncated, "rows were left out of the pool");
+
+        // Ranking inside a `where` selection is bounded by the same pool.
+        let selected = |pool: usize| ThinkArgs {
+            rows: Some(RowQuery {
+                collection: "items".into(),
+                filters: vec![],
+                ready: false,
+            }),
+            ..page(pool)
+        };
+        let resp = search(&stores, selected(TOP_K)).await;
+        assert_eq!(resp.results.len(), 20);
+        assert!(!resp.truncated);
+        let cut = search(&stores, selected(12)).await;
+        assert_eq!(cut.results.len(), 12);
+        assert!(cut.truncated, "selected rows were left out of the pool");
+    }
+
+    #[tokio::test]
+    async fn the_view_leg_returns_as_many_views_as_the_page_asks_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let e = HashEmbedder::new(DIM);
+        for i in 0..20 {
+            learn_chunks(
+                &p,
+                &k,
+                &e,
+                &format!("view{i:02}"),
+                "view",
+                Some(r#"{"sql":"SELECT 1"}"#.into()),
+                &[format!("shared theme words view {i}")],
+            )
+            .await;
+        }
+        let stores = [store(&p, &k)];
+        for kind in [None, Some("view".to_string())] {
+            let resp = search(
+                &stores,
+                ThinkArgs {
+                    query: "shared theme words".into(),
+                    kind: kind.clone(),
+                    n: Some(20),
+                    budget_tokens: Some(1_000_000),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(resp.results.len(), 20, "kind {kind:?}");
+            assert!(resp.results.iter().all(|r| r.source() == "view"));
+            assert!(!resp.truncated);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_default_budget_fits_the_requested_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let e = HashEmbedder::new(DIM);
+        for i in 0..12 {
+            let body = format!(
+                "shared theme words record {i:02} {}",
+                "lorem ipsum ".repeat(96)
+            );
+            assert!((290..=320).contains(&brain_core::chunk::TokenCounter::count(&body)));
+            learn(
+                &p,
+                &k,
+                &e,
+                &format!("e{i:02}"),
+                &format!("v{i}"),
+                "ordinary record",
+                &body,
+                &["rust/async"],
+                &[],
+            )
+            .await;
+        }
+        let stores = [store(&p, &k)];
+        let now = chrono::Utc::now() + chrono::Duration::seconds(60);
+        for as_of in [None, Some(now)] {
+            let page = |n: Option<usize>, budget_tokens: Option<usize>| ThinkArgs {
+                query: "shared theme words".into(),
+                n,
+                budget_tokens,
+                as_of,
+                ..Default::default()
+            };
+            // The page size ends each of these pages, not the budget.
+            for (n, expected) in [(None, 8), (Some(10), 10)] {
+                let resp = search(&stores, page(n, None)).await;
+                assert_eq!(resp.results.len(), expected, "n {n:?}, as_of {as_of:?}");
+                assert_eq!(resp.next_offset, Some(expected));
+            }
+            let all = search(&stores, page(Some(12), None)).await;
+            assert_eq!(all.results.len(), 12, "as_of {as_of:?}");
+            assert!(!all.truncated);
+            // An explicit budget stays a hard cap.
+            let tight = search(&stores, page(Some(10), Some(1500))).await;
+            assert!((1..10).contains(&tight.results.len()), "as_of {as_of:?}");
+            assert!(tight.truncated);
+            assert_eq!(tight.next_offset, Some(tight.results.len()));
+            assert!(tight.results.iter().map(|r| r.cost).sum::<usize>() <= 1500);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_short_page_of_long_chunks_keeps_the_budget_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let e = HashEmbedder::new(DIM);
+        for i in 0..3 {
+            let body = format!("shared theme words {}", "lorem ipsum ".repeat(260));
+            learn_chunks(&p, &k, &e, &format!("n{i}"), "insight", None, &[body]).await;
+        }
+        let stores = [store(&p, &k)];
+        let resp = search(
+            &stores,
+            ThinkArgs {
+                query: "shared theme words".into(),
+                n: Some(3),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(resp.results.len(), 3);
+        assert!(!resp.truncated);
+        assert!(resp.results.iter().map(|r| r.cost).sum::<usize>() > 3000);
+    }
+
+    #[tokio::test]
+    async fn tied_rows_appear_once_across_where_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        for i in 0..12 {
+            p.ledger()
+                .add(
+                    &brain_store::NewItem {
+                        item_type: "task".into(),
+                        title: format!("task {i}"),
+                        ..Default::default()
+                    },
+                    "test",
+                )
+                .unwrap();
+        }
+        rusqlite::Connection::open(p.dir().join("state.sqlite"))
+            .unwrap()
+            .execute("UPDATE items SET updated_at = '2026-01-01T00:00:00Z'", [])
+            .unwrap();
+        let stores = [store(&p, &k)];
+        let mut seen = Vec::new();
+        let mut offset = Some(0);
+        while let Some(at) = offset {
+            let resp = search(
+                &stores,
+                ThinkArgs {
+                    rows: Some(RowQuery {
+                        collection: "items".into(),
+                        filters: vec![],
+                        ready: false,
+                    }),
+                    n: Some(8),
+                    offset: at,
+                    ..Default::default()
+                },
+            )
+            .await;
+            seen.extend(resp.results.iter().map(|r| r.pointer.to_string()));
+            offset = resp.next_offset;
+        }
+        let expected: Vec<String> = (1..=12).rev().map(|id| format!("b:items:{id}")).collect();
+        assert_eq!(seen, expected);
     }
 }

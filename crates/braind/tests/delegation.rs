@@ -1518,3 +1518,169 @@ async fn i72_former_holder_cannot_resume_a_lapsed_blocked_claim() {
     let back = plan_status(&st, b, id, "in_progress").await.unwrap();
     assert_eq!(back["status"], "in_progress", "{back}");
 }
+
+/// A note is part of the item history on `update` (with or without a
+/// status change) and on every docket op, alongside the transition's
+/// name.
+#[tokio::test]
+async fn plan_notes_are_kept_on_update_and_docket_ops() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let (a, b) = ("sess-a", "sess-b");
+    register(&st, a, Some("orchestrator"), &["room"]).await;
+    register(&st, b, Some("implementer"), &["room"]).await;
+    let task = dispatch(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "add", "item_type": "task", "title": "noted" }),
+    )
+    .await;
+    let id = task["id"].as_i64().unwrap();
+
+    let evidence = json!([format!("room:items:{id}")]);
+    let steps = [
+        (a, json!({ "op": "update" }), "verdict: needs changes"),
+        (
+            b,
+            json!({ "op": "claim", "mode": "read" }),
+            "claim: taking it",
+        ),
+        (b, json!({ "op": "release" }), "release: handing back"),
+        (b, json!({ "op": "claim", "mode": "read" }), "claim: again"),
+        (
+            b,
+            json!({ "op": "propose", "evidence": evidence }),
+            "propose: ready for the gate",
+        ),
+        (a, json!({ "op": "reject" }), "reject: missing test"),
+        (
+            b,
+            json!({ "op": "propose", "evidence": evidence }),
+            "propose: test added",
+        ),
+        (a, json!({ "op": "accept" }), "accept: verified"),
+    ];
+    for (session, mut args, stored) in steps {
+        let sent = stored
+            .split_once(": ")
+            .filter(|(op, _)| args["op"] == *op)
+            .map_or(stored, |(_, note)| note);
+        args["brain"] = json!("room");
+        args["id"] = json!(id);
+        args["note"] = json!(sent);
+        dispatch(&st, session, "plan", args.clone()).await;
+        let got = dispatch(&st, a, "plan", plan_get_args(id)).await;
+        assert_eq!(got["events"][0]["note"], stored, "{args} -> {got}");
+    }
+}
+
+/// Every `plan` argument is accepted only by the ops that consume it;
+/// elsewhere the call is refused, naming both, and writes nothing.
+#[tokio::test]
+async fn plan_refuses_arguments_an_op_does_not_use() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let a = "sess-a";
+    register(&st, a, Some("orchestrator"), &["room"]).await;
+    for title in ["first", "second"] {
+        dispatch(
+            &st,
+            a,
+            "plan",
+            json!({ "brain": "room", "op": "add", "item_type": "task", "title": title }),
+        )
+        .await;
+    }
+    let before = dispatch(&st, a, "plan", plan_get_args(2)).await;
+
+    // (argument, a value for it, the ops that consume it)
+    let arguments = [
+        ("item_type", json!("task"), "add list"),
+        ("title", json!("renamed"), "add update"),
+        ("description", json!("detail"), "add update"),
+        ("priority", json!(3), "add update"),
+        ("requires", json!([1]), "add link"),
+        ("data", json!({ "k": 1 }), "add update"),
+        (
+            "id",
+            json!(2),
+            "update get link claim release propose accept reject",
+        ),
+        ("status", json!("done"), "update list"),
+        ("add_refs", json!([["commit", "abc1234"]]), "update"),
+        (
+            "note",
+            json!("n"),
+            "update claim release propose accept reject",
+        ),
+        ("expect_status", json!("open"), "update"),
+        ("ready", json!(true), "list"),
+        ("related", json!(false), "get"),
+        ("brains", json!(["room"]), "get"),
+        ("mode", json!("read"), "claim"),
+        ("gate_agent_id", json!("gate"), "claim"),
+        ("worktree", json!("/wt/a"), "claim"),
+        ("lease_secs", json!(60), "claim"),
+        ("evidence", json!(["room:items:1"]), "propose"),
+        ("checklist", json!([{ "text": "t" }]), "claim propose"),
+        ("expected_epoch", json!(1), "claim propose"),
+    ];
+    let ops = [
+        "add", "update", "get", "list", "link", "claim", "release", "propose", "accept", "reject",
+    ];
+    for (argument, value, consumers) in &arguments {
+        for op in ops {
+            if consumers.split(' ').any(|c| c == op) {
+                continue;
+            }
+            let mut args = json!({ "brain": "room", "op": op });
+            args[*argument] = value.clone();
+            let err = dispatch_err(&st, a, "plan", args).await;
+            assert!(
+                err.contains(&format!("plan {op} does not take {argument} ")),
+                "{op} {argument}: {err}"
+            );
+        }
+    }
+
+    assert_eq!(dispatch(&st, a, "plan", plan_get_args(2)).await, before);
+    let listed = dispatch(&st, a, "plan", json!({ "brain": "room", "op": "list" })).await;
+    assert_eq!(listed["items"].as_array().unwrap().len(), 2, "{listed}");
+}
+
+/// `plan get` returns the newest events; when the history is longer the
+/// reply says so and gives the total.
+#[tokio::test]
+async fn plan_get_reports_a_cut_event_history() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let a = "sess-a";
+    register(&st, a, Some("orchestrator"), &["room"]).await;
+    let task = dispatch(
+        &st,
+        a,
+        "plan",
+        json!({ "brain": "room", "op": "add", "item_type": "task", "title": "busy" }),
+    )
+    .await;
+    let id = task["id"].as_i64().unwrap();
+    let note = |n: usize| json!({ "brain": "room", "op": "update", "id": id, "note": format!("step {n}") });
+    // The creation event plus 19 notes fill one page exactly.
+    for n in 0..19 {
+        dispatch(&st, a, "plan", note(n)).await;
+    }
+    let whole = dispatch(&st, a, "plan", plan_get_args(id)).await;
+    assert_eq!(whole["events"].as_array().unwrap().len(), 20, "{whole}");
+    assert_eq!(whole.get("events_truncated"), None, "{whole}");
+    assert_eq!(whole.get("events_total"), None, "{whole}");
+
+    dispatch(&st, a, "plan", note(19)).await;
+    let cut = dispatch(&st, a, "plan", plan_get_args(id)).await;
+    let events = cut["events"].as_array().unwrap();
+    assert_eq!(events.len(), 20, "{cut}");
+    assert_eq!(events[0]["note"], "step 19");
+    assert_eq!(events[19]["note"], "step 0");
+    assert_eq!(cut["events_truncated"], true, "{cut}");
+    assert_eq!(cut["events_total"], 21, "{cut}");
+}

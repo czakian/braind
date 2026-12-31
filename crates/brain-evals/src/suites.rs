@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use brain_embed::hash_embed::HashEmbedder;
+use brain_embed::{Embedder, LateInteractionEncoder};
 use brain_store::BraindHome;
 use braind::config::Config;
 use braind::state::AppState;
@@ -25,18 +26,17 @@ const SESSION: &str = "eval";
 
 impl Daemon {
     fn open() -> Self {
-        let home = tempfile::tempdir().expect("tempdir");
         let embedder = Arc::new(HashEmbedder::new(64));
+        Self::open_with(embedder.clone(), embedder)
+    }
+
+    fn open_with(embedder: Arc<dyn Embedder>, encoder: Arc<dyn LateInteractionEncoder>) -> Self {
+        let home = tempfile::tempdir().expect("tempdir");
         let mut config = Config::default();
         config.origin.user = Some("evals".into());
         config.origin.host = Some("local".into());
-        let state = AppState::open(
-            BraindHome::new(home.path()),
-            config,
-            embedder.clone(),
-            embedder,
-        )
-        .expect("open daemon state");
+        let state = AppState::open(BraindHome::new(home.path()), config, embedder, encoder)
+            .expect("open daemon state");
         Daemon { state, _home: home }
     }
 
@@ -1147,8 +1147,18 @@ pub async fn portability(fixtures: &Path) -> PortabilityReport {
 // under fixtures/public/. Each case carries its conflict status and the
 // turn distance (intervening records learned after the target, before
 // the query) so retrieval can be reported separated by both dimensions.
+// Each case also has topically similar distractors, learned before the
+// target, and passes only when its answer ranks first (a two-part answer:
+// in the top two), so a ranking regression changes the outcome.
 // Payload tokens are the M1-accounted envelope `cost` sum of the
 // answering think page.
+
+#[derive(Deserialize)]
+struct Distractor {
+    case: String,
+    title: String,
+    body: String,
+}
 
 #[derive(Deserialize)]
 struct PublicCase {
@@ -1312,17 +1322,44 @@ fn marker_rank(page: &Value, marker: &str) -> Option<usize> {
     })
 }
 
+/// The pass mark for ranking: every required marker within the top
+/// `markers.len()` results — rank 1 for a single answer, the top two for a
+/// pair.
+fn ranks_first(page: &Value, markers: &[&str]) -> bool {
+    markers
+        .iter()
+        .all(|m| marker_rank(page, m).is_some_and(|r| r <= markers.len()))
+}
+
 pub async fn public(fixtures: &Path) -> PublicReport {
+    let embedder = Arc::new(HashEmbedder::new(64));
+    public_with(fixtures, embedder.clone(), embedder).await
+}
+
+/// The public suite over the given ranking models.
+async fn public_with(
+    fixtures: &Path,
+    embedder: Arc<dyn Embedder>,
+    encoder: Arc<dyn LateInteractionEncoder>,
+) -> PublicReport {
     let cases: Vec<PublicCase> = read_jsonl(&fixtures.join("public/cases.jsonl"));
+    let distractors: Vec<Distractor> = read_jsonl(&fixtures.join("public/distractors.jsonl"));
     let mut per_case: Vec<PublicResult> = Vec::new();
     for c in &cases {
         let _env = AbstentionEnv::on();
-        let d = Daemon::open();
+        let d = Daemon::open_with(embedder.clone(), encoder.clone());
         d.call(
             "attach",
             json!({ "brains": ["public"], "create": true, "write": "public", "description": "public eval fixture" }),
         )
         .await;
+        for other in distractors.iter().filter(|x| x.case == c.id) {
+            d.call(
+                "learn",
+                json!({ "title": other.title, "kind": "fact", "body": other.body }),
+            )
+            .await;
+        }
         let learned = d
             .call(
                 "learn",
@@ -1370,11 +1407,9 @@ pub async fn public(fixtures: &Path) -> PublicReport {
         let (r5, r10, mrr_v, ndcg_v) = case_metrics(&page, &markers);
         let passed = match c.expect.as_str() {
             "answer" => {
-                // Every required marker within the top 5, no stale text,
-                // and no false-positive abstention on a live answer.
-                markers
-                    .iter()
-                    .all(|m| marker_rank(&page, m).is_some_and(|r| r <= 5))
+                // Every required marker ranked first, no stale text, and no
+                // false-positive abstention on a live answer.
+                ranks_first(&page, &markers)
                     && page.get("abstention").is_none()
                     && c.old_marker
                         .as_deref()
@@ -1397,10 +1432,11 @@ pub async fn public(fixtures: &Path) -> PublicReport {
                 payload += page_cost(&current);
                 // The initial current-time page (billed above) must not
                 // leak the old text; the as-of page must echo its instant
-                // and rank the old marker within the top 5, labelled stale.
+                // and rank the old marker first, labelled stale; the current
+                // query must rank the new marker first.
                 !excerpt_has(&page, &c.marker)
                     && old["as_of"].is_string()
-                    && marker_rank(&old, &c.marker).is_some_and(|r| r <= 5)
+                    && ranks_first(&old, &[&c.marker])
                     && old["results"].as_array().is_some_and(|rs| {
                         rs.iter().any(|e| {
                             e["excerpt"].as_str().unwrap_or("").contains(&c.marker)
@@ -1409,7 +1445,7 @@ pub async fn public(fixtures: &Path) -> PublicReport {
                     })
                     && c.new_marker
                         .as_deref()
-                        .is_some_and(|m| excerpt_has(&current, m))
+                        .is_some_and(|m| ranks_first(&current, &[m]))
             }
             "abstention_tombstoned_only" | "abstention_shadowed_only" => {
                 let want = c.expect.trim_start_matches("abstention_");
@@ -1571,6 +1607,106 @@ mod public_tests {
         assert!(ndcg < 1.0 && ndcg > 0.8);
         let (r5, _, _, _) = case_metrics(&page, &["first", "absent"]);
         assert_eq!(r5, 0.5);
+    }
+
+    /// Embeds every text identically, so a ranking carries no signal and
+    /// orders records by when they were written.
+    struct Blind(HashEmbedder);
+
+    impl Blind {
+        const TEXT: &'static str = "blind";
+    }
+
+    #[async_trait::async_trait]
+    impl Embedder for Blind {
+        fn id(&self) -> &brain_embed::ModelId {
+            Embedder::id(&self.0)
+        }
+        fn dim(&self) -> usize {
+            self.0.dim()
+        }
+        async fn embed_docs(&self, texts: &[String]) -> brain_embed::Result<Vec<Vec<f32>>> {
+            self.0
+                .embed_docs(&vec![Self::TEXT.to_string(); texts.len()])
+                .await
+        }
+        async fn embed_query(&self, _text: &str) -> brain_embed::Result<Vec<f32>> {
+            self.0.embed_query(Self::TEXT).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LateInteractionEncoder for Blind {
+        fn id(&self) -> &brain_embed::ModelId {
+            Embedder::id(&self.0)
+        }
+        async fn encode_doc(&self, _text: &str) -> brain_embed::Result<brain_embed::TokenMatrix> {
+            self.0.encode_doc(Self::TEXT).await
+        }
+        async fn encode_query(&self, _text: &str) -> brain_embed::Result<brain_embed::TokenMatrix> {
+            self.0.encode_query(Self::TEXT).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ranker_with_no_signal_fails_every_ranked_case() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+        let blind = Arc::new(Blind(HashEmbedder::new(64)));
+        let report = public_with(&fixtures, blind.clone(), blind).await;
+        let survivors: Vec<&str> = report
+            .per_case
+            .iter()
+            .filter(|r| r.passed && (r.rankable || r.ability == "temporal"))
+            .map(|r| r.id.as_str())
+            .collect();
+        assert!(
+            survivors.is_empty(),
+            "passed without ranking signal: {survivors:?}"
+        );
+    }
+
+    #[test]
+    fn rank_pass_mark_is_first_place_or_the_top_two() {
+        let page = json!({ "results": [
+            { "excerpt": "other" },
+            { "excerpt": "first marker" },
+            { "excerpt": "second marker" }
+        ]});
+        assert!(!ranks_first(&page, &["first"]), "rank 2 is not first");
+        assert!(
+            !ranks_first(&page, &["first", "second"]),
+            "rank 3 is outside the top two"
+        );
+        let page = json!({ "results": [
+            { "excerpt": "second marker" },
+            { "excerpt": "first marker" }
+        ]});
+        assert!(ranks_first(&page, &["first", "second"]));
+        assert!(ranks_first(&page, &["second"]));
+    }
+
+    #[test]
+    fn every_case_has_twenty_distractors_without_its_markers() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/public");
+        let cases: Vec<PublicCase> = read_jsonl(&fixtures.join("cases.jsonl"));
+        let distractors: Vec<Distractor> = read_jsonl(&fixtures.join("distractors.jsonl"));
+        for c in &cases {
+            let own: Vec<&Distractor> = distractors.iter().filter(|d| d.case == c.id).collect();
+            assert!(own.len() >= 20, "{}: {} distractors", c.id, own.len());
+            let markers = [
+                Some(&c.marker),
+                c.marker2.as_ref(),
+                c.old_marker.as_ref(),
+                c.new_marker.as_ref(),
+            ];
+            for marker in markers.into_iter().flatten() {
+                assert!(
+                    own.iter().all(|d| !d.body.contains(marker.as_str())),
+                    "{}: a distractor carries {marker:?}",
+                    c.id
+                );
+            }
+        }
     }
 
     #[test]

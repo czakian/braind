@@ -349,6 +349,16 @@ fn tool_body(reply: &Value) -> (Value, bool) {
 }
 
 #[tokio::test]
+async fn a_bridged_batch_draws_an_error_reply() {
+    let home = tempfile::tempdir().unwrap();
+    let config = daemon(home.path()).await;
+    let batch = json!([{ "jsonrpc": "2.0", "id": 1, "method": "ping" }]).to_string();
+    let replies = run(home.path(), &config, &[batch]).await;
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(replies[0]["error"]["code"], -32600, "{}", replies[0]);
+}
+
+#[tokio::test]
 async fn a_bridged_client_gets_a_session_of_its_own() {
     let home = tempfile::tempdir().unwrap();
     let config = daemon(home.path()).await;

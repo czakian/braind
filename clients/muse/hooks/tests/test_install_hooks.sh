@@ -1042,6 +1042,46 @@ env -u BRAIND_HOOKS_SNIPPET MUSE_SETTINGS="$SHIP_SETTINGS" BRAIND_BIN="$STUB_BRA
 check "default install --hooks (shipped snippet) exits 0" $?
 [[ $(managed_rust_stop_count "$SHIP_SETTINGS") == 1 ]]; check "shipped snippet install lands Rust Stop command" $?
 
+# =====================================================================
+# SECTION 10: DEFAULT SETTINGS PATH follows XDG_CONFIG_HOME, as Muse does
+# =====================================================================
+XHOME="$TMP/xdg-home"; XCFG="$TMP/xdg-config"; mkdir -p "$XHOME" "$XCFG/muse"
+printf '{}\n' > "$XCFG/muse/settings.json"
+xdg_run(){ env -u MUSE_SETTINGS -u BRAIND_HOOKS_SNIPPET HOME="$XHOME" XDG_CONFIG_HOME="$XCFG" bash "$INSTALL" "$@" >"$TMP/xdg.log" 2>&1; }
+xdg_run --hooks; check "XDG_CONFIG_HOME: --hooks exits 0" $?
+[[ $(managed_rust_stop_count "$XCFG/muse/settings.json") == 1 ]]; check "XDG_CONFIG_HOME: hooks land in the settings Muse reads" $?
+[[ ! -e "$XHOME/.config/muse/settings.json" ]]; check "XDG_CONFIG_HOME: nothing written under \$HOME/.config" $?
+xdg_run --remove-stop-hook; check "XDG_CONFIG_HOME: a Stop-only op exits 0" $?
+[[ $(managed_rust_stop_count "$XCFG/muse/settings.json") == 0 ]]; check "XDG_CONFIG_HOME: the Stop-only op edits the same file" $?
+xdg_run --uninstall-hooks; check "XDG_CONFIG_HOME: --uninstall-hooks exits 0" $?
+python3 -c 'import json,sys; sys.exit(1 if json.load(open(sys.argv[1])).get("hooks") else 0)' "$XCFG/muse/settings.json"
+check "XDG_CONFIG_HOME: uninstall clears the hooks Muse reads" $?
+# An empty XDG_CONFIG_HOME is unset (XDG base directory rule).
+env -u MUSE_SETTINGS -u BRAIND_HOOKS_SNIPPET HOME="$XHOME" XDG_CONFIG_HOME= bash "$INSTALL" --hooks >"$TMP/xdg.log" 2>&1
+[[ $(managed_rust_stop_count "$XHOME/.config/muse/settings.json") == 1 ]]; check "empty XDG_CONFIG_HOME: hooks land under \$HOME/.config" $?
+
+# =====================================================================
+# SECTION 11: VALUES THE INSTALLER DOES NOT OWN SURVIVE THE MERGE
+# =====================================================================
+ODD="$TMP/odd-settings.json"
+ODD_HOOKS='{"X":{"a":1},"Y":[],"Z":"text","W":null}'
+printf '{"hooks":%s}\n' "$ODD_HOOKS" >"$ODD"
+same_odd(){ python3 -c 'import json,sys
+h=json.load(open(sys.argv[1]))["hooks"]; want=json.loads(sys.argv[2])
+sys.exit(0 if all(k in h and h[k]==v for k,v in want.items()) else 1)' "$ODD" "$ODD_HOOKS"; }
+MUSE_SETTINGS="$ODD" bash "$INSTALL" --uninstall-hooks >"$TMP/odd.log" 2>&1; check "odd values: --uninstall-hooks exits 0" $?
+same_odd; check "odd values: non-list and empty-list events survive uninstall" $?
+MUSE_SETTINGS="$ODD" bash "$INSTALL" --hooks >"$TMP/odd.log" 2>&1; check "odd values: --hooks exits 0" $?
+same_odd; check "odd values: they survive install" $?
+[[ $(managed_rust_stop_count "$ODD") == 1 ]]; check "odd values: the managed hooks are still installed" $?
+# An event the installer has to add to cannot be merged unless it is a list.
+printf '{"hooks":{"Stop":{"a":1}}}\n' >"$ODD"; ODD_SHA=$(sha256_file "$ODD")
+MUSE_SETTINGS="$ODD" bash "$INSTALL" --hooks >"$TMP/odd.log" 2>&1; [[ $? -ne 0 ]]; check "non-list Stop: --hooks refuses" $?
+grep -q "hooks.Stop is not a list" "$TMP/odd.log"; check "non-list Stop: the refusal names the key" $?
+[[ $(sha256_file "$ODD") == "$ODD_SHA" ]]; check "non-list Stop: settings unchanged" $?
+printf '{"hooks":[]}\n' >"$ODD"; ODD_SHA=$(sha256_file "$ODD")
+MUSE_SETTINGS="$ODD" bash "$INSTALL" --uninstall-hooks >"$TMP/odd.log" 2>&1; [[ $? -ne 0 && $(sha256_file "$ODD") == "$ODD_SHA" ]]; check "non-object hooks: refused and unchanged" $?
+
 bash -n "$INSTALL" 2>/dev/null; check "bash -n install.sh" $?
 echo "=== $PASS passed, $FAIL failed ==="
 [[ $FAIL -eq 0 ]]

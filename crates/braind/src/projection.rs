@@ -120,9 +120,10 @@ pub struct ReconcileReport {
     pub failed: usize,
 }
 
-/// Per-brain "a projection may be stale" flag: set when a projection
-/// fails, cleared by a successful reconcile. Purely an optimization — the
-/// hash-driven reconcile at open catches everything the flag would have.
+/// Per-brain "a derived index may be stale" flag: set when a projection (or
+/// a chunk embedding) fails, cleared by a successful repair. Purely an
+/// optimization — the reconcile and repair at open catch everything the flag
+/// would have.
 #[derive(Default)]
 pub struct ProjectionDirty(AtomicBool);
 

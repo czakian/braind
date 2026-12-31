@@ -371,3 +371,228 @@ fn stdio_lifecycle_untrusted_refusal_and_fixture_triage() {
     let status = child.wait().unwrap();
     assert!(status.success(), "braind-prove-rs exited with {status}");
 }
+
+#[test]
+fn replay_returns_evidence_refs_only_after_every_control_passed() {
+    let home = tempfile::tempdir().unwrap();
+    let coord = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let write = |name: &str, body: &str| std::fs::write(repo.path().join(name), body).unwrap();
+    std::fs::write(
+        home.path().join("prove-rs.toml"),
+        format!("trusted_repo_roots = [{:?}]\n", repo.path()),
+    )
+    .unwrap();
+    write("lean-toolchain", "leanprover/lean4:v4.36.0\n");
+    write(
+        "Check.lean",
+        "abbrev p : Prop := 5 < 10\ntheorem t : p := by decide\n",
+    );
+    write("Audit.lean", "import Check\n");
+    write(
+        "index.json",
+        &json!({"lean": "4.36.0", "claims": [{
+            "theorem": "t", "statement": "p", "axioms": [], "directSelectedDependencies": []
+        }]})
+        .to_string(),
+    );
+    write(
+        "verify.toml",
+        r#"schema = "brain-verify/manifest@2"
+name = "evidence"
+copy_sources = ["Check.lean", "Audit.lean"]
+proof_index_helper = true
+[[lean_modules]]
+name = "Check"
+[audit]
+module = "Audit"
+expected_index = "index.json"
+[[obligations]]
+id = "t"
+obligation_kind = "lean_spec"
+expected_prop_module = "Check"
+expected_prop_name = "p"
+submitted_theorem = "t"
+[[negatives]]
+name = "false-bound"
+file = "Check.lean"
+find = "5 < 10"
+replace = "11 < 10"
+expect_substring = "is false"
+"#,
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_braind-prove-rs"))
+        .env("BRAIND_HOME", home.path())
+        .env("BRAIND_COORD_DIR", coord.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut replay = |id: u32, run_negatives: bool| -> Value {
+        let response = send(
+            &mut stdin,
+            &mut reader,
+            json!({
+                "jsonrpc":"2.0", "id":id, "method":"tools/call",
+                "params":{"name":"replay","arguments":{
+                    "repo_root":repo.path(), "manifest_path":"verify.toml",
+                    "memoize":false, "run_negatives":run_negatives
+                }}
+            }),
+        );
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let body: Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        body["receipt"].clone()
+    };
+
+    let partial = replay(1, false);
+    assert_eq!(partial["verdict"], "proved");
+    assert_eq!(partial["negatives_checked"], 0);
+    assert_eq!(partial["proof_evidence_refs"], json!([]), "{partial}");
+    let reason = partial["proof_evidence_withheld"].as_str().unwrap();
+    assert!(reason.contains("0 of 1 negative controls"), "{reason}");
+
+    let complete = replay(2, true);
+    assert_eq!(complete["negatives_passed"], 1);
+    let sha = complete["receipt_sha256"].as_str().unwrap();
+    assert_eq!(
+        complete["proof_evidence_refs"],
+        json!([format!("verify.toml#t@{}", &sha[..12])])
+    );
+    assert!(complete.get("proof_evidence_withheld").is_none());
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+/// A test whose tool is missing fails, so it is never reported as passed
+/// without having run; `BRAIND_ALLOW_MISSING_TEST_TOOLS=1` accepts the gap and
+/// skips it instead.
+fn require_tool(name: &str) -> bool {
+    let found = brain_verify::resolve_user_tool(name).is_file();
+    if !found {
+        assert!(
+            std::env::var_os("BRAIND_ALLOW_MISSING_TEST_TOOLS").is_some(),
+            "this test needs {name}; set BRAIND_ALLOW_MISSING_TEST_TOOLS=1 to skip it"
+        );
+        eprintln!("SKIPPED: needs {name}");
+    }
+    found
+}
+
+#[test]
+fn check_spec_reports_missing_and_vacuous_harnesses() {
+    if !require_tool("cargo-kani") {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let coord = tempfile::tempdir().unwrap();
+    let repos = tempfile::tempdir().unwrap();
+    let harnesses = r#"
+#[cfg(kani)]
+mod proofs {
+    #[kani::proof]
+    fn holds() {
+        let x: u8 = kani::any();
+        assert!(x <= u8::MAX);
+    }
+    #[kani::proof]
+    fn covers_only() {
+        let x: u8 = kani::any();
+        kani::cover!(x == 3);
+    }
+    #[kani::proof]
+    fn contradictory_assumption() {
+        let x: u8 = kani::any();
+        kani::assume(x > 5 && x < 3);
+        assert!(x == 0);
+    }
+    #[kani::proof]
+    fn assume_false() {
+        kani::assume(false);
+        assert!(false);
+    }
+    #[kani::proof]
+    fn broken() {
+        let x: u8 = kani::any();
+        assert!(x < 3);
+    }
+}
+"#;
+    for (name, lib_rs) in [("bare", "pub fn id() {}\n"), ("proofs", harnesses)] {
+        let src = repos.path().join(name).join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            repos.path().join(name).join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n"),
+        )
+        .unwrap();
+        std::fs::write(src.join("lib.rs"), lib_rs).unwrap();
+    }
+    std::fs::write(
+        home.path().join("prove-rs.toml"),
+        format!("trusted_repo_roots = [{:?}]\n", repos.path()),
+    )
+    .unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_braind-prove-rs"))
+        .env("BRAIND_HOME", home.path())
+        .env("BRAIND_COORD_DIR", coord.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut check = |id: u64, repo: &str, harness: Option<&str>| -> Value {
+        let mut arguments = json!({ "repo_root": repos.path().join(repo), "timeout_secs": 300 });
+        if let Some(h) = harness {
+            arguments["harness"] = json!(h);
+        }
+        let resp = send(
+            &mut stdin,
+            &mut reader,
+            json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": { "name": "check_spec", "arguments": arguments } }),
+        );
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    let bare = check(1, "bare", None);
+    assert_eq!(bare["status"], "no_harnesses", "{bare}");
+
+    for harness in ["proofs::holds", "proofs::covers_only"] {
+        let ok = check(2, "proofs", Some(harness));
+        assert_eq!(ok["status"], "passed", "{harness}: {ok}");
+    }
+
+    for harness in ["proofs::contradictory_assumption", "proofs::assume_false"] {
+        let vacuous = check(3, "proofs", Some(harness));
+        assert_eq!(vacuous["status"], "vacuous", "{harness}: {vacuous}");
+        assert_eq!(vacuous["vacuous_harnesses"], json!([harness]), "{vacuous}");
+    }
+
+    // One failing harness outranks the vacuous ones, which are still named.
+    let all = check(4, "proofs", None);
+    assert_eq!(all["status"], "failed", "{all}");
+    assert_eq!(all["harnesses_total"], 5, "{all}");
+    let mut named: Vec<&str> = all["vacuous_harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    named.sort_unstable();
+    assert_eq!(
+        named,
+        ["proofs::assume_false", "proofs::contradictory_assumption"]
+    );
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}

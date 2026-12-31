@@ -44,12 +44,23 @@ fn python3() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+/// Returns `available`. A test whose tool or condition is missing fails, so it
+/// is never reported as passed without having run;
+/// `BRAIND_ALLOW_MISSING_TEST_TOOLS=1` accepts the gap and skips it instead.
+fn require(available: bool, need: &str) -> bool {
+    if !available {
+        assert!(
+            std::env::var_os("BRAIND_ALLOW_MISSING_TEST_TOOLS").is_some(),
+            "this test needs {need}; set BRAIND_ALLOW_MISSING_TEST_TOOLS=1 to skip it"
+        );
+        eprintln!("SKIPPED: needs {need}");
+    }
+    available
+}
+
 /// Execute tests grade with check.py and probe with probe.py: both need python3.
 fn need_python() -> bool {
-    if !python3() {
-        eprintln!("SKIPPED: python3 is not installed; check.py and probe.py cannot run");
-    }
-    python3()
+    require(python3(), "python3")
 }
 
 fn write_exe(path: &Path, body: &str) {
@@ -436,12 +447,10 @@ fn insufficient(results: &Value, task: &str) -> String {
 fn golden_ownership_maps_the_ten_parked_before_rollouts() {
     let parked = PathBuf::from(std::env::var_os("HOME").unwrap())
         .join(".local/share/braind-parked/codex-before-item21");
-    if !parked.join("results.json").is_file() {
-        eprintln!(
-            "SKIPPED LOUDLY: {} is absent; the golden ownership check did NOT run here \
-             (item 57 runs it unconditionally)",
-            parked.display()
-        );
+    if !require(
+        parked.join("results.json").is_file(),
+        "the parked BEFORE rollouts under ~/.local/share/braind-parked",
+    ) {
         return;
     }
     let out = Command::new(BIN).arg("golden-ownership").output().unwrap();
@@ -453,8 +462,10 @@ fn golden_ownership_maps_the_ten_parked_before_rollouts() {
 fn golden_ownership_fails_when_a_parked_rollout_no_longer_matches() {
     let parked = PathBuf::from(std::env::var_os("HOME").unwrap())
         .join(".local/share/braind-parked/codex-before-item21");
-    if !parked.join("results.json").is_file() {
-        eprintln!("SKIPPED LOUDLY: parked BEFORE rollouts are absent");
+    if !require(
+        parked.join("results.json").is_file(),
+        "the parked BEFORE rollouts under ~/.local/share/braind-parked",
+    ) {
         return;
     }
     // A copy whose AGENTS.md differs: no wrapper verifies, so nothing maps.

@@ -887,13 +887,13 @@
     "name": "relearn"
   },
   {
-    "description": "Tombstone a record; hard also records durable drop intent.",
+    "description": "Tombstone a record; hard also erases its content.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
         "hard": {
           "default": false,
-          "description": "Also record durable drop intent.",
+          "description": "Also erase the content, irreversibly.",
           "type": "boolean"
         },
         "reason": {
@@ -1056,7 +1056,7 @@
         },
         "note": {
           "default": null,
-          "description": "Note on a status change.",
+          "description": "update/docket ops: history note.",
           "type": [
             "string",
             "null"
@@ -1480,7 +1480,7 @@
             },
             {
               "const": "inbox",
-              "description": "Inbox page (never advances the cursor).",
+              "description": "Inbox page (never advances the cursor); truncated/remaining report what it left.",
               "type": "string"
             },
             {
@@ -1550,12 +1550,15 @@
           ]
         },
         "subscriptions": {
-          "default": [],
-          "description": "subscribe: subscription set (brain/prefix or `group:<name>=<filter>`).",
+          "default": null,
+          "description": "subscribe: required; replaces the stored set (brain/prefix or `group:<name>=<filter>`), [] clears.",
           "items": {
             "type": "string"
           },
-          "type": "array"
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "tags": {
           "default": [],

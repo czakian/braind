@@ -77,10 +77,9 @@ fn f2_accepts_v3_and_clean_v2_and_refuses_foreign_v2() {
         "protected": [{"hook": {"command": "SENTINEL_FOREIGN"}, "group_base": {"matcher": "x"}}]
     });
     let err = check_state_journalable(path, v2_protected.to_string().as_bytes()).unwrap_err();
-    assert!(
-        err.contains("clients/codex/install.sh --uninstall-hooks"),
-        "{err}"
-    );
+    assert!(err.contains("`protected`"), "{err}");
+    assert!(err.contains("aside, then rerun"), "{err}");
+    assert!(!err.contains("install.sh"), "{err}");
     assert!(err.contains("braind never journals them"), "{err}");
 
     let v2_group_base = json!({
@@ -91,7 +90,7 @@ fn f2_accepts_v3_and_clean_v2_and_refuses_foreign_v2() {
     });
     let err = check_state_journalable(path, v2_group_base.to_string().as_bytes()).unwrap_err();
     assert!(
-        err.contains("clients/codex/install.sh --uninstall-hooks"),
+        err.contains("aside, then rerun") && !err.contains("install.sh"),
         "{err}"
     );
 }

@@ -10,7 +10,8 @@
 # registers `brains` (and `serena`) for Muse when the CLI is present.
 #
 # With --hooks, also merge the lifecycle hooks from hooks/hooks.json into
-# Muse's user settings (~/.config/muse/settings.json). Guarantees
+# Muse's user settings ($MUSE_SETTINGS, else muse/settings.json under
+# $XDG_CONFIG_HOME, else ~/.config/muse/settings.json). Guarantees
 # (74cd review + item 54 F1): only exact, event-scoped installer-owned
 # command identities are ever replaced/removed:
 # - legacy identity: one literal shell token (absolute, normalized path
@@ -81,7 +82,7 @@ while [ $# -gt 0 ]; do
     --expect-sha256)
       [ $# -ge 2 ] && [ -n "$2" ] || { echo "muse install: --expect-sha256 requires a digest" >&2; exit 2; }
       EXPECT_SHA256="$2"; shift 2 ;;
-    -h|--help) sed -n '2,50p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,51p' "$0"; exit 0 ;;
     *) echo "muse install: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -103,7 +104,7 @@ say() { printf '\033[1m[muse install]\033[0m %s\n' "$*"; }
 
 run_hooks_py() { # op(install|uninstall|replace|remove|reinsert) with_rustfmt arg expect_sha dry
   local op="$1" with_rustfmt="$2" arg="$3" expect_sha="$4" dry="$5"
-  local settings="${MUSE_SETTINGS:-$HOME/.config/muse/settings.json}"
+  local settings="${MUSE_SETTINGS:-${XDG_CONFIG_HOME:-$HOME/.config}/muse/settings.json}"
   local snippet="${BRAIND_HOOKS_SNIPPET:-$ROOT/hooks/hooks.json}"
   if [ "$op" = "install" ] || [ "$op" = "uninstall" ]; then
     if [ "$dry" = 1 ]; then
@@ -266,13 +267,19 @@ def muse_stop_slice(settings):
 
 def merged_settings(raw):
     settings = load_settings_checked(raw)
-    hooks = settings.get("hooks") or {}
-    if not isinstance(hooks, dict):
+    hooks = settings.get("hooks")
+    if hooks is None:
+        hooks = {}
+    elif not isinstance(hooks, dict):
         raise SystemExit("settings.json: hooks is not an object; refusing")
     stripped = {}
     for event, groups in hooks.items():
+        # Nothing of ours can be in these, so they are not ours to reshape.
+        if not isinstance(groups, list) or not groups:
+            stripped[event] = groups
+            continue
         kept_groups = []
-        for grp in groups if isinstance(groups, list) else []:
+        for grp in groups:
             if not isinstance(grp, dict):
                 kept_groups.append(grp)
                 continue
@@ -320,7 +327,12 @@ def merged_settings(raw):
                 if hooks_out:
                     built.append({**grp, "hooks": hooks_out})
             if built:
-                stripped[event] = stripped.get(event, []) + built
+                existing = stripped.get(event)
+                if existing is None:
+                    existing = []
+                elif not isinstance(existing, list):
+                    raise SystemExit(f"settings.json: hooks.{event} is not a list; refusing")
+                stripped[event] = existing + built
     settings["hooks"] = stripped
     return settings, stripped
 

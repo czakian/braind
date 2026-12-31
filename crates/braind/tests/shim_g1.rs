@@ -916,7 +916,10 @@ mod flaky {
             let mut client = connect(&self.target)
                 .await
                 .map_err(|e| Status::unavailable(e.to_string()))?;
-            let req = || Request::new(inner.clone());
+            let req = || {
+                braind::grpc::attach_bearer(Request::new(inner.clone()), Some(super::TOKEN))
+                    .unwrap()
+            };
             let resp = match verb {
                 "attach" => client.attach(req()).await,
                 "bus" => client.bus(req()).await,
@@ -1095,6 +1098,7 @@ async fn shim_drop_reply_one_effect() {
     let grpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let grpc_addr = grpc_listener.local_addr().unwrap();
     let grpc_state = state.clone();
+    std::fs::write(home.path().join("token"), format!("{TOKEN}\n")).unwrap();
     tokio::spawn(async move {
         serve_with(grpc_state, grpc_listener, BUDGET).await.unwrap();
     });

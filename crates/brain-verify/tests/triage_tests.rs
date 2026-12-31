@@ -10,13 +10,13 @@ use brain_verify::{
     build_rubric_v2_request, classify_contract_status, compute_spec_sha256, eval_triage_v2,
     has_any_check_counts, obligation_precedes, pool_signal_pair, triage_v2, validate_spec,
     CheckEvidence, CheckKindCounts, CompileConfig, ContractStatus, Coverage, CoverageState,
-    DomainSpec, IncompleteReason, KernelChecks, LlvmSymbolState, LoopFacts, Obs, ObsLoops, ObsU32,
-    ObligationOrigin, PanicKind, PanicPolicy, PayoffKind, PrecondCoverage, ProofGoalSpec,
+    DomainSpec, IncompleteReason, KernelChecks, LlvmSymbolState, LoopFacts, ObligationOrigin, Obs,
+    ObsLoops, ObsU32, PanicKind, PanicPolicy, PayoffKind, PrecondCoverage, ProofGoalSpec,
     QuestionAssessment, RustIrReport, ScoreOut, ScoreOutWire, Signal, TargetGuarantees,
     TriageBundleV2, TriageKernelInput, VerifyError, WrapperSpec, Q_MODEL_PRESERVES_SEMANTICS,
-    Q_PAYOFF_CHECK_ELISION, Q_PAYOFF_RETRY_OR_BUDGET, Q_SPEC_COVERS_DOC_PANICS,
-    Q_SPEC_COVERS_DOC_SAFETY, Q_SPEC_COVERS_SURVIVING_CHECKS, TRIAGE_COMPARE_SCHEMA_V2,
-    TRIAGE_RECEIPT_SCHEMA_V2, VERIFY_RUBRIC_V2,
+    Q_PAYOFF_CHECK_ELISION, Q_PAYOFF_RETRY_OR_BUDGET, Q_PAYOFF_UPSTREAM_INVARIANT,
+    Q_SPEC_COVERS_DOC_PANICS, Q_SPEC_COVERS_DOC_SAFETY, Q_SPEC_COVERS_SURVIVING_CHECKS,
+    TRIAGE_COMPARE_SCHEMA_V2, TRIAGE_RECEIPT_SCHEMA_V2, VERIFY_RUBRIC_V2,
 };
 
 struct NonZeroOutputProvider;
@@ -236,7 +236,10 @@ async fn countdown_fixture_has_zero_elision_payoff_and_retains_mandatory_safety_
     let rec = triage_v2(vec![gem], &bundle).await.unwrap();
     assert_eq!(rec.schema, TRIAGE_RECEIPT_SCHEMA_V2);
     assert_eq!(rec.rubric_version, VERIFY_RUBRIC_V2);
-    assert_eq!(rec.scores.check_elision_payoff, ScoreOutWire::Assessed { bps: 0 });
+    assert_eq!(
+        rec.scores.check_elision_payoff,
+        ScoreOutWire::Assessed { bps: 0 }
+    );
     assert!(rec
         .obligations
         .iter()
@@ -256,8 +259,12 @@ async fn mixed_panic_policy_and_precond_coverage_rules() {
     spec.panic_policy = PanicPolicy::AllowedPanics(vec![PanicKind::DivByZero]);
     spec.domain = DomainSpec::Unrestricted;
 
-    let (worst, per_kind) =
-        classify_contract_status(&spec.domain, &spec.panic_policy, &ir.checks, &BTreeMap::new());
+    let (worst, per_kind) = classify_contract_status(
+        &spec.domain,
+        &spec.panic_policy,
+        &ir.checks,
+        &BTreeMap::new(),
+    );
     assert_eq!(
         per_kind["div_by_zero"],
         ContractStatus::DocumentedPanicExpected(PanicKind::DivByZero)
@@ -284,7 +291,11 @@ async fn mixed_panic_policy_and_precond_coverage_rules() {
     let rec = triage_v2(vec![fixture_with_probs("gemini", &req, 0.2, &[])], &bundle)
         .await
         .unwrap();
-    let bounds_ob = rec.obligations.iter().find(|o| o.id == "obl:check_bounds").unwrap();
+    let bounds_ob = rec
+        .obligations
+        .iter()
+        .find(|o| o.id == "obl:check_bounds")
+        .unwrap();
     assert_eq!(bounds_ob.origin, ObligationOrigin::Mandatory);
     assert!(bounds_ob
         .limitation_note
@@ -292,7 +303,10 @@ async fn mixed_panic_policy_and_precond_coverage_rules() {
         .unwrap()
         .contains("Mixed panic policy"));
     assert!(!rec.obligations.iter().any(|o| o.id == "obl:check_div0"));
-    assert!(!rec.obligations.iter().any(|o| o.id == "obl:requested_totality"));
+    assert!(!rec
+        .obligations
+        .iter()
+        .any(|o| o.id == "obl:requested_totality"));
 
     // PrecondCoverage: AllSitesVerified vs PartialOrUnverified vs mixed worst.
     let mut cov_all = BTreeMap::new();
@@ -340,7 +354,9 @@ async fn mixed_panic_policy_and_precond_coverage_rules() {
 async fn unknown_coverage_mandatory_wrapper_ensures_depth_and_two_model_pooling() {
     let mut ir = base_ir();
     ir.coverage = CoverageState::Unknown;
-    ir.checks.incomplete_reasons.push(IncompleteReason::UnresolvedDynamicCall);
+    ir.checks
+        .incomplete_reasons
+        .push(IncompleteReason::UnresolvedDynamicCall);
     let mut spec = base_spec();
     spec.model_wrapper = Some(WrapperSpec {
         path: "src/model.rs".into(),
@@ -367,13 +383,19 @@ async fn unknown_coverage_mandatory_wrapper_ensures_depth_and_two_model_pooling(
         "gemini",
         &req,
         0.0,
-        &[(Q_MODEL_PRESERVES_SEMANTICS, 1.0), (Q_PAYOFF_RETRY_OR_BUDGET, 0.9)],
+        &[
+            (Q_MODEL_PRESERVES_SEMANTICS, 1.0),
+            (Q_PAYOFF_RETRY_OR_BUDGET, 0.9),
+        ],
     );
     let oai = fixture_with_probs(
         "openai",
         &req,
         0.0,
-        &[(Q_MODEL_PRESERVES_SEMANTICS, 1.0), (Q_PAYOFF_RETRY_OR_BUDGET, 0.2)],
+        &[
+            (Q_MODEL_PRESERVES_SEMANTICS, 1.0),
+            (Q_PAYOFF_RETRY_OR_BUDGET, 0.2),
+        ],
     );
     let rec = triage_v2(vec![gem, oai], &bundle).await.unwrap();
     assert_eq!(rec.schema, TRIAGE_COMPARE_SCHEMA_V2);
@@ -463,7 +485,178 @@ fn triage_kernel_v2_bounds_overflow_safety_and_pooling_edge_cases() {
     assert!(out.kani_fit == ScoreOut::Assessed(2_500));
     assert!(out.fan_in_unknown);
 
-    assert!(obligation_precedes(4, false, ScoreOut::Unassessed, 3, true, ScoreOut::Assessed(10_000)));
-    assert!(obligation_precedes(2, true, ScoreOut::Unassessed, 2, false, ScoreOut::Assessed(10_000)));
-    assert!(obligation_precedes(2, true, ScoreOut::Assessed(100), 2, true, ScoreOut::Unassessed));
+    assert!(obligation_precedes(
+        4,
+        false,
+        ScoreOut::Unassessed,
+        3,
+        true,
+        ScoreOut::Assessed(10_000)
+    ));
+    assert!(obligation_precedes(
+        2,
+        true,
+        ScoreOut::Unassessed,
+        2,
+        false,
+        ScoreOut::Assessed(10_000)
+    ));
+    assert!(obligation_precedes(
+        2,
+        true,
+        ScoreOut::Assessed(100),
+        2,
+        true,
+        ScoreOut::Unassessed
+    ));
+}
+
+#[tokio::test]
+async fn surviving_check_without_a_mir_site_is_still_an_observed_panic() {
+    let mut ir = base_ir();
+    ir.checks.surviving_opt_checks.bounds = 1;
+    let (worst, _) = classify_contract_status(
+        &DomainSpec::Unrestricted,
+        &PanicPolicy::NoPanic,
+        &ir.checks,
+        &BTreeMap::new(),
+    );
+    assert_eq!(
+        worst,
+        ContractStatus::ImplOrContractObligation(PanicKind::Bounds)
+    );
+    let bundle = TriageBundleV2 {
+        spec: base_spec(),
+        ir,
+        precond_coverage: BTreeMap::new(),
+        caller_context_present: false,
+        caller_context: None,
+        mut_rec_contract: false,
+        agent_questions: BTreeMap::new(),
+    };
+    let (req, _) = build_rubric_v2_request(&bundle).unwrap();
+    let rec = triage_v2(vec![fixture_with_probs("gemini", &req, 0.5, &[])], &bundle)
+        .await
+        .unwrap();
+    assert!(rec
+        .obligations
+        .iter()
+        .any(|o| o.id == "obl:check_bounds" && o.origin == ObligationOrigin::Mandatory));
+}
+
+fn kernel_input() -> TriageKernelInput {
+    TriageKernelInput {
+        coverage: Coverage::SupportedConfirmed,
+        checks: KernelChecks {
+            known_any: true,
+            surviving_opt_any: true,
+            mir_complete: true,
+            opt_elision_complete: true,
+        },
+        loop_obs: ObsLoops::Complete {
+            has_loops: true,
+            is_recursive: false,
+        },
+        fan_in_obs: ObsU32::Complete(4),
+        has_unsafe_body: false,
+        mut_rec_contract: false,
+        has_dyn: false,
+        non_vacuous: Signal::Known(10_000),
+        postcond_rejects_trivial: Signal::Known(10_000),
+        has_exec_oracle: Signal::Known(10_000),
+        has_metamorphic: Signal::Known(10_000),
+        payoff_elision: Signal::Known(10_000),
+        payoff_halting: Signal::Known(10_000),
+        payoff_retry: Signal::Known(10_000),
+        payoff_fast_path: Signal::Known(10_000),
+        payoff_upstream: Signal::Known(10_000),
+        blast_radius: Signal::Known(10_000),
+    }
+}
+
+#[test]
+fn unanswered_signals_take_no_weight_in_a_score() {
+    for missing in [Signal::Absent, Signal::Unknown] {
+        let out = eval_triage_v2(TriageKernelInput {
+            non_vacuous: missing,
+            payoff_upstream: missing,
+            has_metamorphic: missing,
+            blast_radius: missing,
+            ..kernel_input()
+        })
+        .unwrap();
+        assert!(out.aeneas_fit == ScoreOut::Assessed(10_000));
+        assert!(out.check_elision_payoff == ScoreOut::Assessed(10_000));
+        assert!(out.halting_payoff == ScoreOut::Assessed(10_000));
+        assert!(out.envelope_retry_payoff == ScoreOut::Assessed(10_000));
+        assert!(out.upstack_refinement_payoff == ScoreOut::Assessed(10_000));
+        assert!(out.proptest_fit == ScoreOut::Assessed(10_000));
+        assert!(out.kani_fit == ScoreOut::Assessed(10_000));
+    }
+}
+
+#[test]
+fn a_score_without_its_dominant_signal_is_unassessed() {
+    for missing in [Signal::Absent, Signal::Unknown] {
+        let out = eval_triage_v2(TriageKernelInput {
+            has_exec_oracle: missing,
+            has_metamorphic: missing,
+            payoff_elision: missing,
+            payoff_halting: missing,
+            payoff_retry: missing,
+            payoff_fast_path: missing,
+            payoff_upstream: missing,
+            ..kernel_input()
+        })
+        .unwrap();
+        assert!(out.check_elision_payoff == ScoreOut::Unassessed);
+        assert!(out.halting_payoff == ScoreOut::Unassessed);
+        assert!(out.envelope_retry_payoff == ScoreOut::Unassessed);
+        assert!(out.upstack_refinement_payoff == ScoreOut::Unassessed);
+        assert!(out.proptest_fit == ScoreOut::Unassessed);
+    }
+    // Facts the compiler established still score without any answer.
+    let out = eval_triage_v2(TriageKernelInput {
+        checks: KernelChecks {
+            known_any: false,
+            surviving_opt_any: false,
+            mir_complete: true,
+            opt_elision_complete: true,
+        },
+        loop_obs: ObsLoops::Complete {
+            has_loops: false,
+            is_recursive: false,
+        },
+        payoff_elision: Signal::Absent,
+        payoff_halting: Signal::Absent,
+        ..kernel_input()
+    })
+    .unwrap();
+    assert!(out.check_elision_payoff == ScoreOut::Assessed(0));
+    assert!(out.halting_payoff == ScoreOut::Assessed(0));
+}
+
+#[test]
+fn a_fan_in_lower_bound_confirms_multiple_callers() {
+    for (lower_bound, asked) in [(2, true), (1, false)] {
+        let mut ir = base_ir();
+        ir.fan_in_obs = Obs::Incomplete {
+            reason: IncompleteReason::UncountedCallersPossible { lower_bound },
+        };
+        let bundle = TriageBundleV2 {
+            spec: base_spec(),
+            ir,
+            precond_coverage: BTreeMap::new(),
+            caller_context_present: false,
+            caller_context: None,
+            mut_rec_contract: false,
+            agent_questions: BTreeMap::new(),
+        };
+        let (req, _) = build_rubric_v2_request(&bundle).unwrap();
+        assert_eq!(
+            req.questions.contains_key(Q_PAYOFF_UPSTREAM_INVARIANT),
+            asked,
+            "lower bound {lower_bound}"
+        );
+    }
 }

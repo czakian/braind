@@ -176,7 +176,8 @@ with a fresh rollout).
 bash clients/codex/scripts/smoke.sh
 ```
 
-Runs the static skill and agent checks, verifies `hooks/hooks.json`
+Runs the static checks of the eleven skills (`decide` and `prove-rs` also
+name their server and its tools) and the agent, verifies `hooks/hooks.json`
 carries the Rust `braind hook session-start --harness codex` command,
 smokes the live Rust SessionStart hook against a startup payload, and
 runs `stanzas/test_stanzas.sh`. Full contract coverage for the Rust

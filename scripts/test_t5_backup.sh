@@ -14,7 +14,7 @@ ok() { echo "  ok  $*"; }
 
 # Scratch "installed" tree.
 mkdir -p "$SCRATCH/bin" "$SCRATCH/home" "$SCRATCH/unit" "$SCRATCH/codex" \
-         "$SCRATCH/agy" "$SCRATCH/repo/clients/claude-code" "$SCRATCH/stubbin"
+         "$SCRATCH/agy" "$SCRATCH/pi" "$SCRATCH/userhome" "$SCRATCH/stubbin"
 printf 'FAKE-BINARY-v1\n' >"$SCRATCH/bin/braind"; chmod 755 "$SCRATCH/bin/braind"
 printf '#!/bin/sh\necho helper\n' >"$SCRATCH/bin/helper"; chmod 700 "$SCRATCH/bin/helper"
 printf '[daemon]\nport = 27246\n' >"$SCRATCH/home/config.toml"
@@ -24,8 +24,6 @@ printf '[Unit]\nX=1\n' >"$SCRATCH/unit/braind.service"
 printf '[mcp_servers.brains]\nargs = ["connect"]\n' >"$SCRATCH/codex/config.toml"
 printf '{"mcpServers":{"brains":{"command":"braind","args":["connect"]}}}\n' >"$SCRATCH/agy/mcp_config.json"
 python3 -c 'import json,sys; json.dump({"mcpServers":{"brains":{"type":"http"}},"unrelated":True}, open(sys.argv[1],"w"))' "$SCRATCH/claude.json"
-printf '{"mcpServers":{"brains":{"type":"http","url":"http://127.0.0.1:27246/mcp"}}}\n' \
-  >"$SCRATCH/repo/clients/claude-code/.mcp.json"
 # One member absent at capture (no agy config dir file removal below —
 # the daemon config is present; make the helper of a second set absent
 # via T5_HELPER on the verify-only absent check instead): remove unit.
@@ -42,7 +40,8 @@ export PATH="$SCRATCH/stubbin:$PATH"
 export T5_BIN="$SCRATCH/bin/braind" T5_HELPER="$SCRATCH/bin/helper" \
        BRAIND_HOME="$SCRATCH/home" T5_UNIT="$SCRATCH/unit/braind.service" \
        CODEX_HOME="$SCRATCH/codex" AGY_CONFIG_DIR="$SCRATCH/agy" \
-       T5_CLAUDE_JSON="$SCRATCH/claude.json" BRAIND_REPO="$SCRATCH/repo"
+       T5_CLAUDE_JSON="$SCRATCH/claude.json" PI_CODING_AGENT_DIR="$SCRATCH/pi" \
+       HOME="$SCRATCH/userhome"
 
 BK="$SCRATCH/backup"
 bash "$HERE/t5-backup.sh" capture "$BK" >/dev/null || fail "capture"
@@ -148,7 +147,7 @@ printf 'now I exist\n' >"$SCRATCH/unit/braind.service"
 tree_hash() {
   local f
   for f in bin/braind bin/helper home/config.toml home/BRAIND.md unit/braind.service \
-           codex/config.toml agy/mcp_config.json claude.json repo/clients/claude-code/.mcp.json; do
+           codex/config.toml agy/mcp_config.json claude.json pi/mcp.json; do
     if [ -e "$SCRATCH/$f" ]; then
       printf '%s %s %s\n' "$f" "$(sha256sum <"$SCRATCH/$f" | cut -d' ' -f1)" "$(stat -c %a "$SCRATCH/$f")"
     else
@@ -165,4 +164,63 @@ grep -q "NOT a usable backup set" "$SCRATCH/rst4.err" || fail "restore refusal l
 [ "$BEFORE" = "$(tree_hash)" ] || fail "restore wrote paths before refusing a query-failed set"
 [ ! -s "$CALLS" ] || fail "restore invoked a registration command: $(cat "$CALLS")"
 ok "restore refuses a query-failed set non-zero, writes nothing, invokes no registration CLI"
+# Everything install.sh places beside the binary and unit comes back, and so
+# does Pi's registration.
+rm -f "$SCRATCH/bin/braind"; printf 'FAKE-BINARY-v1\n' >"$SCRATCH/bin/braind"; chmod 755 "$SCRATCH/bin/braind"
+INSTALLED="bin/braind-decide bin/braind-prove-rs bin/braind-artifacts
+  bin/.braind.braind-v1 bin/.braind-auth-headers.braind-v1-helper
+  bin/.braind-decide.braind-v1 bin/.braind-prove-rs.braind-v1 bin/.braind-artifacts.braind-v1
+  unit/braind-artifacts.service pi/mcp.json"
+for f in $INSTALLED; do printf 'v1 %s\n' "$f" >"$SCRATCH/$f"; done
+BK5="$SCRATCH/backup-installed-set"
+bash "$HERE/t5-backup.sh" capture "$BK5" >/dev/null || fail "capture of the installed set"
+for f in $INSTALLED; do printf 'CORRUPT\n' >"$SCRATCH/$f"; done
+T5_RESTORE_OK=1 bash "$HERE/t5-backup.sh" restore "$BK5" >/dev/null || fail "restore of the installed set"
+for f in $INSTALLED; do
+  [ "$(cat "$SCRATCH/$f")" = "v1 $f" ] || fail "$f not captured and restored"
+done
+ok "restore covers Pi config, standalone MCP binaries, their markers and the artifacts unit"
+
+# Every backup copy is checked before the first write.
+BK6="$SCRATCH/backup-one-bad-copy"
+bash "$HERE/t5-backup.sh" capture "$BK6" >/dev/null || fail "capture before damaging a copy"
+printf 'bit rot\n' >>"$BK6/files/agy-mcp_config.json"
+printf 'DRIFTED\n' >"$SCRATCH/bin/braind"
+printf 'DRIFTED\n' >"$SCRATCH/home/config.toml"
+BEFORE="$(tree_hash)"
+T5_RESTORE_OK=1 bash "$HERE/t5-backup.sh" restore "$BK6" >/dev/null 2>"$SCRATCH/rst6.err" \
+  && fail "restore accepted a damaged backup copy"
+grep -q "corrupt" "$SCRATCH/rst6.err" || fail "damaged copy not reported: $(cat "$SCRATCH/rst6.err")"
+[ "$BEFORE" = "$(tree_hash)" ] || fail "restore wrote paths before finding a damaged copy"
+ok "restore verifies every backup copy before writing any path"
+
+# A running binary is replaced, not written into.
+cp "$(command -v bash)" "$SCRATCH/bin/braind"; chmod 755 "$SCRATCH/bin/braind"
+BK7="$SCRATCH/backup-running-binary"
+bash "$HERE/t5-backup.sh" capture "$BK7" >/dev/null || fail "capture of a real binary"
+"$SCRATCH/bin/braind" -c 'while :; do sleep 0.2; done' &
+RUNNING=$!
+for _ in $(seq 50); do
+  [ "$(readlink "/proc/$RUNNING/exe")" = "$SCRATCH/bin/braind" ] && break
+  sleep 0.1
+done
+rc=0
+T5_RESTORE_OK=1 bash "$HERE/t5-backup.sh" restore "$BK7" >/dev/null 2>"$SCRATCH/rst7.err" || rc=$?
+kill "$RUNNING" 2>/dev/null; wait "$RUNNING" 2>/dev/null || true
+[ "$rc" = 0 ] || fail "restore over a running binary: $(cat "$SCRATCH/rst7.err")"
+bash "$HERE/t5-backup.sh" verify "$BK7" >/dev/null || fail "verify after replacing a running binary"
+[ -z "$(find "$SCRATCH" -name '.t5-restore.*')" ] || fail "restore left temporary files behind"
+ok "restore replaces a running binary"
+
+# A symlinked config stays a symlink and its target gets the bytes.
+mv "$SCRATCH/codex/config.toml" "$SCRATCH/userhome/dotfile.toml" 2>/dev/null \
+  || printf 'model = "x"\n' >"$SCRATCH/userhome/dotfile.toml"
+ln -s "$SCRATCH/userhome/dotfile.toml" "$SCRATCH/codex/config.toml"
+BK8="$SCRATCH/backup-symlinked-config"
+bash "$HERE/t5-backup.sh" capture "$BK8" >/dev/null || fail "capture through a symlink"
+printf 'DRIFTED\n' >"$SCRATCH/userhome/dotfile.toml"
+T5_RESTORE_OK=1 bash "$HERE/t5-backup.sh" restore "$BK8" >/dev/null || fail "restore through a symlink"
+[ -L "$SCRATCH/codex/config.toml" ] || fail "restore replaced a symlinked config with a plain file"
+bash "$HERE/t5-backup.sh" verify "$BK8" >/dev/null || fail "verify after restoring through a symlink"
+ok "restore writes through a symlinked config"
 echo "PASS test_t5_backup"

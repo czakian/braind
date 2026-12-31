@@ -10,10 +10,14 @@ changed.
 
 - A revision: `relearn {ref, changes: {body?, title?, topics?, tags?,
   confidence?, evidence?, links?, query?}, reason}`. Newest wins; the
-  chain (`think {ref, view: chain}`) keeps every version. The reason is
-  required — it is what the next reader trusts.
+  chain (`think {ref, view: chain}`) keeps every version with its title,
+  reason and writer, oldest first. The reason is required — it is what
+  the next reader trusts.
 - An outcome report instead: `relearn {ref, outcome: used | misleading |
-  stale}` — it feeds the utility term, not the record. Not both at once.
+  stale, reason?}` — it feeds the utility term, not the record, and keeps
+  the reason with the report. Not both at once.
+- A revision that cannot be embedded is refused and the current version
+  stays searchable: retry it.
 - A revision inherits the current evidence; if the stored evidence no
   longer parses or resolves, pass `changes.evidence` to repair it.
 - `strict: true` refuses a revision that leaves the kind's evidence

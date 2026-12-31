@@ -15,7 +15,7 @@ disable-model-invocation: true
 - **Tools:** the `brains` MCP server's `think` (read it and what cites it)
   and `forget` — nothing else.
 - **Confirm with the user:** every forget, with its reason; `hard: true`
-  (physical removal at compaction) only when the user asks for it.
+  (erases the content, irreversibly) only when the user asks for it.
 - **Never:** forget a record because it is inconvenient, or without
   checking its backlinks.
 

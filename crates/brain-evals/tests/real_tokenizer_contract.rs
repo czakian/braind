@@ -7,15 +7,22 @@
 //! view page, with realistic envelope fields (ULID pointers, real
 //! titles/topics/breadcrumb, full follow views, leads).
 //!
-//! Measured state (2026-12-18, this host): the normative M1 bound
-//! `real <= budget + ENVELOPE_OVERHEAD_TOKENS` does NOT hold at
-//! overhead=140 — serialised envelopes recount above charged cost
-//! per envelope (see `REAL_STRUCTURAL_SLACK_PER_ENVELOPE`). This
-//! test pins that measured drift and fails if it grows; closing
-//! the normative bound requires recalibrating
-//! `ENVELOPE_OVERHEAD_TOKENS` (or an owner spec amendment to
-//! docs/IMPROVEMENT-MILESTONES.md M1 contract) — recorded in
-//! evals/results/M1-EVIDENCE.md, not asserted away here.
+//! **Normative bound** (the M1 contract in
+//! docs/IMPROVEMENT-MILESTONES.md): a budget-respecting page has
+//! `real <= budget + ENVELOPE_OVERHEAD_TOKENS`, one allowance for the
+//! whole page. This test does not assert it, and it does not hold for
+//! every page. Measured 2026-12-18 at a charge of 140, serialised pages
+//! recounted above their charged cost by +181 per envelope (routing),
+//! +217 (navigation: one envelope, page wrapper included) and +100
+//! (CJK+JSON). At the current charge of 224 those figures give residuals
+//! of +97, +133 and +16 per envelope, so a fully spent page of four
+//! routing envelopes exceeds its budget by about 388 tokens. These
+//! figures at 224 are derived by arithmetic, not measured: re-run the
+//! ignored test below and compare its `real` and `charged` lines.
+//!
+//! What the ignored test asserts is a regression guard on the measured
+//! drift (`REAL_STRUCTURAL_SLACK_PER_ENVELOPE`), so that it cannot grow
+//! unnoticed.
 //!
 //! Ignored by default: it needs the pinned `tokenizer.json` in the
 //! local HF cache (`~/.braind/models` or `~/.cache/huggingface`),
@@ -23,9 +30,12 @@
 //! `cargo test -p brain-evals --test real_tokenizer_contract -- --ignored`
 
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use brain_core::{BrainName, Pointer};
-use brain_search::envelope::{Envelope, Follow, Lead, Payload, ThinkResponse};
+use brain_search::envelope::{
+    Envelope, Follow, Lead, Payload, ThinkResponse, ENVELOPE_OVERHEAD_TOKENS,
+};
 use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
 
@@ -199,12 +209,15 @@ fn page(envs: Vec<Envelope>) -> ThinkResponse {
     }
 }
 
-/// Measured per-envelope real-vs-charged drift bound (see module
-/// docs). Pinned from the measurements printed by this test
-/// (2026-12-18: routing +181/env, navigation +217 on its single
-/// envelope including the page wrapper, cjk+json +100/env); a
-/// larger drift fails.
-const REAL_STRUCTURAL_SLACK_PER_ENVELOPE: usize = 185;
+/// Real tokens the structure of one envelope costs beyond its excerpt
+/// and leads: the worst measured class (routing, 140 charged + 181
+/// uncharged) and a margin of 4.
+const REAL_STRUCTURAL_TOKENS_PER_ENVELOPE: usize = 325;
+/// The per-envelope drift allowed above the charged cost: what the charge
+/// leaves of the structure. It is derived from the charge, so a
+/// recalibration cannot loosen the pin.
+const REAL_STRUCTURAL_SLACK_PER_ENVELOPE: usize =
+    REAL_STRUCTURAL_TOKENS_PER_ENVELOPE - ENVELOPE_OVERHEAD_TOKENS;
 const REAL_PAGE_WRAPPER_SLACK: usize = 40;
 
 fn charged(resp: &ThinkResponse) -> usize {
@@ -227,8 +240,7 @@ fn assert_page(
     label: &str,
     legacy_fails: bool,
 ) {
-    // SAFETY (edition 2021 test binary, single test): mode env is
-    // process-global; this is the only test in the binary.
+    // The mode env is process-global: the caller holds `accounting_env`.
     std::env::remove_var("BRAIND_TOKEN_ACCOUNTING");
     let corrected = build();
     let corrected_real = real_count(tok, &serde_json::to_string(&corrected).unwrap());
@@ -270,53 +282,86 @@ fn assert_page(
     }
 }
 
+/// The accounting mode is read from the process environment; the tests
+/// that set or depend on it take turns.
+fn accounting_env() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn fixtures() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures")
+}
+
+fn routing_page() -> ThinkResponse {
+    let routing: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(fixtures().join("routing/corpus.json")).unwrap(),
+    )
+    .unwrap();
+    page(
+        routing["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .take(4)
+            .enumerate()
+            .map(|(i, r)| chunk_env(r["body"].as_str().unwrap().to_string(), i, 1))
+            .collect(),
+    )
+}
+
+fn navigation_page() -> ThinkResponse {
+    let book = std::fs::read_to_string(fixtures().join("navigation/book.md")).unwrap();
+    let prose: String = book.chars().skip(200).take(1200).collect();
+    page(vec![chunk_env(prose, 0, 1)])
+}
+
+/// Adversarial CJK chunk + JSON row + JSON view page.
+fn cjk_json_page() -> ThinkResponse {
+    let cjk = "向量检索系统必须在查询时返回最相关的文档片段，而不是仅仅依赖关键词匹配。".repeat(6);
+    page(vec![chunk_env(cjk, 0, 1), row_env(), view_env()])
+}
+
+/// The envelope charge in force when the drift figures were measured.
+const MEASURED_CHARGE: usize = 140;
+
+/// The recorded real-tokenizer figures, carried to the current charge,
+/// must sit inside the pinned allowance, and the allowance must be tight
+/// enough that every envelope growing by 80 real tokens breaks it.
+#[test]
+fn drift_allowance_follows_the_envelope_charge() {
+    let _env = accounting_env();
+    std::env::remove_var("BRAIND_TOKEN_ACCOUNTING");
+    // (label, page, measured real-minus-charged per envelope, is a worst class)
+    for (label, page, drift, worst) in [
+        ("routing", routing_page(), 181, true),
+        ("navigation", navigation_page(), 217, true),
+        ("cjk+json", cjk_json_page(), 100, false),
+    ] {
+        let envelopes = page.results.len();
+        let real =
+            charged(&page) + (MEASURED_CHARGE + drift - ENVELOPE_OVERHEAD_TOKENS) * envelopes;
+        assert!(
+            real <= bound(&page),
+            "{label}: recorded real {real} exceeds the pinned bound {}",
+            bound(&page)
+        );
+        if worst {
+            assert!(
+                real + 80 * envelopes > bound(&page),
+                "{label}: the pinned bound {} absorbs 80 more tokens per envelope over {real}",
+                bound(&page)
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs pinned bge-m3 tokenizer.json in the local HF cache"]
 fn real_tokenizer_recounts_routing_navigation_and_cjk_json_pages() {
+    let _env = accounting_env();
     let tok = load_tokenizer();
-    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures");
-
-    let routing: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(fixtures.join("routing/corpus.json")).unwrap(),
-    )
-    .unwrap();
-    let bodies: Vec<String> = routing["records"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .take(4)
-        .map(|r| r["body"].as_str().unwrap().to_string())
-        .collect();
-    assert_page(
-        &tok,
-        &|| {
-            page(
-                bodies
-                    .iter()
-                    .enumerate()
-                    .map(|(i, body)| chunk_env(body.clone(), i, 1))
-                    .collect(),
-            )
-        },
-        "routing",
-        true,
-    );
-
-    let book = std::fs::read_to_string(fixtures.join("navigation/book.md")).unwrap();
-    let prose: String = book.chars().skip(200).take(1200).collect();
-    assert_page(
-        &tok,
-        &|| page(vec![chunk_env(prose.clone(), 0, 1)]),
-        "navigation",
-        false,
-    );
-
-    // Adversarial CJK chunk + JSON row + JSON view page.
-    let cjk = "向量检索系统必须在查询时返回最相关的文档片段，而不是仅仅依赖关键词匹配。".repeat(6);
-    assert_page(
-        &tok,
-        &|| page(vec![chunk_env(cjk.clone(), 0, 1), row_env(), view_env()]),
-        "cjk+json",
-        true,
-    );
+    assert_page(&tok, &routing_page, "routing", true);
+    assert_page(&tok, &navigation_page, "navigation", false);
+    assert_page(&tok, &cjk_json_page, "cjk+json", true);
 }

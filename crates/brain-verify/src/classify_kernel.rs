@@ -11,6 +11,10 @@ pub const VETO: &[&str] = &[
     "maximum recursion depth",
     "deep recursion",
     "out of memory",
+    // Kernel resource exhaustion. Its depth limit is covered by "deep recursion".
+    "excessive memory consumption",
+    "(kernel) deterministic timeout",
+    "(kernel) interrupted",
     "unknown module prefix",
     "unknown identifier",
     "lean.unknownidentifier",
@@ -63,7 +67,22 @@ pub const ATOMIC: &[&str] = &[
     "declaration uses `sorry`",
     "`simp` made no progress",
     "No goals to be solved",
-    "(kernel) ",
+];
+
+/// Kernel type-checking errors, matched as message prefixes. Resource
+/// failures, name collisions and free-form kernel exceptions refute no proof,
+/// so an unlisted kernel message earns no credit.
+pub const KERNEL: &[&str] = &[
+    "(kernel) declaration type mismatch",
+    "(kernel) declaration has metavariables",
+    "(kernel) declaration has free variables",
+    "(kernel) function expected",
+    "(kernel) type expected",
+    "(kernel) let-declaration type mismatch",
+    "(kernel) type mismatch at",
+    "(kernel) application type mismatch",
+    "(kernel) invalid projection",
+    "(kernel) type of theorem ",
 ];
 
 pub const ENGINE: &[&str] = &["obligation ", "unapproved axiom", "expected a theorem, got"];

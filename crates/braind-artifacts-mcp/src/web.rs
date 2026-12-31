@@ -314,7 +314,11 @@ pub fn sweep(s: &Store) -> Result<usize> {
 pub async fn run(store: Store) -> Result<()> {
     let listener =
         tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, store.config.port)).await?;
-    sweep(&store)?;
+    // Expired files are also refused on request, so serve while a sweep fails
+    // and let the periodic pass retry.
+    if let Err(e) = sweep(&store) {
+        eprintln!("artifact sweep failed: {e:#}");
+    }
     let store = Arc::new(store);
     let s = store.clone();
     tokio::spawn(async move {

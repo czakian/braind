@@ -132,7 +132,11 @@ async fn publish_descriptor(
             query: Some(stored),
         };
         let chunks = build_chunk_rows(&record, embedded);
+        let unembedded = chunks.iter().any(|c| c.dense.is_none());
         brain_store::publish(&brain.partition, &brain.knowledge, record, chunks).await?;
+        if unembedded {
+            brain.unembedded_dirty.mark();
+        }
         Ok::<_, ToolError>("created")
     };
     match attempt.await {

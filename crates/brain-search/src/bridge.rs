@@ -16,7 +16,7 @@ use std::any::Any;
 use async_trait::async_trait;
 use brain_core::{BrainName, Pointer};
 use brain_store::{QueryResult, SearchSpec};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::bridges::view::{ViewBridge, VIEW_KIND};
 use crate::bridges::{chunk::ChunkBridge, row::RowBridge};
@@ -180,11 +180,12 @@ pub trait Bridge: Send + Sync {
     ) -> Result<Option<Envelope>>;
 
     /// Source-native progressive disclosure of one pointer, under a
-    /// budget. Side-effect-free by contract.
+    /// budget. The pointer's partition is `space.stores[brain_idx]`; the
+    /// others are searched for what cites it. Side-effect-free by contract.
     async fn follow(
         &self,
-        brain: &AttachedBrain<'_>,
-        views: &dyn ViewRunner,
+        space: &Space<'_>,
+        brain_idx: usize,
         pointer: &Pointer,
         view: Option<&str>,
         opts: &FollowOpts,
@@ -213,30 +214,61 @@ pub fn bridge_for(pointer: &Pointer, record_kind: Option<&str>) -> &'static dyn 
     }
 }
 
+/// A hard-forgotten entity answers every follow, whatever the view, with
+/// this marker and nothing else.
+async fn forgotten_marker(brain: &AttachedBrain<'_>, pointer: &Pointer) -> Result<Option<Value>> {
+    let (Pointer::Record { entity, .. } | Pointer::Chunk { entity, .. }) = pointer else {
+        return Ok(None);
+    };
+    let Some(shadow) = brain.partition.resolve(entity)? else {
+        return Ok(None);
+    };
+    if !shadow.tombstoned {
+        return Ok(None);
+    }
+    let tombstone = crate::bridges::chunk::current_record(brain, &shadow).await?;
+    Ok(tombstone.is_forgotten().then(|| {
+        json!({
+            "ref": Pointer::record(brain.brain.clone(), entity).to_string(),
+            "forgotten": true,
+            "tombstoned": true,
+            "kind": tombstone.kind,
+            "reason": tombstone.reason,
+            "rev": tombstone.rev,
+            "created_at": tombstone.created_at,
+        })
+    }))
+}
+
 /// Follow a pointer: dispatch on its source — and, for a record, on its
 /// kind, read from the current version.
 pub async fn follow(
-    brain: &AttachedBrain<'_>,
-    views: &dyn ViewRunner,
+    space: &Space<'_>,
+    brain_idx: usize,
     pointer: &Pointer,
     view: Option<&str>,
     opts: &FollowOpts,
 ) -> Result<Value> {
+    if let Some(marker) = forgotten_marker(&space.stores[brain_idx], pointer).await? {
+        return Ok(marker);
+    }
     // Both record kinds share these reads. The view bridge delegates them
     // to the corpus bridge and translates a descriptor's query for display.
     // No routing lookup (second full records scan) is needed.
     if !matches!(pointer, Pointer::Row { .. })
-        && matches!(view, Some("record" | "evidence" | "chain"))
+        && matches!(view, Some("record" | "evidence" | "chain" | "backlinks"))
     {
-        return VIEW_BRIDGE.follow(brain, views, pointer, view, opts).await;
+        return VIEW_BRIDGE
+            .follow(space, brain_idx, pointer, view, opts)
+            .await;
     }
     let kind = match pointer {
         Pointer::Record { entity, .. } | Pointer::Chunk { entity, .. } => {
-            crate::bridges::chunk::current_kind(brain, entity).await?
+            crate::bridges::chunk::current_kind(&space.stores[brain_idx], entity).await?
         }
         Pointer::Row { .. } => None,
     };
     bridge_for(pointer, kind.as_deref())
-        .follow(brain, views, pointer, view, opts)
+        .follow(space, brain_idx, pointer, view, opts)
         .await
 }

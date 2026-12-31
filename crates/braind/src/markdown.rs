@@ -192,9 +192,15 @@ fn holder_of(err: &str) -> Option<String> {
     Some(err[start..end].to_string())
 }
 
+/// A `record` follow under a budget that holds any record: the comparison
+/// needs the whole body and evidence, not a page of them.
+fn whole_record(r#ref: &str) -> Value {
+    json!({ "ref": r#ref, "view": "record", "budget_tokens": u32::MAX })
+}
+
 /// The current record a `think` record-follow returns, as a
 /// MarkdownRecord; `None` when the ref is tombstoned or missing.
-fn current_from_follow(v: &Value, fallback_ref: &str) -> Option<MarkdownRecord> {
+pub(crate) fn current_from_follow(v: &Value, fallback_ref: &str) -> Option<MarkdownRecord> {
     if v.get("tombstoned").and_then(Value::as_bool) == Some(true) {
         return None;
     }
@@ -249,16 +255,26 @@ fn current_from_follow(v: &Value, fallback_ref: &str) -> Option<MarkdownRecord> 
 /// `updated` while silently keeping the stored values.
 fn check_immutable(rec: &MarkdownRecord, cur: Option<&MarkdownRecord>) -> Result<(), String> {
     let Some(cur) = cur else { return Ok(()) };
-    if rec.kind != cur.kind {
+    check_fixed_fields(&rec.kind, rec.tier.as_deref(), cur)
+}
+
+/// The immutability check on a file's declared values, shared with the
+/// seed importer. A file that names no tier keeps the stored one.
+pub(crate) fn check_fixed_fields(
+    kind: &str,
+    tier: Option<&str>,
+    cur: &MarkdownRecord,
+) -> Result<(), String> {
+    if kind != cur.kind {
         return Err(format!(
-            "kind is immutable on revision (file has {:?}, stored {:?}) — forget and re-learn to change it",
-            rec.kind, cur.kind
+            "kind is immutable on revision (file has {kind:?}, stored {:?}) — forget and re-learn to change it",
+            cur.kind
         ));
     }
-    if rec.tier.is_some() && rec.tier != cur.tier {
+    if tier.is_some() && tier != cur.tier.as_deref() {
         return Err(format!(
-            "tier is immutable on revision (file has {:?}, stored {:?}) — forget and re-learn to change it",
-            rec.tier, cur.tier
+            "tier is immutable on revision (file has {tier:?}, stored {:?}) — forget and re-learn to change it",
+            cur.tier
         ));
     }
     Ok(())
@@ -295,10 +311,7 @@ pub async fn import_markdown(
             .as_deref()
             .is_some_and(|t| t.rsplit_once(':').map(|(b, _)| b) == Some(opts.brain.as_str()));
         let current = match (&rec.source_ref, same_brain) {
-            (Some(target), true) => match caller
-                .call("think", json!({ "ref": target, "view": "record" }))
-                .await
-            {
+            (Some(target), true) => match caller.call("think", whole_record(target)).await {
                 Ok(v) => current_from_follow(&v, target),
                 Err(e)
                     if e.contains("no record ")
@@ -362,7 +375,7 @@ pub async fn import_markdown(
                         // it (hash compare) instead of blindly failing.
                         let holder = holder_of(&e).ok_or_else(|| fail(e.clone()))?;
                         let hv = caller
-                            .call("think", json!({ "ref": holder, "view": "record" }))
+                            .call("think", whole_record(&holder))
                             .await
                             .map_err(fail)?;
                         let cur = current_from_follow(&hv, &holder);

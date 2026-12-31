@@ -13,6 +13,7 @@ use brain_store::{ChunkHit, QueryResult, SearchSpec};
 use serde_json::{json, Value};
 
 use crate::bridge::{Bridge, FollowOpts, Found, Space, ViewRunner, CHUNK_BRIDGE};
+use crate::bridges::budget::DEFAULT_FOLLOW_BUDGET;
 use crate::bridges::chunk::{current_record, entity_of, leads_for, resolve};
 use crate::envelope::{Envelope, Follow, Payload, ViewEchoMode};
 use crate::error::{invalid, Result};
@@ -21,15 +22,12 @@ use crate::think::AttachedBrain;
 /// The record kind this bridge serves.
 pub const VIEW_KIND: &str = "view";
 
-/// Stage-1 pool size per partition: descriptors are few.
-const VIEW_K: usize = 16;
 /// The inline preview at assembly: a glance, not the answer.
 pub const PREVIEW_ROWS: usize = 10;
 pub const PREVIEW_BYTES: usize = 8 * 1024;
 /// A follow of the result reads more, still bounded — `braind:query`
 /// is the full surface.
 const FOLLOW_ROWS: usize = 100;
-const DEFAULT_FOLLOW_BUDGET: usize = 2048;
 /// Per-query wall clock for previews: several views may assemble on one
 /// page, so each gets a fraction of `braind:query`'s budget.
 pub const PREVIEW_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
@@ -38,7 +36,7 @@ const PREVIEW_CELL_CHARS: usize = 240;
 
 pub struct ViewBridge;
 
-pub const VIEWS: &[&str] = &["result", "record", "evidence", "chain"];
+pub const VIEWS: &[&str] = &["result", "record", "evidence", "chain", "backlinks"];
 
 /// A stored query (brain canonical), parsed.
 fn stored_query(raw: Option<&str>, owner: &BrainName) -> std::result::Result<ViewQuery, String> {
@@ -102,7 +100,6 @@ impl Bridge for ViewBridge {
             return Ok(vec![]);
         }
         let spec = SearchSpec {
-            k: VIEW_K,
             window_floor: brain.window_floor.clone(),
             kind: Some(VIEW_KIND.to_string()),
             ..spec.clone()
@@ -237,12 +234,14 @@ impl Bridge for ViewBridge {
 
     async fn follow(
         &self,
-        brain: &AttachedBrain<'_>,
-        views: &dyn ViewRunner,
+        space: &Space<'_>,
+        brain_idx: usize,
         pointer: &Pointer,
         view: Option<&str>,
         opts: &FollowOpts,
     ) -> Result<Value> {
+        let brain = &space.stores[brain_idx];
+        let views = space.views;
         match view.unwrap_or(VIEWS[0]) {
             "result" => {
                 let entity = entity_of(pointer)?;
@@ -302,9 +301,9 @@ impl Bridge for ViewBridge {
             }
             // The descriptor itself: the corpus bridge reads the record;
             // the query is presented with its brain spelled locally.
-            other @ ("record" | "evidence" | "chain") => {
+            other @ ("record" | "evidence" | "chain" | "backlinks") => {
                 let mut out = CHUNK_BRIDGE
-                    .follow(brain, views, pointer, Some(other), opts)
+                    .follow(space, brain_idx, pointer, Some(other), opts)
                     .await?;
                 if let Some(raw) = out
                     .get("query")

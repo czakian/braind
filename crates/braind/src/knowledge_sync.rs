@@ -199,34 +199,70 @@ pub fn brain_out(knowledge_root: &Path, name: &BrainName) -> PathBuf {
     knowledge_root.join("brains").join(name.rel_path())
 }
 
-/// Discover brains under a home by their `state.sqlite` partitions.
-pub fn discover_brains(home: &BraindHome) -> Result<Vec<BrainName>, String> {
-    let root = home.brains_dir();
-    let mut out = Vec::new();
-    fn walk(base: &Path, dir: &Path, out: &mut Vec<BrainName>) -> Result<(), String> {
-        if !dir.exists() {
-            return Ok(());
+/// Every directory below `dir` that holds `marker` and whose path is a
+/// brain name. Brains nest (`a` and `a/b`), so a match is descended into
+/// too, as in the catalog walk; a partition's Lance directories are its
+/// storage and are not entered. Directories no brain name can address are
+/// collected in `unaddressable`, their contents unvisited.
+fn walk_brains(
+    dir: &Path,
+    name: Option<&BrainName>,
+    marker: &str,
+    found: &mut Vec<BrainName>,
+    unaddressable: &mut Vec<String>,
+) -> Result<(), String> {
+    let at = |e: std::io::Error| format!("{}: {e}", dir.display());
+    let entries = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(at(e)),
+    };
+    let mut entries = entries.collect::<std::io::Result<Vec<_>>>().map_err(at)?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let segment = entry.file_name().to_string_lossy().to_string();
+        let storage = [
+            brain_store::partition::LANCE_DIR,
+            crate::reembed::REEMBED_OLD,
+            crate::reembed::REEMBED_NEW,
+        ];
+        if !path.is_dir() || storage.contains(&segment.as_str()) {
+            continue;
         }
-        if dir.join("state.sqlite").exists() {
-            if let Ok(rel) = dir.strip_prefix(base) {
-                let name = rel.to_string_lossy().replace('\\', "/");
-                if let Ok(n) = BrainName::parse(&name) {
-                    out.push(n);
-                }
-            }
-            return Ok(());
+        let child = match name {
+            None => BrainName::parse(&segment),
+            Some(n) => n.join(&segment),
+        };
+        let Ok(child) = child else {
+            unaddressable.push(match name {
+                Some(n) => format!("{n}/{segment}"),
+                None => segment,
+            });
+            continue;
+        };
+        if path.join(marker).is_file() {
+            found.push(child.clone());
         }
-        for e in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
-            let e = e.map_err(|e| e.to_string())?;
-            if e.file_type().map_err(|e| e.to_string())?.is_dir() {
-                walk(base, &e.path(), out)?;
-            }
-        }
-        Ok(())
+        walk_brains(&path, Some(&child), marker, found, unaddressable)?;
     }
-    walk(&root, &root, &mut out)?;
-    out.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-    Ok(out)
+    Ok(())
+}
+
+/// Discover brains under a home by their `state.sqlite` partitions, in
+/// name order, with the directories under `brains/` that no brain name can
+/// address.
+pub fn discover_brains(home: &BraindHome) -> Result<(Vec<BrainName>, Vec<String>), String> {
+    let (mut brains, mut unaddressable) = (Vec::new(), Vec::new());
+    walk_brains(
+        &home.brains_dir(),
+        None,
+        brain_store::partition::STATE_DB,
+        &mut brains,
+        &mut unaddressable,
+    )?;
+    brains.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    Ok((brains, unaddressable))
 }
 
 /// Standalone export (M11 `export_at` precedent): direct partition
@@ -353,8 +389,15 @@ pub async fn export_brain_at(
     );
     let mut md_keep = std::collections::BTreeSet::new();
     for (topic, rs) in &by_topic {
-        let file = format!("{}.md", slug(topic));
-        md_keep.insert(file.clone());
+        // Slugs are lossy (`ops/cache`, `ops-cache`): a topic whose slug
+        // an earlier one holds takes a numbered file of its own.
+        let base = slug(topic);
+        let mut file = format!("{base}.md");
+        let mut n = 1;
+        while !md_keep.insert(file.clone()) {
+            n += 1;
+            file = format!("{base}-{n}.md");
+        }
         index.push_str(&format!("- [{topic}]({file}) — {}\n", rs.len()));
         let mut text = format!("# {topic}\n");
         let mut sorted_rs = rs.clone();
@@ -412,22 +455,47 @@ pub async fn export_brain_at(
     })
 }
 
-pub async fn export_all_at(
-    home: &BraindHome,
-    knowledge_root: &Path,
-) -> Result<Vec<ExportReport>, String> {
+/// A bare export's reports, plus what the run left out.
+#[derive(Debug)]
+pub struct ExportAll {
+    pub reports: Vec<ExportReport>,
+    /// One line per directory or tracked manifest that was not exported
+    /// and should not pass unnoticed.
+    pub warnings: Vec<String>,
+}
+
+pub async fn export_all_at(home: &BraindHome, knowledge_root: &Path) -> Result<ExportAll, String> {
     // Bare export refreshes only brains already tracked in the
     // knowledge checkout; `add <name>` is how a new brain is tracked.
-    let mut out = Vec::new();
-    for name in discover_brains(home)? {
-        if brain_out(knowledge_root, &name)
-            .join("manifest.json")
-            .exists()
-        {
-            out.push(export_brain_at(home, &name, knowledge_root).await?);
+    let (brains, unaddressable) = discover_brains(home)?;
+    let (mut tracked, mut stray) = (Vec::new(), Vec::new());
+    walk_brains(
+        &knowledge_root.join("brains"),
+        None,
+        "manifest.json",
+        &mut tracked,
+        &mut stray,
+    )?;
+    let mut warnings = Vec::new();
+    for (root, dirs) in [(home.root(), unaddressable), (knowledge_root, stray)] {
+        for dir in dirs {
+            warnings.push(format!(
+                "skipping brains/{dir} under {}: not an addressable brain name",
+                root.display()
+            ));
         }
     }
-    Ok(out)
+    for name in tracked.iter().filter(|n| !brains.contains(n)) {
+        warnings.push(format!(
+            "brains/{name} is tracked in {} but this home has no such brain; not refreshed",
+            knowledge_root.display()
+        ));
+    }
+    let mut reports = Vec::new();
+    for name in brains.iter().filter(|n| tracked.contains(n)) {
+        reports.push(export_brain_at(home, name, knowledge_root).await?);
+    }
+    Ok(ExportAll { reports, warnings })
 }
 
 #[cfg(test)]

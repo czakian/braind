@@ -37,9 +37,9 @@ fn replay_repo_verification_manifest_end_to_end() {
     assert_eq!(receipt.verdict, "proved");
     assert_eq!(receipt.claims.len(), 37);
     assert_eq!(receipt.verified_obligations.len(), 37);
-    assert_eq!(receipt.negatives_declared, 18);
-    assert_eq!(receipt.negatives_checked, 18);
-    assert_eq!(receipt.negatives_passed, 18);
+    assert_eq!(receipt.negatives_declared, 25);
+    assert_eq!(receipt.negatives_checked, 25);
+    assert_eq!(receipt.negatives_passed, 25);
 
     for ax in &receipt.axioms_union {
         assert!(

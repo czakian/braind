@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # t5-backup.sh — the T5 restorable set (plan/braind-next item 51, T5a):
-# installed binary, daemon config (pre-[grpc] included), the BRAIND.md
-# philosophy file, the systemd unit, and every harness registration
-# state, captured before any T5 flip and byte-restorable for rollback.
+# the installed binaries and their install markers, daemon config
+# (pre-[grpc] included), the BRAIND.md philosophy file, the systemd units,
+# and every harness registration state, captured before any T5 flip and
+# byte-restorable for rollback. Restore checks every backup copy before it
+# writes, and replaces each file by rename, so a running binary can be
+# rolled back.
 #
 #   scripts/t5-backup.sh capture <dest-dir>
 #   scripts/t5-backup.sh verify  <dest-dir>   # manifest vs current files
@@ -25,14 +28,17 @@
 # Sources (override any of them to rehearse against scratch copies —
 # scripts/test_t5_backup.sh does exactly that):
 #   T5_BIN          installed binary        (default ~/.local/bin/braind)
+#                   -> its directory also holds braind-decide, braind-prove-rs,
+#                      braind-artifacts and the install markers
 #   T5_HELPER       auth-headers helper     (default ~/.local/bin/braind-auth-headers)
 #   BRAIND_HOME     daemon home             (default ~/.braind)
 #                   -> config.toml + BRAIND.md (philosophy, docs/BRAIND.md)
 #   T5_UNIT         systemd user unit       (default ~/.config/systemd/user/braind.service)
+#                   -> braind-artifacts.service beside it
 #   CODEX_HOME      codex home              (default ~/.codex) -> config.toml
 #   AGY_CONFIG_DIR  agy config dir          (default ~/.gemini/config) -> mcp_config.json
+#   PI_CODING_AGENT_DIR  pi agent dir       (default ~/.pi/agent) -> mcp.json
 #   T5_CLAUDE_JSON  claude user config      (default ~/.claude.json) -> mcpServers excerpt (query)
-#   BRAIND_REPO     this checkout           (default: script's ..) -> clients/claude-code/.mcp.json
 #
 # The daemon token ($BRAIND_HOME/token) is deliberately NOT captured:
 # a rollback restores binary/config/registrations around the untouched
@@ -41,7 +47,6 @@
 # by accident; point the source overrides at scratch to rehearse.
 set -euo pipefail
 
-REPO_ROOT="${BRAIND_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 T5_BIN="${T5_BIN:-$HOME/.local/bin/braind}"
 T5_HELPER="${T5_HELPER:-$HOME/.local/bin/braind-auth-headers}"
 BRAIND_HOME_DIR="${BRAIND_HOME:-$HOME/.braind}"
@@ -49,7 +54,15 @@ T5_UNIT="${T5_UNIT:-$HOME/.config/systemd/user/braind.service}"
 CODEX_CFG="${CODEX_HOME:-$HOME/.codex}/config.toml"
 AGY_CFG="${AGY_CONFIG_DIR:-$HOME/.gemini/config}/mcp_config.json"
 T5_CLAUDE_JSON="${T5_CLAUDE_JSON:-$HOME/.claude.json}"
-CLAUDE_PLUGIN_MCP="$REPO_ROOT/clients/claude-code/.mcp.json"
+PI_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+case "$PI_DIR" in
+  '~') PI_DIR="$HOME" ;;
+  '~/'*) PI_DIR="$HOME/${PI_DIR:2}" ;;
+esac
+BIN_DIR="$(dirname "$T5_BIN")"
+BIN_NAME="$(basename "$T5_BIN")"
+RESTORE_TMP=""
+trap '[ -z "$RESTORE_TMP" ] || rm -f "$RESTORE_TMP"' EXIT
 
 die() { echo "t5-backup: $*" >&2; exit 1; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
@@ -64,7 +77,30 @@ file_rows() {
   printf 'systemd-unit\t%s\tunit.service\n' "$T5_UNIT"
   printf 'codex-registration\t%s\tcodex-config.toml\n' "$CODEX_CFG"
   printf 'agy-registration\t%s\tagy-mcp_config.json\n' "$AGY_CFG"
-  printf 'claude-plugin-mcp\t%s\tclaude-plugin-mcp.json\n' "$CLAUDE_PLUGIN_MCP"
+  printf 'pi-registration\t%s\tpi-mcp.json\n' "$PI_DIR/mcp.json"
+  printf 'binary-marker\t%s\tbinary.marker\n' "$BIN_DIR/.$BIN_NAME.braind-v1"
+  printf 'auth-helper-marker\t%s\tauth-helper.marker\n' "$BIN_DIR/.$BIN_NAME-auth-headers.braind-v1-helper"
+  local server
+  for server in braind-decide braind-prove-rs braind-artifacts; do
+    printf '%s-binary\t%s\t%s\n' "$server" "$BIN_DIR/$server" "$server"
+    printf '%s-marker\t%s\t%s.marker\n' "$server" "$BIN_DIR/.$server.braind-v1" "$server"
+  done
+  printf 'artifacts-unit\t%s\tartifacts-unit.service\n' "$(dirname "$T5_UNIT")/braind-artifacts.service"
+}
+
+# Replace <destination> with <copy> through a temporary file in its own
+# directory: a rename succeeds over a running binary and never leaves a
+# half-written file. A symlinked destination keeps its link.
+put_file() { # <copy> <destination> <mode> <sha> <label>
+  local target="$2"
+  [ -L "$target" ] && target="$(readlink -m "$target")"
+  mkdir -p "$(dirname "$target")"
+  RESTORE_TMP="$(mktemp "$(dirname "$target")/.t5-restore.XXXXXX")"
+  cp -p "$1" "$RESTORE_TMP"
+  chmod "$3" "$RESTORE_TMP"
+  [ "$(sha "$RESTORE_TMP")" = "$4" ] || die "restore of $5 did not copy byte-identical; $2 is unchanged"
+  mv -f "$RESTORE_TMP" "$target"
+  RESTORE_TMP=""
 }
 
 capture() {
@@ -167,14 +203,17 @@ restore() {
   failed="$(awk -F'\t' '$1=="query-failed"{printf "%s ", $2}' "$manifest")"
   [ -z "$failed" ] || die "$dest is NOT a usable backup set: the registration query failed at capture ($failed) so no registration snapshot exists; nothing was restored. Fix the harness CLI and capture a fresh set"
   local kind label src name sum m rest
+  # Check the whole set before the first write, for the same reason.
+  while IFS=$'\t' read -r kind label src name sum m rest; do
+    [ "$kind" = file ] || continue
+    [ "$(sha "$dest/files/$name")" = "$sum" ] \
+      || die "backup copy of $label is corrupt or missing (sha mismatch); nothing was restored"
+    [ ! -d "$src" ] || die "$label destination $src is a directory; nothing was restored"
+  done <"$manifest"
   while IFS=$'\t' read -r kind label src name sum m rest; do
     case "$kind" in
       file)
-        [ "$(sha "$dest/files/$name")" = "$sum" ] || die "backup copy of $label is corrupt (sha mismatch) — nothing further restored"
-        mkdir -p "$(dirname "$src")"
-        cp -p "$dest/files/$name" "$src"
-        chmod "$m" "$src"
-        [ "$(sha "$src")" = "$sum" ] || die "restore of $label did not land byte-identical at $src"
+        put_file "$dest/files/$name" "$src" "$m" "$sum" "$label"
         echo "  restored $label -> $src" ;;
       absent-registration)
         echo "  NOT APPLIED $label: no registration existed at capture ($src); the file is left untouched — Claude owns it" ;;
@@ -200,5 +239,5 @@ case "${1:-}" in
   capture|verify|restore)
     [ $# -eq 2 ] || die "usage: t5-backup.sh $1 <dest-dir>"
     "$1" "$2" ;;
-  *) sed -n '2,40p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,47p' "$0" >&2; exit 2 ;;
 esac

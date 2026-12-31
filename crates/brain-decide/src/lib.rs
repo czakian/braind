@@ -96,6 +96,11 @@ pub trait DecisionProvider: Send + Sync + 'static {
     /// Underlying model identifier (e.g. `"gemini-decision-2"`, `"gpt-6-luna"`).
     fn model(&self) -> &str;
 
+    /// URL requests are posted to, or `None` for a provider with no network I/O.
+    fn endpoint(&self) -> Option<&str> {
+        None
+    }
+
     /// Static capability contract for modality and batch gating.
     fn capabilities(&self) -> ProviderCapabilities;
 

@@ -176,12 +176,19 @@ pub struct OpenBrain {
     /// Set when an item projection failed; the next ledger write under
     /// the write lock reconciles `state_index` against the rows.
     pub projection_dirty: ProjectionDirty,
+    /// Set when a write stored a chunk without a dense vector; the next
+    /// write under the write lock re-embeds what is missing.
+    pub unembedded_dirty: ProjectionDirty,
     write: Arc<Mutex<()>>,
 }
 
 impl OpenBrain {
     pub async fn write_lock(&self) -> OwnedMutexGuard<()> {
-        self.write.clone().lock_owned().await
+        let guard = self.write.clone().lock_owned().await;
+        // A publication whose request was dropped still runs to completion;
+        // what it writes must be visible before this writer reads.
+        self.knowledge.settled().await;
+        guard
     }
 }
 
@@ -315,7 +322,7 @@ fn next_activity(prior: Option<DateTime<Utc>>, now: DateTime<Utc>) -> DateTime<U
     prior.map_or(now, |p| p.max(now))
 }
 
-fn session_from_restored(r: &RestoredSession) -> Session {
+pub(crate) fn session_from_restored(r: &RestoredSession) -> Session {
     let mut s = Session {
         last_heartbeat_at: restored_activity(r),
         ..Default::default()
@@ -377,11 +384,41 @@ fn stored_state(id: &str, s: &Session, updated_at: DateTime<Utc>) -> brain_store
     }
 }
 
+/// Append attempts one outbox sweep makes. A sweep runs before a
+/// reply, so its work is bounded; rows past the bound go out in
+/// later sweeps.
+const OUTBOX_SWEEP_ATTEMPTS: usize = 512;
+
+/// Row failures one report spells out; the rest are only counted.
+const OUTBOX_FAILURE_SAMPLES: usize = 5;
+
+/// Why one outbox row was not published.
+#[derive(Debug, thiserror::Error)]
+enum OutboxError {
+    /// The target's rate caps refused the append.
+    #[error("{0}")]
+    RateLimited(StoreError),
+    /// The target brain would not open.
+    #[error("{0}")]
+    TargetUnavailable(StoreError),
+    /// Anything particular to this row.
+    #[error("{0}")]
+    Row(String),
+}
+
+/// Where a sweep that reached its attempt bound stopped: the source
+/// it was reading and the last row it handled there.
+struct OutboxResume {
+    source: BrainName,
+    after: Option<(String, String)>,
+}
+
 /// One publisher sweep's outcome (E3, item 26): what drained, what
 /// is still unpublished across the open brains (with the oldest
-/// row's age — the loud backlog signal), and every per-row failure
-/// by name. A row is never dropped for failing: it stays counted
-/// here until its target exists and accepts the append.
+/// row's age — the loud backlog signal), how many rows failed or
+/// were passed over, and samples of why. A row is never dropped for
+/// failing: it stays counted here until its target exists and
+/// accepts the append.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OutboxDrainReport {
     pub published: usize,
@@ -391,6 +428,14 @@ pub struct OutboxDrainReport {
     pub unpublished: usize,
     pub oldest_unpublished_at: Option<String>,
     pub oldest_unpublished_age_secs: Option<i64>,
+    /// Rows attempted and not published.
+    pub failed: usize,
+    /// Rows passed over without an attempt: their target had already
+    /// refused in this sweep, by rate limit or by not opening.
+    pub skipped: usize,
+    /// The sweep reached its attempt bound with rows still to visit.
+    pub deferred: bool,
+    /// A few of the row failures, and every sweep-level error.
     pub failures: Vec<String>,
 }
 
@@ -413,6 +458,8 @@ pub struct AppState {
     /// stays in the partitions' `bus_acks` rows + `cursor_blob`;
     /// losing this map (restart) only forces redelivery.
     bus_sessions: crate::bus::BusSessionRegistry,
+    /// Set while an outbox sweep has rows left over its bound.
+    outbox_resume: std::sync::Mutex<Option<OutboxResume>>,
     /// N1 group registry (volatile members/assignments; durable
     /// checkpoint/scope/generation in registry `group_state`).
     pub groups: std::sync::Mutex<Option<brain_store::GroupRegistry>>,
@@ -607,6 +654,7 @@ impl AppState {
             open: RwLock::new(HashMap::new()),
             sessions: std::sync::Mutex::new(sessions),
             bus_sessions: crate::bus::BusSessionRegistry::default(),
+            outbox_resume: std::sync::Mutex::new(None),
             groups: std::sync::Mutex::new(None),
             next_stream_generation: std::sync::atomic::AtomicU64::new(0),
             wake_outcomes: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -759,14 +807,23 @@ impl AppState {
             partition,
             knowledge,
             projection_dirty: ProjectionDirty::default(),
+            unembedded_dirty: ProjectionDirty::default(),
             write: Arc::new(Mutex::new(())),
         });
+        // A log restored or truncated while it was closed: lower the
+        // checkpoints ahead of its head before any caller holds the
+        // handle, so nothing appends at the reused seqs first.
+        self.repair_lost_tail_logged(&brain);
         // Hold this brain's writer lock before publishing the handle so
         // projection reconciliation runs outside the global open-map lock
         // while still serializing ahead of writers on this brain.
         let write_guard = brain.write_lock().await;
         open.insert(name.clone(), brain.clone());
         drop(open);
+
+        // Chunks a write could not embed are repaired the same way; like
+        // the reconcile below, it never refuses the open.
+        crate::tools::repair_unembedded(self, &brain).await;
 
         // The ledger's projections are a derived index (§6): reconcile them
         // against the rows by description hash so a crash or embed failure
@@ -806,8 +863,10 @@ impl AppState {
     /// report, never dropped, and never blocks other rows, other
     /// brains, or the state writes that emitted them. No background
     /// task in v1: this runs after every mutating dispatch and
-    /// whenever a brain opens. Coordination (E2 stack): touches no
-    /// cursor/ack state — appends and outbox stamps only.
+    /// whenever a brain opens, making at most
+    /// [`OUTBOX_SWEEP_ATTEMPTS`] append attempts each time.
+    /// Coordination (E2 stack): touches no cursor/ack state —
+    /// appends and outbox stamps only.
     pub async fn publish_outbox_once(&self) -> OutboxDrainReport {
         const DRAIN_LIMIT: usize = 512;
         let mut report = OutboxDrainReport::default();
@@ -815,21 +874,32 @@ impl AppState {
         // join the queue as sources instead of triggering a nested
         // sweep, and each source is paged with a keyset continuation
         // so a full page of failed rows cannot starve the healthy
-        // rows behind it — one sweep attempts every unpublished row
-        // of every visited source exactly once.
-        let mut queue: VecDeque<(BrainName, Arc<OpenBrain>)> = self
-            .open
-            .read()
-            .await
-            .iter()
-            .map(|(n, b)| (n.clone(), b.clone()))
-            .collect();
+        // rows behind it. A target that is rate limited or will not
+        // open refuses every row alike, so it costs one attempt per
+        // sweep. A sweep that reaches its bound leaves a resume point,
+        // so rows that keep failing cannot hold back the rest.
+        let mut sources = self.open_brains().await;
+        sources.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut resume = self
+            .outbox_resume
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(r) = &resume {
+            let at = sources.iter().position(|(n, _)| *n >= r.source);
+            sources.rotate_left(at.unwrap_or(0));
+        }
+        let mut queue: VecDeque<(BrainName, Arc<OpenBrain>)> = sources.into();
         let mut visited: HashSet<BrainName> = HashSet::new();
-        while let Some((source_name, source)) = queue.pop_front() {
+        let mut blocked: HashSet<BrainName> = HashSet::new();
+        let mut attempts = 0;
+        'sources: while let Some((source_name, source)) = queue.pop_front() {
             if !visited.insert(source_name.clone()) {
                 continue;
             }
-            let mut after: Option<(String, String)> = None;
+            let mut after = resume
+                .take_if(|r| r.source == source_name)
+                .and_then(|r| r.after);
             loop {
                 let rows = match source.partition.bus().drain_outbox_after(
                     DRAIN_LIMIT,
@@ -847,10 +917,25 @@ impl AppState {
                     break;
                 }
                 let full_page = rows.len() == DRAIN_LIMIT;
-                after = rows
-                    .last()
-                    .map(|r| (r.created_at.clone(), r.source_event_id.clone()));
                 for row in &rows {
+                    let key = (row.created_at.clone(), row.source_event_id.clone());
+                    let target = self.outbox_target(&row.target_brain);
+                    if target.as_ref().is_ok_and(|t| blocked.contains(t)) {
+                        report.skipped += 1;
+                        after = Some(key);
+                        continue;
+                    }
+                    if attempts == OUTBOX_SWEEP_ATTEMPTS {
+                        *self.outbox_resume.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(OutboxResume {
+                                source: source_name,
+                                after,
+                            });
+                        report.deferred = true;
+                        break 'sources;
+                    }
+                    attempts += 1;
+                    after = Some(key);
                     let (outcome, opened) =
                         self.publish_outbox_row(&source_name, &source, row).await;
                     // A target the attempt OPENED joins the worklist
@@ -871,10 +956,21 @@ impl AppState {
                                 report.published += 1;
                             }
                         }
-                        Err(e) => report.failures.push(format!(
-                            "{source_name}: outbox {} -> {}: {e}",
-                            row.source_event_id, row.target_brain
-                        )),
+                        Err(e) => {
+                            report.failed += 1;
+                            if matches!(
+                                e,
+                                OutboxError::RateLimited(_) | OutboxError::TargetUnavailable(_)
+                            ) {
+                                blocked.extend(target.ok());
+                            }
+                            if report.failures.len() < OUTBOX_FAILURE_SAMPLES {
+                                report.failures.push(format!(
+                                    "{source_name}: outbox {} -> {}: {e}",
+                                    row.source_event_id, row.target_brain
+                                ));
+                            }
+                        }
                     }
                 }
                 if !full_page {
@@ -891,6 +987,7 @@ impl AppState {
             .iter()
             .map(|(n, b)| (n.clone(), b.clone()))
             .collect();
+        let mut consumers = None;
         for (name, brain) in &open_now {
             match brain.partition.bus().outbox_backlog() {
                 Ok((count, oldest)) => {
@@ -911,13 +1008,10 @@ impl AppState {
             // mutating dispatch, and the fresh-open seam in `brain()` —
             // `AppState::open` itself opens no brains, so this is where
             // "sweep at open" can actually run): events past the live
-            // window move to the archive with their identity intact.
+            // window move to the archive with their identity intact,
+            // except those a durable checkpoint still holds (A7).
             // A sweep failure is reported, never fatal to other brains.
-            match brain
-                .partition
-                .bus()
-                .archive_sweep(Utc::now(), &self.config.bus.caps())
-            {
+            match self.sweep_retention(name, brain, &mut consumers) {
                 Ok(moved) => {
                     if moved > 0 {
                         tracing::info!(brain = %name, moved, "archived bus events past the live window");
@@ -936,11 +1030,24 @@ impl AppState {
             tracing::warn!(
                 unpublished = report.unpublished,
                 oldest = ?report.oldest_unpublished_at,
-                failures = report.failures.len(),
+                failed = report.failed,
+                skipped = report.skipped,
+                deferred = report.deferred,
                 "bus outbox backlog remains unpublished"
             );
         }
         report
+    }
+
+    /// Outbox targets are canonical names; the open map is keyed by
+    /// LOCAL names. Localize against the daemon origin (the same
+    /// resolution every verb applies) before BOTH the lookup and the
+    /// same-partition check — a foreign-origin spelling localizes to
+    /// itself and keeps addressing its literal path.
+    fn outbox_target(&self, raw: &str) -> Result<BrainName, String> {
+        BrainName::parse(raw)
+            .map(|n| n.localize(&self.origin))
+            .map_err(|e| e.to_string())
     }
 
     /// Publish one outbox row: append into the target space, then
@@ -957,41 +1064,28 @@ impl AppState {
         source_name: &BrainName,
         source: &OpenBrain,
         row: &brain_store::OutboxRow,
-    ) -> (Result<bool, String>, Option<(BrainName, Arc<OpenBrain>)>) {
-        let payload: serde_json::Value =
-            match serde_json::from_str(&row.payload_json).map_err(|e| format!("payload: {e}")) {
-                Ok(p) => p,
-                Err(e) => return (Err(e), None),
-            };
-        let body = match payload["body"]
-            .as_str()
-            .ok_or_else(|| "payload carries no body".to_string())
-        {
-            Ok(b) => b,
-            Err(e) => return (Err(e), None),
+    ) -> (
+        Result<bool, OutboxError>,
+        Option<(BrainName, Arc<OpenBrain>)>,
+    ) {
+        let payload: serde_json::Value = match serde_json::from_str(&row.payload_json) {
+            Ok(p) => p,
+            Err(e) => return (Err(OutboxError::Row(format!("payload: {e}"))), None),
         };
-        // Outbox targets are canonical names; the open map is keyed
-        // by LOCAL names. Localize against the daemon origin (the
-        // same resolution every verb applies) before BOTH the lookup
-        // and the same-partition check — a foreign-origin spelling
-        // localizes to itself and keeps addressing its literal path.
-        let target_name = match BrainName::parse(&row.target_brain)
-            .map_err(|e| e.to_string())
-            .map(|n| n.localize(&self.origin))
-        {
+        let Some(body) = payload["body"].as_str() else {
+            let e = OutboxError::Row("payload carries no body".to_string());
+            return (Err(e), None);
+        };
+        let target_name = match self.outbox_target(&row.target_brain) {
             Ok(n) => n,
-            Err(e) => return (Err(e), None),
+            Err(e) => return (Err(OutboxError::Row(e)), None),
         };
-        let (target, _) = match self
-            .open_brain(&target_name)
-            .await
-            .map_err(|e| e.to_string())
-        {
+        let (target, _) = match self.open_brain(&target_name).await {
             Ok(t) => t,
-            Err(e) => return (Err(e), None),
+            Err(e) => return (Err(OutboxError::TargetUnavailable(e)), None),
         };
         let opened = Some((target_name.clone(), target.clone()));
-        let delivered = (|| -> Result<bool, String> {
+        let delivered = (|| -> Result<bool, OutboxError> {
             let strings = |v: &serde_json::Value| -> Vec<String> {
                 v.as_array()
                     .map(|a| {
@@ -1006,7 +1100,9 @@ impl AppState {
             // source item/record reference, the request-time actor, the
             // title) as the agreed body footer — the cross-brain
             // replacement for the partition-local item_id below.
-            let body = brain_store::encode_outbox_body(body, &payload["data"]);
+            // Fitted to the cap the append below enforces.
+            let cap = self.config.bus.caps().max_body_bytes;
+            let body = brain_store::encode_outbox_body_within(body, &payload["data"], cap);
             let mut event =
                 brain_store::NewEvent::new(row.source_event_id.clone(), row.class, body);
             event.source_event_id = Some(row.source_event_id.clone());
@@ -1034,21 +1130,24 @@ impl AppState {
             // a re-drain is charged to the CURRENT rate window, so a
             // capacity refusal inside some long-expired burst window
             // can never become permanent. A capacity refusal
-            // (BusRateLimited) is just another Err here — the caller
-            // counts it in the drain report and this row stays
-            // unpublished, so the plan/learn that emitted it remains a
-            // successful state write. State writes win; only new bus
-            // traffic is ever refused.
+            // (BusRateLimited) ends this target's attempts for the
+            // sweep: the caller counts it in the drain report and this
+            // row stays unpublished, so the plan/learn that emitted it
+            // remains a successful state write. State writes win; only
+            // new bus traffic is ever refused.
             let stored = target
                 .partition
                 .bus()
                 .append_with_caps_now(&event, &self.config.bus.caps())
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| match e {
+                    StoreError::BusRateLimited { .. } => OutboxError::RateLimited(e),
+                    other => OutboxError::Row(other.to_string()),
+                })?;
             let marked = source
                 .partition
                 .bus()
                 .mark_published(&row.source_event_id, &stored.event_id)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| OutboxError::Row(e.to_string()))?;
             Ok(marked)
         })();
         (delivered, opened)
@@ -1653,6 +1752,14 @@ impl AppState {
         sessions.get(id).cloned().unwrap_or_default()
     }
 
+    /// Whether `id` names a live session: neither ended nor expired.
+    #[cfg(feature = "grpc")]
+    pub(crate) fn session_is_live(&self, id: &str) -> bool {
+        let mut sessions = self.sessions.lock().unwrap();
+        self.expire_locked(&mut sessions, Utc::now());
+        sessions.contains_key(id)
+    }
+
     /// The session state a checkpoint publish will seed from
     /// (b149 turn-8 F1): the live cached clone when there is
     /// one, otherwise EXACTLY the rebuild seed
@@ -1845,6 +1952,24 @@ impl AppState {
         // role_state already landed in the same transaction as
         // session_state inside persist (commit_session_fenced).
         Ok(sess)
+    }
+
+    /// Repair one session's checkpoint in place (registry and cache),
+    /// compare-and-swap on `expected`, without recording activity.
+    pub(crate) fn rewrite_checkpoint(
+        &self,
+        id: &str,
+        expected: &[u8],
+        blob: &[u8],
+    ) -> Result<bool, StoreError> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let rewritten = self.registry.rewrite_session_cursor(id, expected, blob)?;
+        if let Some(cached) = sessions.get_mut(id) {
+            if cached.cursor_blob.as_deref() == Some(expected) {
+                cached.cursor_blob = Some(blob.to_vec());
+            }
+        }
+        Ok(rewritten)
     }
 
     /// Persist a brain-store [`brain_store::ValidatedAck`]'s cursor:
@@ -2233,10 +2358,12 @@ impl AppState {
             }
             if let Some((session_id, _)) = &snapshot {
                 self.sessions.lock().unwrap().remove(session_id);
+                self.bus_sessions.forget_session(session_id);
             }
-            // An ended agent leaves every group (volatile membership
-            // only; durable group checkpoints are untouched).
-            self.disconnect_member_everywhere(agent_id);
+            // An ended agent releases its group assignments and leaves
+            // every group (volatile state only; durable group
+            // checkpoints are untouched).
+            self.end_group_member(agent_id);
             // 2f7b turn-2 F4: agent end is a recovery boundary
             // too — an incomplete settlement this agent left
             // behind (failed retraction, daemon exit) finishes
@@ -2440,9 +2567,14 @@ impl AppState {
         let ttl =
             chrono::Duration::from_std(Duration::from_secs(self.config.daemon.session_ttl_secs))
                 .unwrap_or(chrono::Duration::MAX);
-        sessions.retain(|_, s| {
-            s.last_heartbeat_at
-                .is_none_or(|t| now.signed_duration_since(t) < ttl)
+        sessions.retain(|id, s| {
+            let live = s
+                .last_heartbeat_at
+                .is_none_or(|t| now.signed_duration_since(t) < ttl);
+            if !live {
+                self.bus_sessions.release_expired(id);
+            }
+            live
         });
     }
 }
@@ -5583,6 +5715,7 @@ mod tests {
         let report = st.publish_outbox_once().await;
         assert_eq!(report.published, 1, "{report:?}");
         assert_eq!(report.unpublished, 512, "{report:?}");
+        assert_eq!((report.failed, report.skipped), (1, 511), "{report:?}");
         assert!(report.oldest_unpublished_at.is_some(), "{report:?}");
         assert!(report.oldest_unpublished_age_secs.is_some(), "{report:?}");
         let space = st.brain(&BrainName::parse("space").unwrap()).await.unwrap();
@@ -5593,6 +5726,158 @@ mod tests {
         assert_eq!(report.published, 0, "{report:?}");
         assert_eq!(report.unpublished, 512, "{report:?}");
         assert_eq!(space.partition.bus().count().unwrap(), 1);
+    }
+
+    /// `open_state` under other `[bus]` caps.
+    fn open_state_capped(
+        home: &std::path::Path,
+        set: impl FnOnce(&mut crate::config::BusConfig),
+    ) -> Arc<AppState> {
+        let embedder = Arc::new(HashEmbedder::new(64));
+        let mut config = Config::default();
+        config.origin.user = Some("tester".into());
+        config.origin.host = Some("testhost".into());
+        set(&mut config.bus);
+        AppState::open(BraindHome::new(home), config, embedder.clone(), embedder).unwrap()
+    }
+
+    /// A `plan/x` source and a `space` target.
+    async fn outbox_pair(st: &AppState) -> (Arc<OpenBrain>, Arc<OpenBrain>) {
+        let plan = BrainName::parse("plan/x").unwrap();
+        let space = BrainName::parse("space").unwrap();
+        st.create_brain(&plan, "x").await.unwrap();
+        st.create_brain(&space, "s").await.unwrap();
+        (
+            st.brain(&plan).await.unwrap(),
+            st.brain(&space).await.unwrap(),
+        )
+    }
+
+    // A rate refusal is the target's state, not the row's: the sweep
+    // attempts no later row for that target.
+    #[tokio::test]
+    async fn a_rate_limited_target_ends_its_attempts_for_the_sweep() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state_capped(home.path(), |bus| bus.burst = 2);
+        let (plan, space) = outbox_pair(&st).await;
+        for i in 1..=6 {
+            seed_outbox_row(&plan, i, "space", "test");
+        }
+
+        let report = st.publish_outbox_once().await;
+        assert_eq!(report.published, 2, "{report:?}");
+        assert_eq!((report.failed, report.skipped), (1, 3), "{report:?}");
+        let report = st.publish_outbox_once().await;
+        assert_eq!(report.published, 0, "{report:?}");
+        assert_eq!(report.unpublished, 4, "{report:?}");
+        assert_eq!((report.failed, report.skipped), (1, 3), "{report:?}");
+        assert_eq!(report.failures.len(), 1, "one refused attempt: {report:?}");
+        assert_eq!(space.partition.bus().count().unwrap(), 2);
+    }
+
+    // One sweep makes a bounded number of attempts, and the next one
+    // carries on where it stopped.
+    #[tokio::test]
+    async fn a_sweep_is_bounded_and_the_next_one_finishes() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state_capped(home.path(), |bus| {
+            bus.burst = 1_000_000;
+            bus.rate_per_min = 1_000_000;
+        });
+        let (plan, _) = outbox_pair(&st).await;
+        for i in 1..=(OUTBOX_SWEEP_ATTEMPTS as u128 + 10) {
+            seed_outbox_row(&plan, i, "space", "test");
+        }
+
+        let report = st.publish_outbox_once().await;
+        assert_eq!(report.published, OUTBOX_SWEEP_ATTEMPTS, "{report:?}");
+        assert_eq!(report.unpublished, 10, "{report:?}");
+        assert!(report.deferred, "{report:?}");
+        let report = st.publish_outbox_once().await;
+        assert_eq!(report.published, 10, "{report:?}");
+        assert_eq!(report.unpublished, 0, "{report:?}");
+        assert!(!report.deferred, "{report:?}");
+    }
+
+    // Rows that can never publish use up one sweep's attempts, not
+    // every sweep's: the row behind them still gets its turn, and the
+    // report stays small however many failed.
+    #[tokio::test]
+    async fn failing_rows_cannot_starve_the_rows_behind_them() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state(home.path());
+        let (plan, space) = outbox_pair(&st).await;
+        for i in 1..=(OUTBOX_SWEEP_ATTEMPTS as u128) {
+            seed_outbox_row(&plan, i, "space", "test");
+        }
+        rusqlite::Connection::open(
+            home.path()
+                .join("brains/plan/x")
+                .join(brain_store::partition::STATE_DB),
+        )
+        .unwrap()
+        .execute("UPDATE bus_outbox SET payload_json = 'torn'", [])
+        .unwrap();
+        seed_outbox_row(&plan, OUTBOX_SWEEP_ATTEMPTS as u128 + 1, "space", "test");
+
+        let first = st.publish_outbox_once().await;
+        assert_eq!(first.failed, OUTBOX_SWEEP_ATTEMPTS, "{first:?}");
+        assert_eq!(first.failures.len(), OUTBOX_FAILURE_SAMPLES, "{first:?}");
+        let second = st.publish_outbox_once().await;
+        assert_eq!(first.published + second.published, 1, "{second:?}");
+        assert_eq!(second.unpublished, 512, "{second:?}");
+        assert_eq!(space.partition.bus().count().unwrap(), 1);
+    }
+
+    // The cap the publisher appends under may be lower than the one a
+    // row was queued under: the footer sheds to fit it, and the
+    // references outlast the descriptive fields.
+    #[tokio::test]
+    async fn a_lowered_body_cap_sheds_footer_data_to_fit() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state_capped(home.path(), |bus| bus.max_body_bytes = 160);
+        let (plan, space) = outbox_pair(&st).await;
+        seed_outbox_row(&plan, 1, "space", &"a".repeat(600));
+
+        let report = st.publish_outbox_once().await;
+        assert_eq!((report.published, report.unpublished), (1, 0), "{report:?}");
+        let body = &space.partition.bus().after(0, 1).unwrap()[0].body;
+        assert!(body.len() <= 160, "{} bytes", body.len());
+        assert!(body.starts_with("seeded row 1"), "{body}");
+        let data = brain_store::parse_outbox_data(body).expect("a footer still fits");
+        assert_eq!(data["item_ref"], "plan/x:items:1");
+    }
+
+    // A queued body that alone exceeds the lowered cap is cut on a
+    // character boundary rather than left undeliverable.
+    #[tokio::test]
+    async fn a_lowered_body_cap_cuts_an_oversized_queued_body() {
+        let home = tempfile::tempdir().unwrap();
+        let st = open_state_capped(home.path(), |bus| bus.max_body_bytes = 64);
+        let (plan, space) = outbox_pair(&st).await;
+        let emit = brain_store::OutboxEmit::new(
+            ulid::Ulid::from(1u128).to_string(),
+            "space",
+            brain_store::EventClass::Completion,
+            "é".repeat(100),
+        );
+        plan.partition
+            .ledger()
+            .add(
+                &brain_store::NewItem {
+                    item_type: "task".into(),
+                    title: "long body".into(),
+                    emit: Some(emit),
+                    ..Default::default()
+                },
+                "test",
+            )
+            .unwrap();
+
+        let report = st.publish_outbox_once().await;
+        assert_eq!((report.published, report.unpublished), (1, 0), "{report:?}");
+        let body = &space.partition.bus().after(0, 1).unwrap()[0].body;
+        assert_eq!(body, &format!("{}...", "é".repeat(30)));
     }
 
     // (E3 review F3) the published cross-brain event itself carries

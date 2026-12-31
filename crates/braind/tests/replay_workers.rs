@@ -308,3 +308,76 @@ replace = "false"
     .unwrap();
     assert_ne!(run(&[], "reused 0/1"), cold);
 }
+
+#[test]
+fn replay_without_controls_prints_no_evidence_refs() {
+    let repo = tempfile::tempdir().unwrap();
+    let path = repo.path();
+    let write = |name: &str, body: &str| fs::write(path.join(name), body).unwrap();
+    write(
+        "prove-rs.toml",
+        &format!("trusted_repo_roots = [{path:?}]\n"),
+    );
+    write("lean-toolchain", "leanprover/lean4:v4.36.0\n");
+    write(
+        "Check.lean",
+        "abbrev p : Prop := 5 < 10\ntheorem t : p := by decide\n",
+    );
+    write("Audit.lean", "import Check\n");
+    write(
+        "index.json",
+        r#"{"lean": "4.36.0", "claims": [{"theorem": "t", "statement": "p", "axioms": [], "directSelectedDependencies": []}]}"#,
+    );
+    write(
+        "verify.toml",
+        r#"schema = "brain-verify/manifest@2"
+name = "evidence"
+copy_sources = ["Check.lean", "Audit.lean"]
+proof_index_helper = true
+[[lean_modules]]
+name = "Check"
+[audit]
+module = "Audit"
+expected_index = "index.json"
+[[obligations]]
+id = "t"
+obligation_kind = "lean_spec"
+expected_prop_module = "Check"
+expected_prop_name = "p"
+submitted_theorem = "t"
+[[negatives]]
+name = "false-bound"
+file = "Check.lean"
+find = "5 < 10"
+replace = "11 < 10"
+expect_substring = "is false"
+"#,
+    );
+    let replay = |args: &[&str]| -> serde_json::Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_braind"))
+            .env("BRAIND_HOME", path)
+            .env("BRAIND_COORD_DIR", path)
+            .current_dir(path)
+            .args(["verify", "replay", "verify.toml", "--no-memoize"])
+            .args(args)
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {log}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let partial = replay(&["--no-negatives"]);
+    assert_eq!(partial["verdict"], "proved");
+    assert_eq!(
+        partial["proof_evidence_refs"],
+        serde_json::json!([]),
+        "{partial}"
+    );
+    let reason = partial["proof_evidence_withheld"].as_str().unwrap();
+    assert!(reason.contains("0 of 1 negative controls"), "{reason}");
+
+    let complete = replay(&[]);
+    assert_eq!(complete["proof_evidence_refs"].as_array().unwrap().len(), 1);
+    assert!(complete.get("proof_evidence_withheld").is_none());
+}

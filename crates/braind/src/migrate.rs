@@ -19,8 +19,8 @@
 //! find them — the standards govern v1 writes, not history.
 //!
 //! The snapshot (`store/records.jsonl`) is cross-checked against a replay
-//! of the journal (the v0 WAL): a brain whose snapshot lags its journal is
-//! refused, never half-imported.
+//! of the journal (the v0 WAL): a brain whose snapshot is missing or lags
+//! its journal is refused, never left behind or half-imported.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -98,8 +98,31 @@ pub fn default_name(v0: &str) -> String {
     }
 }
 
+/// The files a v0 brain owns: a directory holding any of them is a brain.
+/// One that has lost its snapshot still counts, so that it is refused by
+/// name rather than left behind.
+const V0_BRAIN_MARKERS: &[&str] = &[SNAPSHOT, "journal", "brain.toml"];
+const SNAPSHOT: &str = "store/records.jsonl";
+
+fn is_v0_brain(dir: &Path) -> Result<bool, String> {
+    let at = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    match std::fs::metadata(dir) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(at(dir, e)),
+    }
+    for marker in V0_BRAIN_MARKERS {
+        let path = dir.join(marker);
+        if path.try_exists().map_err(|e| at(&path, e))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn read_snapshot(dir: &Path) -> Result<BTreeMap<String, Value>, String> {
-    let path = dir.join("store/records.jsonl");
+    let path = dir.join(SNAPSHOT);
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut out = BTreeMap::new();
     for (i, line) in text.lines().enumerate() {
@@ -122,13 +145,19 @@ fn read_snapshot(dir: &Path) -> Result<BTreeMap<String, Value>, String> {
 /// ones absent. `None` when the brain has no journal.
 fn replay_journal(dir: &Path) -> Result<Option<BTreeMap<String, Value>>, String> {
     let jdir = dir.join("journal");
-    let Ok(entries) = std::fs::read_dir(&jdir) else {
-        return Ok(None);
+    let at = |e: std::io::Error| format!("{}: {e}", jdir.display());
+    let entries = match std::fs::read_dir(&jdir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(at(e)),
     };
-    let mut segments: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
-        .collect();
+    let mut segments = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(at)?.path();
+        if path.extension().is_some_and(|x| x == "jsonl") {
+            segments.push(path);
+        }
+    }
     segments.sort();
     let mut state = BTreeMap::new();
     for seg in segments {
@@ -183,6 +212,16 @@ fn read_brain(dir: &Path, renames: &HashMap<String, String>) -> Result<V0Brain, 
             })
             .collect()
     };
+    let snapshot = dir.join(SNAPSHOT);
+    if !snapshot
+        .try_exists()
+        .map_err(|e| format!("{}: {e}", snapshot.display()))?
+    {
+        return Err(format!(
+            "v0 brain {name:?}: {SNAPSHOT} is missing — restore the snapshot and retry, \
+             or select the other brains with --only"
+        ));
+    }
     let records = parse(read_snapshot(dir)?)?;
     // Compared as records, not as JSON text: the same f32 confidence is
     // spelled differently by different serializers.
@@ -369,20 +408,22 @@ fn rewrite_evidence(
 pub async fn migrate(state: &AppState, opts: &MigrateOptions) -> Result<Vec<BrainReport>, String> {
     let brains_dir = opts.from.join("brains");
     let renames: HashMap<String, String> = opts.renames.iter().cloned().collect();
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&brains_dir)
-        .map_err(|e| format!("{}: {e}", brains_dir.display()))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.join("store/records.jsonl").is_file())
-        .collect();
+    let unlisted = |e: std::io::Error| format!("{}: {e}", brains_dir.display());
+    // A v0 brain's directory is its name: select before probing or reading,
+    // so one unreadable brain never blocks importing the others.
+    let mut dirs = Vec::new();
+    for entry in std::fs::read_dir(&brains_dir).map_err(unlisted)? {
+        let dir = entry.map_err(unlisted)?.path();
+        let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let selected = opts.only.is_empty() || opts.only.iter().any(|o| o == dir_name);
+        if selected && is_v0_brain(&dir)? {
+            dirs.push(dir);
+        }
+    }
     dirs.sort();
-    // A v0 brain's directory is its name: select before reading, so one
-    // unreadable brain never blocks importing the others.
     let mut brains = Vec::new();
     for d in &dirs {
-        let dir_name = d.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        if opts.only.is_empty() || opts.only.iter().any(|o| o == dir_name) {
-            brains.push(read_brain(d, &renames)?);
-        }
+        brains.push(read_brain(d, &renames)?);
     }
     for want in &opts.only {
         if !brains.iter().any(|b| &b.name == want) {

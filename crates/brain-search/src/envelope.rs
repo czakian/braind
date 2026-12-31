@@ -16,10 +16,15 @@ use serde::Serialize;
 /// 18.5 est-tokens/envelope (1721/93) inside the old flat 60, and fixed
 /// JSON keys price at the JSON factor under corrected accounting;
 /// 140 covered the first measured serialised-recount diff; the F5
-/// real-tokenizer contract (2026-12-17) measured real-minus-charged up
-/// to +217/envelope (navigation), +181 (routing), +100 (CJK+JSON), so
-/// the owner decision recorded in docs/IMPROVEMENT-MILESTONES.md (M1)
-/// recalibrates the charge to 224 to cover the worst measured class.
+/// real-tokenizer contract then measured real-minus-charged, above that
+/// 140, up to +217/envelope (navigation), +181 (routing), +100
+/// (CJK+JSON), and the owner decision recorded in
+/// docs/IMPROVEMENT-MILESTONES.md (M1) recalibrated the charge to 224.
+/// The 84 added tokens do not cover all of that drift: see the residuals
+/// and the normative bound in
+/// crates/brain-evals/tests/real_tokenizer_contract.rs.
+/// The default page budget scales with the page size from this charge,
+/// so a page of ordinary chunks still holds every result asked for.
 pub const ENVELOPE_OVERHEAD_TOKENS: usize = 224;
 pub const LEGACY_ENVELOPE_OVERHEAD_TOKENS: usize = 60;
 
@@ -315,8 +320,12 @@ pub struct AbstentionSignal {
 #[derive(Debug, Clone, Serialize)]
 pub struct ThinkResponse {
     pub results: Vec<Envelope>,
+    /// More matched than this page holds: it ended at `n` or the budget,
+    /// or the candidate pool was too small to rank every match.
     pub truncated: bool,
-    /// Rank offset to pass back as `offset` for the next page.
+    /// Rank offset to pass back as `offset` for the next page. Absent on a
+    /// truncated page when the rest lies outside the candidate pool: only a
+    /// narrower query or filter reaches it.
     pub next_offset: Option<usize>,
     /// Per-brain coverage: best blended score per attached brain.
     pub coverage: BTreeMap<BrainName, f32>,

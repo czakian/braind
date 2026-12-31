@@ -410,19 +410,23 @@ async fn openai_compat_handles_logprobs_numeric_rubric_11_levels_overflow_and_ma
                 assert_eq!(body["response_format"]["type"], "json_object");
                 assert_eq!(body["logprobs"], true);
                 assert_eq!(body["max_tokens"], 1024);
+                let content = serde_json::to_string(&json!({
+                    "answers": {
+                        "is_pure": { "probability": 0.90 },
+                        "route": { "probabilities": { "aeneas_lean4": 1e308, "tests_only": 1e308 } },
+                        "roi": { "probabilities": { "0": 0.1, "1": 0.2, "2": 0.7 } },
+                        "rubric11": { "probabilities": p11 }
+                    }
+                }))
+                .unwrap();
+                let tokens: Vec<Value> = content
+                    .chars()
+                    .map(|c| json!({ "token": c.to_string(), "logprob": -0.05 }))
+                    .collect();
                 Json(json!({
                     "choices": [{
-                        "message": {
-                            "content": serde_json::to_string(&json!({
-                                "answers": {
-                                    "is_pure": { "probability": 0.90 },
-                                    "route": { "probabilities": { "aeneas_lean4": 1e308, "tests_only": 1e308 } },
-                                    "roi": { "probabilities": { "0": 0.1, "1": 0.2, "2": 0.7 } },
-                                    "rubric11": { "probabilities": p11 }
-                                }
-                            })).unwrap()
-                        },
-                        "logprobs": { "content": [{ "logprob": -0.05 }, { "logprob": -0.10 }] }
+                        "message": { "content": content },
+                        "logprobs": { "content": tokens }
                     }],
                     "usage": { "prompt_tokens": 210, "completion_tokens": 42 }
                 }))
@@ -438,7 +442,7 @@ async fn openai_compat_handles_logprobs_numeric_rubric_11_levels_overflow_and_ma
         api_key_env: None,
         supports_images: false,
         use_logprobs: true,
-        max_output_tokens: 1024,
+        max_output_tokens: Some(1024),
         timeout: Duration::from_secs(5),
         budget: BudgetLimits::free_tier(),
     })
@@ -446,7 +450,6 @@ async fn openai_compat_handles_logprobs_numeric_rubric_11_levels_overflow_and_ma
     let resp = provider.decide(&req_11).await.unwrap();
     assert_eq!(resp.calibration, CalibrationKind::OpenAiLogprobs);
     // Overflow-safe normalization: [1e308, 1e308] -> [0.5, 0.5]
-    let expected_lp = (-0.075f64).exp();
     match &resp.answers["route"] {
         DecisionAnswer::Choice {
             probabilities,
@@ -455,8 +458,8 @@ async fn openai_compat_handles_logprobs_numeric_rubric_11_levels_overflow_and_ma
         } => {
             assert!((probabilities["aeneas_lean4"] - 0.5).abs() < 1e-6);
             assert!((probabilities["tests_only"] - 0.5).abs() < 1e-6);
-            let want_conf = 0.7 * 0.5 + 0.3 * expected_lp;
-            assert!((*confidence - want_conf).abs() < 1e-6);
+            // The five tokens of `1e308` are more probable than the even split.
+            assert!((*confidence - 0.5).abs() < 1e-6);
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -831,7 +834,8 @@ budget = {{ max_rpm = 1, max_tpm = 40000, max_rpd = 10, max_total_tokens = 40000
 "#
     );
     let cfg: DecideConfig = toml::from_str(&toml_shared).unwrap();
-    let reg = DecisionRegistry::from_config(&cfg, None).unwrap();
+    let coord = tempfile::tempdir().unwrap();
+    let reg = DecisionRegistry::from_config_in(&cfg, None, Some(coord.path())).unwrap();
     reg.get(Some("p1")).unwrap().decide(&sample_request()).await.unwrap();
     assert!(matches!(
         reg.get(Some("p2")).unwrap().decide(&sample_request()).await.unwrap_err(),
@@ -1167,4 +1171,368 @@ async fn gemini_normalizes_rounded_probs_reconciles_malformed_answer_and_redacts
         p_oa.decide(&sample_request()).await.unwrap_err(),
         DecideError::ProviderWire { ref detail, .. } if detail.contains("JSON object")
     ));
+}
+
+fn registry_from_toml(src: &str) -> Result<DecisionRegistry, DecideError> {
+    let cfg: DecideConfig = toml::from_str(src).expect("config parses");
+    DecisionRegistry::from_config(&cfg, None)
+}
+
+#[tokio::test]
+async fn provider_table_without_kind_is_inferred_only_for_reserved_names() {
+    let reg = registry_from_toml(
+        "[providers.openai]\ntimeout_secs = 60\n[providers.gemini]\ntimeout_secs = 60\n[providers.fixture]\n",
+    )
+    .unwrap();
+    assert_eq!(reg.get(Some("openai")).unwrap().model(), "gpt-6-luna");
+    assert_eq!(
+        reg.get(Some("gemini")).unwrap().model(),
+        "gemini-decision-2"
+    );
+    let offline = reg
+        .get(Some("fixture"))
+        .unwrap()
+        .decide(&sample_request())
+        .await
+        .unwrap();
+    assert_eq!(offline.calibration, CalibrationKind::DeterministicFixture);
+
+    let err = registry_from_toml("[providers.local]\nendpoint = \"http://127.0.0.1:8000/v1\"\n")
+        .err()
+        .expect("a custom profile without `kind` must be refused");
+    assert!(
+        matches!(err, DecideError::Config(ref m) if m.contains("\"local\"") && m.contains("kind")),
+        "{err}"
+    );
+}
+
+#[test]
+fn provider_table_rejects_fields_its_kind_does_not_use() {
+    for (table, field) in [
+        (
+            "[providers.openai]\nsupports_images = true",
+            "supports_images",
+        ),
+        (
+            "[providers.gemini]\nprompt_cache_key = \"k\"",
+            "prompt_cache_key",
+        ),
+        (
+            "[providers.gemini]\nmax_output_tokens = 10",
+            "max_output_tokens",
+        ),
+        ("[providers.openai]\nuse_logprobs = true", "use_logprobs"),
+        (
+            "[providers.a]\nkind = \"openai_compat\"\nprompt_cache_key = \"k\"",
+            "prompt_cache_key",
+        ),
+        ("[providers.fixture]\nmodel = \"m\"", "model"),
+        (
+            "[providers.fixture]\nendpoint = \"http://127.0.0.1:1\"",
+            "endpoint",
+        ),
+        ("[providers.fixture]\napi_key_env = \"E\"", "api_key_env"),
+        ("[providers.fixture]\ntimeout_secs = 5", "timeout_secs"),
+        ("[providers.fixture]\nbudget = { max_rpd = 1 }", "budget"),
+    ] {
+        match registry_from_toml(table) {
+            Err(DecideError::Config(message)) => {
+                assert!(message.contains(field), "{table}: {message}")
+            }
+            Err(other) => panic!("{table}: expected a configuration error, got {other}"),
+            Ok(_) => panic!("{table}: accepted a field the provider kind does not use"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn comparison_flags_profiles_that_share_one_model_and_endpoint() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async { Json(compat_reply(&sample_answers_content(), "stop")) }),
+    );
+    let addr = spawn_router(app).await;
+    let reg = registry_from_toml(&format!(
+        r#"
+[providers.a]
+kind = "openai_compat"
+model = "m"
+endpoint = "http://{addr}/v1"
+[providers.b]
+kind = "openai_compat"
+model = "m"
+endpoint = "http://{addr}/v1/"
+[providers.other_model]
+kind = "openai_compat"
+model = "n"
+endpoint = "http://{addr}/v1"
+"#
+    ))
+    .unwrap();
+
+    let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let same = reg
+        .decide_many(&names(&["a", "other_model", "b"]), &sample_request())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&same).unwrap()["summary"]["shared_backends"],
+        json!([["a", "b"]])
+    );
+
+    let distinct = reg
+        .decide_many(&names(&["a", "other_model"]), &sample_request())
+        .await
+        .unwrap();
+    assert!(serde_json::to_value(&distinct).unwrap()["summary"]
+        .get("shared_backends")
+        .is_none());
+}
+
+fn sample_answers_content() -> String {
+    json!({
+        "answers": {
+            "is_pure": { "probability": 0.9 },
+            "route": { "probabilities": { "aeneas_lean4": 0.9, "tests_only": 0.1 } },
+            "roi": { "probabilities": { "0": 0.0, "1": 0.2, "2": 0.8 } }
+        }
+    })
+    .to_string()
+}
+
+fn compat_reply(content: &str, finish_reason: &str) -> Value {
+    json!({
+        "choices": [{ "message": { "content": content }, "finish_reason": finish_reason }],
+        "usage": { "prompt_tokens": 100, "completion_tokens": 20 }
+    })
+}
+
+#[tokio::test]
+async fn openai_compat_accepts_a_base_url_or_the_full_completions_url() {
+    // Only this path is routed; any other request URL gets 404.
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async { Json(compat_reply(&sample_answers_content(), "stop")) }),
+    );
+    let addr = spawn_router(app).await;
+    for path in [
+        "/v1",
+        "/v1/",
+        "/v1/chat/completions",
+        "/v1/chat/completions/",
+    ] {
+        let reg = registry_from_toml(&format!(
+            "[providers.local]\nkind = \"openai_compat\"\nendpoint = \"http://{addr}{path}\"\n"
+        ))
+        .unwrap();
+        reg.get(Some("local"))
+            .unwrap()
+            .decide(&sample_request())
+            .await
+            .unwrap_or_else(|e| panic!("endpoint path {path}: {e}"));
+    }
+}
+
+#[tokio::test]
+async fn openai_compat_confidence_is_capped_by_the_answer_tokens_alone() {
+    // A recorded reply as (token, logprob). `é` arrives split over two tokens
+    // whose text is unusable, so only their bytes spell the reply.
+    let recorded: &[(&str, f64)] = &[
+        (r#"{"answers":{"even":{"probability":"#, -0.03),
+        ("0", -0.01),
+        (".", -0.01),
+        ("5", -0.01),
+        (r#"},"pick":{"probabilities":{""#, -0.03),
+        ("\u{fffd}", -0.03),
+        ("\u{fffd}", -0.03),
+        (r#"":0"#, -0.1),
+        (".", -0.01),
+        ("9", -0.6),
+        (r#","b":0.1}},"sure":{"probability":0.98}}}"#, -0.9),
+    ];
+    let tokens: Vec<Value> = recorded
+        .iter()
+        .enumerate()
+        .map(|(i, &(token, logprob))| match i {
+            5 => json!({ "token": token, "logprob": logprob, "bytes": [0xc3] }),
+            6 => json!({ "token": token, "logprob": logprob, "bytes": [0xa9] }),
+            _ => json!({ "token": token, "logprob": logprob }),
+        })
+        .collect();
+    let content = r#"{"answers":{"even":{"probability":0.5},"pick":{"probabilities":{"é":0.9,"b":0.1}},"sure":{"probability":0.98}}}"#;
+
+    let mut req = sample_request();
+    req.questions = BTreeMap::from([
+        (
+            "even".into(),
+            DecisionQuestion::Boolean {
+                instructions: "Even odds?".into(),
+                true_description: None,
+                false_description: None,
+            },
+        ),
+        (
+            "pick".into(),
+            DecisionQuestion::Choice {
+                instructions: "Pick one.".into(),
+                options: BTreeMap::from([("é".into(), "e".into()), ("b".into(), "b".into())]),
+            },
+        ),
+        (
+            "sure".into(),
+            DecisionQuestion::Boolean {
+                instructions: "Sure?".into(),
+                true_description: None,
+                false_description: None,
+            },
+        ),
+    ]);
+    let decide = |tokens: Vec<Value>| {
+        let mut reply = compat_reply(content, "stop");
+        reply["choices"][0]["logprobs"] = json!({ "content": tokens });
+        let req = req.clone();
+        async move {
+            let app = Router::new().route(
+                "/v1/chat/completions",
+                post(move || {
+                    let reply = reply.clone();
+                    async move { Json(reply) }
+                }),
+            );
+            let addr = spawn_router(app).await;
+            OpenAiCompatProvider::new(OpenAiCompatConfig {
+                base_url: format!("http://{addr}/v1"),
+                use_logprobs: true,
+                ..OpenAiCompatConfig::default()
+            })
+            .unwrap()
+            .decide(&req)
+            .await
+            .unwrap()
+        }
+    };
+    let confidence = |answer: &DecisionAnswer| match answer {
+        DecisionAnswer::Boolean { confidence, .. }
+        | DecisionAnswer::Choice { confidence, .. }
+        | DecisionAnswer::Rubric { confidence, .. } => *confidence,
+    };
+
+    let resp = decide(tokens.clone()).await;
+    assert_eq!(resp.calibration, CalibrationKind::OpenAiLogprobs);
+    // Near-certain digits leave an even call at 0.5.
+    assert_eq!(confidence(&resp.answers["even"]), 0.5);
+    // Hesitation on the winning option's number lowers that question only.
+    let spelled = (-0.1f64 - 0.01 - 0.6).exp();
+    assert!((confidence(&resp.answers["pick"]) - spelled).abs() < 1e-12);
+    let last = (-0.9f64).exp();
+    assert!((confidence(&resp.answers["sure"]) - last).abs() < 1e-12);
+
+    // Tokens that do not spell the reply cannot be attributed to any answer.
+    let unattributed = decide(tokens[1..].to_vec()).await;
+    assert_eq!(
+        unattributed.calibration,
+        CalibrationKind::OpenAiStructuredJson
+    );
+    assert_eq!(confidence(&unattributed.answers["even"]), 0.5);
+    assert_eq!(confidence(&unattributed.answers["sure"]), 0.98);
+}
+
+#[tokio::test]
+async fn openai_compat_reports_a_reply_cut_by_the_output_limit() {
+    for content in [
+        json!(r#"{"answers":{"is_pure":{"probability":0."#),
+        Value::Null,
+    ] {
+        let mut reply = compat_reply("", "length");
+        reply["choices"][0]["message"]["content"] = content.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let reply = reply.clone();
+                async move { Json(reply) }
+            }),
+        );
+        let addr = spawn_router(app).await;
+        let reg = registry_from_toml(&format!(
+            "[providers.local]\nkind = \"openai_compat\"\n\
+             endpoint = \"http://{addr}/v1\"\nmax_output_tokens = 77\n"
+        ))
+        .unwrap();
+        let err = reg
+            .get(Some("local"))
+            .unwrap()
+            .decide(&sample_request())
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            matches!(err, DecideError::ProviderWire { .. })
+                && text.contains("truncated")
+                && text.contains("max_output_tokens = 77"),
+            "{content}: {text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn openai_compat_default_output_limit_grows_with_the_batch() {
+    let questions: BTreeMap<String, DecisionQuestion> = (0..1000)
+        .map(|i| {
+            (
+                format!("q{i:04}"),
+                DecisionQuestion::Boolean {
+                    instructions: "ok?".into(),
+                    true_description: None,
+                    false_description: None,
+                },
+            )
+        })
+        .collect();
+    let answers: serde_json::Map<String, Value> = questions
+        .keys()
+        .map(|qid| (qid.clone(), json!({ "probability": 0.9 })))
+        .collect();
+    let content = json!({ "answers": answers }).to_string();
+    let limits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = limits.clone();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            seen.lock()
+                .unwrap()
+                .push(body["max_tokens"].as_u64().unwrap());
+            let reply = compat_reply(&content, "stop");
+            async move { Json(reply) }
+        }),
+    );
+    let addr = spawn_router(app).await;
+    let table = format!("kind = \"openai_compat\"\nendpoint = \"http://{addr}/v1\"\n");
+    let reg = registry_from_toml(&format!(
+        "[providers.auto]\n{table}[providers.fixed]\n{table}max_output_tokens = 4096\n"
+    ))
+    .unwrap();
+    let mut req = sample_request();
+    req.questions = questions;
+    for name in ["auto", "fixed"] {
+        reg.get(Some(name)).unwrap().decide(&req).await.unwrap();
+    }
+
+    // One question with the most options a choice may have.
+    req.questions = BTreeMap::from([(
+        "pick".into(),
+        DecisionQuestion::Choice {
+            instructions: "Pick one.".into(),
+            options: (0..255)
+                .map(|i| (format!("option_{i}"), "an option".into()))
+                .collect(),
+        },
+    )]);
+    // The canned reply does not answer this question; only the request matters.
+    assert!(reg.get(Some("auto")).unwrap().decide(&req).await.is_err());
+
+    let limits = limits.lock().unwrap();
+    // A boolean answer is about a dozen tokens, and an option entry about eight.
+    assert!(limits[0] >= 1000 * 12, "{limits:?}");
+    assert_eq!(limits[1], 4096);
+    assert!(limits[2] >= 255 * 8, "{limits:?}");
 }

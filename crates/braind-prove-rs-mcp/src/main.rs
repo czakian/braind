@@ -15,10 +15,11 @@ use brain_decide::{
 };
 use brain_verify::{
     check_receipt_freshness_on_disk, discover_kani_harnesses_checked, execute_trusted_repo_tool,
-    resolve_contained_cargo_package, resolve_user_tool, toolchain_status, triage_v2,
-    validate_package_name, validate_rust_symbol, validate_trusted_repo_root, AgentBooleanSpec,
-    LocalReplay, ProofGoalSpec, ProveRsConfig, ReplayOptions, RustIrOptions, RustIrReport,
-    TriageInputV2, VerificationReceipt, MAX_TOOL_OUTPUT_BYTES,
+    receipt_with_proof_evidence, resolve_contained_cargo_package, resolve_user_tool,
+    toolchain_status, triage_v2, validate_package_name, validate_rust_symbol,
+    validate_trusted_repo_root, AgentBooleanSpec, LocalReplay, ProofGoalSpec, ProveRsConfig,
+    ReplayOptions, RustIrOptions, RustIrReport, TriageInputV2, VerificationReceipt,
+    MAX_TOOL_OUTPUT_BYTES,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -26,13 +27,12 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
-const PROOF_SHA_PREFIX_LEN: usize = 12;
 
 const MCP_SERVER_INSTRUCTIONS: &str = "\
 braind-prove-rs is a standalone, daemon-free Rust spec-driven verification MCP server. \
 It extracts compiler artifacts (Charon LLBC, -O0 MIR, -O2 LLVM-IR, Clippy) out-of-band so raw \
 IR stays out of agent context, evaluates atomic positive-polarity VERIFY_RUBRIC_V2 booleans, \
-checks Kani harnesses/vacuity, and replays Lean 4.36/Aeneas proofs + negative-control mutants.\n\n\
+runs Kani harnesses, and replays Lean 4.36/Aeneas proofs + negative-control mutants.\n\n\
 Recommended loop: (1) `status` probes lean/lake/charon/aeneas/kani and shows trusted_repo_roots \
 + coordination settings from `$BRAIND_HOME/prove-rs.toml` and `coord.toml`; \
 (2) `inspect_ir` summarizes a Rust symbol's coverage (`supported_confirmed`/`blocked`/`unknown`), \
@@ -41,12 +41,14 @@ loop/fan-in facts, surviving vs known check sites, and bounded pretty LLBC; \
 `zero_output_tokens == true` decision profiles — advisory only, never a proof; inspect \
 `calibration_notice`, `assessments[qid]`, `worst_contract_status`, and mandatory vs advisory \
 `obligations`; \
-(4) `check_spec` runs bounded `cargo kani` harness/vacuity checks (vacuity checks reachable normal \
-returns under harness assumptions only); \
+(4) `check_spec` runs bounded `cargo kani` harnesses and reports `vacuous` for a harness with no \
+reachable check, `no_harnesses` when there is none to run; \
 (5) use the `lean4` (`lean-beam-mcp`) MCP server directly for interactive tactic stepping; \
 (6) `replay` acquires a host-user replay slot (`<coord_dir>/replay-<slot>.lock`), runs \
 `verify.toml` + mutants in a disposable scratch dir, and returns `receipt.proof_evidence_refs` to cite \
-in `brains.learn`/`brains.relearn` (`evidence: [{type: \"proof\", ref: \"<manifest>#<Theorem>@<sha>\"}]`); \
+in `brains.learn`/`brains.relearn` (`evidence: [{type: \"proof\", ref: \"<manifest>#<Theorem>@<sha>\"}]`). \
+The list is empty, with `receipt.proof_evidence_withheld` giving the reason, unless the verdict is \
+`proved` and every declared negative control ran and passed; \
 (7) Both `replay` and `check` return {profile, receipt}. Read profile.refactor_hint when present \
 and consider splitting costly proof families. Keep imports narrow and check profile.deferred_module_builds \
 for earlier siblings avoided by exact theorem rejections. Pass only receipt to `freshness`.\n\
@@ -245,18 +247,6 @@ fn load_decide_config(home: &Path) -> Result<DecideConfig, String> {
     }
 }
 
-fn proof_evidence_refs(receipt: &VerificationReceipt) -> Result<Vec<String>, String> {
-    let sha_len = receipt.receipt_sha256.len().min(PROOF_SHA_PREFIX_LEN);
-    let sha_prefix = &receipt.receipt_sha256[..sha_len];
-    receipt
-        .claims
-        .iter()
-        .map(|c| {
-            brain_core::standards::format_proof_ref(&receipt.manifest_path, &c.theorem, sha_prefix)
-        })
-        .collect()
-}
-
 fn validate_manifest_arg(manifest: &str, repo_root: &Path) -> Result<(), String> {
     let mp = Path::new(manifest);
     let file_name = mp
@@ -321,12 +311,12 @@ fn tools_list() -> Value {
         },
         {
             "name": "check_spec",
-            "description": "Run bounded `cargo kani` harness/vacuity checks in a trusted repo (refuses untrusted repos pre-exec). Note: Kani vacuity (`#[kani::ensures(|_| false)]`) checks reachable normal returns under harness assumptions only.",
+            "description": "Run bounded `cargo kani` harnesses in a trusted repo (refuses untrusted repos pre-exec). `status` is `passed`, `failed`, `vacuous` (a harness has no reachable check), `no_harnesses`, `unrecognized_output`, `timed_out` or `kani_not_installed`; with `list_only` it is `listed` or `no_harnesses`. An assumption that removes only some paths is not detected.",
             "inputSchema": schema_for::<CheckSpecArgs>(),
         },
         {
             "name": "replay",
-            "description": "Replay manifest@2 and controls in disposable scratch under a shared slot. Returns {profile, receipt}. Review profile.refactor_hint when present. Save the inner proof-receipt@2 and cite receipt.proof_evidence_refs. Refuses untrusted repos pre-exec.",
+            "description": "Replay manifest@2 and controls in disposable scratch under a shared slot. Returns {profile, receipt}. Review profile.refactor_hint when present. Save the inner proof-receipt@2 and cite receipt.proof_evidence_refs, which is empty with receipt.proof_evidence_withheld unless the claims are proved and every control ran and passed. Refuses untrusted repos pre-exec.",
             "inputSchema": schema_for::<ReplayArgs>(),
         },
         {
@@ -482,6 +472,89 @@ async fn handle_triage(
     serde_json::to_value(&receipt).map_err(|e| e.to_string())
 }
 
+/// What a `cargo kani` run established, read from its printed report.
+#[derive(Default)]
+struct KaniReport {
+    /// Harnesses in the run summaries, or `None` when none was printed.
+    harnesses_total: Option<u64>,
+    /// Harnesses that printed a verdict.
+    verdicts: u64,
+    /// Harnesses none of whose checks is reachable under their assumptions.
+    vacuous: Vec<String>,
+}
+
+/// Whether a summary line such as `0 of 2 failed (1 unreachable)` or
+/// `1 of 1 cover properties satisfied` counts a reachable check.
+fn counts_a_reachable_check(summary: &str) -> bool {
+    let words: Vec<&str> = summary.split_whitespace().collect();
+    let total: u64 = words.get(2).and_then(|n| n.parse().ok()).unwrap_or(0);
+    let unreachable: u64 = summary
+        .split_once('(')
+        .filter(|(_, rest)| rest.ends_with("unreachable)"))
+        .and_then(|(_, rest)| rest.split_whitespace().next()?.parse().ok())
+        .unwrap_or(0);
+    total > unreachable
+}
+
+fn read_kani_report(stdout: &str) -> KaniReport {
+    let mut report = KaniReport::default();
+    let mut harness: Option<(&str, bool)> = None;
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("Checking harness ") {
+            harness = Some((rest.trim_end_matches("..."), false));
+        } else if let Some(summary) = line.strip_prefix(" ** ") {
+            if let Some((_, reached)) = &mut harness {
+                *reached |= counts_a_reachable_check(summary);
+            }
+        } else if line.starts_with("VERIFICATION:-") {
+            if let Some((name, reached)) = harness.take() {
+                report.verdicts += 1;
+                if !reached {
+                    report.vacuous.push(name.to_string());
+                }
+            }
+        } else if line.starts_with("No proof harnesses ") {
+            report.harnesses_total.get_or_insert(0);
+        } else if let Some(total) = line
+            .strip_prefix("Complete - ")
+            .and_then(|rest| rest.strip_suffix(" total."))
+            .and_then(|rest| rest.rsplit(' ').next())
+            .and_then(|n| n.parse::<u64>().ok())
+        {
+            *report.harnesses_total.get_or_insert(0) += total;
+        }
+    }
+    report
+}
+
+/// `passed` requires a report that accounts for at least one harness, each
+/// with a reachable check. A report that cannot be read is never `passed`.
+fn kani_status(
+    timed_out: bool,
+    exit_code: i32,
+    truncated: bool,
+    report: &KaniReport,
+) -> &'static str {
+    if timed_out {
+        return "timed_out";
+    }
+    if exit_code != 0 {
+        return "failed";
+    }
+    match report.harnesses_total {
+        Some(total) if !truncated && total == report.verdicts => {
+            if total == 0 {
+                "no_harnesses"
+            } else if report.vacuous.is_empty() {
+                "passed"
+            } else {
+                "vacuous"
+            }
+        }
+        _ => "unrecognized_output",
+    }
+}
+
 async fn handle_check_spec(prove_cfg: &ProveRsConfig, args: Value) -> Result<Value, String> {
     let a: CheckSpecArgs =
         serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
@@ -528,7 +601,7 @@ async fn handle_check_spec(prove_cfg: &ProveRsConfig, args: Value) -> Result<Val
         .map_err(|e| format!("check_spec list task failed: {e}"))?;
         return match list_res {
             Ok(harnesses) => Ok(json!({
-                "status": "passed",
+                "status": if harnesses.is_empty() { "no_harnesses" } else { "listed" },
                 "package": resolved.pkg_name,
                 "harnesses": harnesses,
                 "note": "Discovered via cargo kani list --format pretty using an isolated scratch CARGO_TARGET_DIR.",
@@ -575,20 +648,22 @@ async fn handle_check_spec(prove_cfg: &ProveRsConfig, args: Value) -> Result<Val
     .map_err(|e| format!("check_spec task failed: {e}"))?
     .map_err(|e| e.to_string())?;
 
-    let status = if outcome.timed_out {
-        "timed_out"
-    } else if outcome.exit_code == 0 {
-        "passed"
-    } else {
-        "failed"
-    };
+    let report = read_kani_report(&outcome.stdout);
+    let status = kani_status(
+        outcome.timed_out,
+        outcome.exit_code,
+        outcome.stdout_truncated,
+        &report,
+    );
     Ok(json!({
         "status": status,
+        "harnesses_total": report.harnesses_total,
+        "vacuous_harnesses": report.vacuous,
         "exit_code": outcome.exit_code,
         "timed_out": outcome.timed_out,
         "stdout": outcome.stdout,
         "stderr": outcome.stderr,
-        "note": "Kani #[kani::ensures(|_| false)] checks vacuity only on reachable normal returns under harness assumptions.",
+        "note": "A harness is vacuous when none of its checks is reachable. An assumption that removes only some paths is not detected.",
     }))
 }
 
@@ -636,9 +711,7 @@ async fn handle_replay(
     })
     .await
     .map_err(|e| format!("replay task failed: {e}"))??;
-    let refs = proof_evidence_refs(&receipt)?;
-    let mut out = serde_json::to_value(&receipt).map_err(|e| e.to_string())?;
-    out["proof_evidence_refs"] = json!(refs);
+    let out = receipt_with_proof_evidence(&receipt, brain_core::standards::format_proof_ref)?;
     Ok(json!({"profile": profile, "receipt": out}))
 }
 
@@ -784,4 +857,55 @@ async fn write_json_line(stdout: &mut tokio::io::Stdout, value: &Value) -> std::
     line.push(b'\n');
     stdout.write_all(&line).await?;
     stdout.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{kani_status, read_kani_report};
+
+    const PASSING: &str = "\
+Checking harness proofs::holds...
+SUMMARY:
+ ** 0 of 1 failed
+VERIFICATION:- SUCCESSFUL
+
+Manual Harness Summary:
+Complete - 1 successfully verified harnesses, 0 failures, 1 total.
+";
+
+    #[test]
+    fn a_terse_report_is_judged_by_its_check_counts() {
+        let read = |summary: &str| {
+            let stdout = format!(
+                "Checking harness p::h...\n\nVERIFICATION RESULT:\n{summary}\n\n\
+                 VERIFICATION:- SUCCESSFUL\nComplete - 1 successfully verified harnesses, \
+                 0 failures, 1 total.\n"
+            );
+            kani_status(false, 0, false, &read_kani_report(&stdout))
+        };
+        assert_eq!(read(" ** 0 of 1 failed"), "passed");
+        assert_eq!(read(" ** 0 of 2 failed (1 unreachable)"), "passed");
+        assert_eq!(read(" ** 0 of 1 failed (1 unreachable)"), "vacuous");
+        assert_eq!(read(" ** 0 of 0 failed"), "vacuous");
+        assert_eq!(
+            read(" ** 0 of 0 failed\n\n ** 1 of 1 cover properties satisfied"),
+            "passed"
+        );
+        assert_eq!(
+            read(" ** 0 of 0 failed\n\n ** 0 of 1 cover properties satisfied (1 unreachable)"),
+            "vacuous"
+        );
+    }
+
+    #[test]
+    fn a_report_that_cannot_be_read_is_never_passed() {
+        let read =
+            |stdout: &str, truncated| kani_status(false, 0, truncated, &read_kani_report(stdout));
+        assert_eq!(read(PASSING, false), "passed");
+        assert_eq!(read(PASSING, true), "unrecognized_output");
+        assert_eq!(read("", false), "unrecognized_output");
+        // A summary counting more harnesses than printed a verdict.
+        let short = PASSING.replace("1 total.", "2 total.");
+        assert_eq!(read(&short, false), "unrecognized_output");
+    }
 }

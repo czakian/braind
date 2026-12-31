@@ -19,8 +19,8 @@ signals; you supply judgment about where to look next and what to trust.
    min_confidence }, budget_tokens?, cursor?, include_stale?, focus? }` for each query.
    Results come back as **envelopes** — title, kind, topics, brain attribution, score,
    confidence/staleness flags, an evidence summary, an excerpt, and **leads** — not full
-   documents. That's deliberate (§5.6); don't ask for a bigger `budget_tokens` than you
-   actually need to read. Working inside one brain's scope (a plan executor)? Pass
+   documents. That's deliberate (§5.6). Leave `budget_tokens` unset to get a budget sized
+   to hold `n` results, and set it only to cap a page below that. Working inside one brain's scope (a plan executor)? Pass
    `focus: "<that brain>"` — the response adds a rank-based focus report
    (`leading`/`trailing`/`absent` + margin). It informs your escalation judgment;
    it never blocks the search.
@@ -45,7 +45,14 @@ signals; you supply judgment about where to look next and what to trust.
    to auto-create, not something `/think` does itself.
 
 6. **Respect the budget.** Check `truncated` — if true, page deeper with the returned
-   `cursor` rather than assuming you saw everything above threshold.
+   `next_offset` (passed back as `offset`) rather than assuming you saw everything. With
+   `truncated` and no `next_offset`, the remaining matches lie outside the candidate
+   pool: narrow the query or filter to reach them.
+
+   Following a `ref` is budgeted too: every answer reports `cost`. A cut record body
+   gives `next` (the chunk range that continues it); lists, chains and rows give
+   `next_offset`. `view: "backlinks"` lists what cites a record, and `view: "chain"`
+   says why each revision was made.
 
 7. **Synthesize with citations**, e.g. `[perf:01J9Z…]`, and call out anything you're
    citing despite it being flagged stale or low-confidence — never let a shaky record

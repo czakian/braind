@@ -6,14 +6,28 @@
 //! adapters) because tokenizers differ across upstream services. This prevents
 //! accidental runaway or burst calls, while actual upstream billing ceilings
 //! remain enforced by the provider account's spend cap.
+//!
+//! A guard with any finite cap made by [`BudgetGuard::persistent`], as every
+//! configured profile is, keeps its window and totals in a ledger under the
+//! coordination directory: `budget-<scope digest>.json`, updated while holding
+//! `budget-<scope digest>.lock`. One-shot CLI calls and separate servers
+//! therefore count against the same caps. Each process applies its own
+//! configured limits to that shared usage. The cumulative token total lasts
+//! until the ledger file is deleted. Unbounded guards, and guards made by
+//! [`BudgetGuard::new`], count in process memory only.
 
 use std::collections::VecDeque;
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::budget_kernel::admit_budget;
+use crate::coord::{open_lock_file, resolve_coord_dir};
 use crate::error::{DecideError, Result};
 
 /// Conservative defaults staying strictly inside the Gemini Decision 2 Free Tier
@@ -80,20 +94,20 @@ pub struct BudgetSnapshot {
     pub limits: BudgetLimits,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 struct MinuteEntry {
     id: u64,
-    at: Instant,
+    at_ms: u64,
     tokens: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 struct DayEntry {
     id: u64,
-    at: Instant,
+    at_ms: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 struct WindowState {
     next_id: u64,
     minute_entries: VecDeque<MinuteEntry>,
@@ -101,22 +115,38 @@ struct WindowState {
     total_tokens_used: u64,
 }
 
+impl Default for WindowState {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            minute_entries: VecDeque::new(),
+            day_entries: VecDeque::new(),
+            total_tokens_used: 0,
+        }
+    }
+}
+
 impl WindowState {
-    fn prune(&mut self, now: Instant) {
-        while let Some(front) = self.minute_entries.front() {
-            if now.saturating_duration_since(front.at) >= MINUTE_WINDOW {
-                self.minute_entries.pop_front();
-            } else {
-                break;
-            }
-        }
-        while let Some(front) = self.day_entries.front() {
-            if now.saturating_duration_since(front.at) >= DAY_WINDOW {
-                self.day_entries.pop_front();
-            } else {
-                break;
-            }
-        }
+    // Entries stamped after `now_ms` (a clock set back) stay counted.
+    fn prune(&mut self, now_ms: u64) {
+        let within = |at_ms: u64, window: Duration| {
+            u128::from(now_ms.saturating_sub(at_ms)) < window.as_millis()
+        };
+        self.minute_entries
+            .retain(|e| within(e.at_ms, MINUTE_WINDOW));
+        self.day_entries.retain(|e| within(e.at_ms, DAY_WINDOW));
+    }
+
+    fn push(&mut self, now_ms: u64, tokens: u64) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.minute_entries.push_back(MinuteEntry {
+            id,
+            at_ms: now_ms,
+            tokens,
+        });
+        self.day_entries.push_back(DayEntry { id, at_ms: now_ms });
+        id
     }
 
     fn rpm_used(&self) -> u64 {
@@ -134,6 +164,56 @@ impl WindowState {
     }
 }
 
+/// Where a persisted guard keeps its window.
+#[derive(Debug)]
+struct Ledger {
+    /// `None` resolves the directory as [`resolve_coord_dir`] does.
+    coord_dir: Option<PathBuf>,
+    /// Recorded in the file so a reader can tell which quota it belongs to.
+    scope: String,
+    stem: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LedgerFile {
+    scope: String,
+    window: WindowState,
+}
+
+impl Ledger {
+    fn read(path: &Path) -> Result<WindowState> {
+        let unreadable = |e: &dyn std::fmt::Display| {
+            DecideError::Config(format!(
+                "budget ledger {} is unreadable ({e}); delete it to reset the counters",
+                path.display()
+            ))
+        };
+        match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice::<LedgerFile>(&bytes)
+                .map(|file| file.window)
+                .map_err(|e| unreadable(&e)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(WindowState::default()),
+            Err(e) => Err(unreadable(&e)),
+        }
+    }
+
+    // Replace the ledger atomically so an interrupted write leaves the old one.
+    fn write(path: &Path, file: &LedgerFile) -> std::io::Result<()> {
+        let staged = path.with_extension("json.tmp");
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut out = options.open(&staged)?;
+        out.write_all(&serde_json::to_vec(file)?)?;
+        out.sync_all()?;
+        fs::rename(&staged, path)
+    }
+}
+
 /// Thread-safe true sliding-window rate and token budget guard.
 ///
 /// Profiles sharing an upstream quota scope share one `Arc<BudgetGuard>`.
@@ -142,6 +222,10 @@ impl WindowState {
 #[derive(Debug)]
 pub struct BudgetGuard {
     limits: BudgetLimits,
+    /// Zero of the in-memory clock.
+    epoch: Instant,
+    ledger: Option<Ledger>,
+    /// The window itself, or the last one read from the ledger.
     state: Mutex<WindowState>,
 }
 
@@ -152,16 +236,86 @@ impl Default for BudgetGuard {
 }
 
 impl BudgetGuard {
+    /// A guard counting in this process only.
     pub fn new(limits: BudgetLimits) -> Self {
         Self {
             limits,
-            state: Mutex::new(WindowState {
-                next_id: 1,
-                minute_entries: VecDeque::new(),
-                day_entries: VecDeque::new(),
-                total_tokens_used: 0,
-            }),
+            epoch: Instant::now(),
+            ledger: None,
+            state: Mutex::new(WindowState::default()),
         }
+    }
+
+    /// A guard shared by every process that names the same quota `scope` under
+    /// one coordination directory (`coord_dir`, else as
+    /// [`resolve_coord_dir`] resolves it). The directory is first touched by a
+    /// reservation or snapshot. Unbounded limits keep no ledger.
+    pub fn persistent(limits: BudgetLimits, coord_dir: Option<PathBuf>, scope: &str) -> Self {
+        let digest = format!("{:x}", Sha256::digest(scope.as_bytes()));
+        let ledger = (!limits.is_unbounded()).then(|| Ledger {
+            coord_dir,
+            scope: scope.to_string(),
+            stem: format!("budget-{}", &digest[..32]),
+        });
+        Self {
+            ledger,
+            ..Self::new(limits)
+        }
+    }
+
+    /// Milliseconds at `now` on the clock that stamps window entries: the wall
+    /// clock for a ledger shared between processes, monotonic otherwise.
+    fn stamp(&self, now: Instant) -> u64 {
+        let elapsed = if self.ledger.is_some() {
+            let wall = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            let present = Instant::now();
+            match now.checked_duration_since(present) {
+                Some(ahead) => wall.saturating_add(ahead),
+                None => wall.saturating_sub(present.saturating_duration_since(now)),
+            }
+        } else {
+            now.saturating_duration_since(self.epoch)
+        };
+        u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Run `apply` on the current window, passing the ledger path if there is
+    /// one. A ledger is read and rewritten while its lock is held.
+    fn with_window<T>(
+        &self,
+        apply: impl FnOnce(&mut WindowState, Option<&Path>) -> T,
+    ) -> Result<T> {
+        let mut st = self.state.lock().expect("budget mutex poisoned");
+        let Some(ledger) = &self.ledger else {
+            return Ok(apply(&mut st, None));
+        };
+        let dir = resolve_coord_dir(ledger.coord_dir.as_deref())?;
+        let lock = open_lock_file(&dir.join(format!("{}.lock", ledger.stem)))
+            .map_err(DecideError::Config)?;
+        lock.lock().map_err(|e| {
+            DecideError::Config(format!(
+                "cannot lock budget ledger in {}: {e}",
+                dir.display()
+            ))
+        })?;
+        let path = dir.join(format!("{}.json", ledger.stem));
+        *st = Ledger::read(&path)?;
+        let out = apply(&mut st, Some(&path));
+        let file = LedgerFile {
+            scope: ledger.scope.clone(),
+            window: std::mem::take(&mut *st),
+        };
+        let written = Ledger::write(&path, &file);
+        *st = file.window;
+        written.map_err(|e| {
+            DecideError::Config(format!(
+                "cannot write budget ledger {}: {e}",
+                path.display()
+            ))
+        })?;
+        Ok(out)
     }
 
     pub fn limits(&self) -> BudgetLimits {
@@ -172,16 +326,24 @@ impl BudgetGuard {
         self.snapshot_at(Instant::now())
     }
 
+    /// Usage at `now`. If a ledger cannot be read, the failure is logged and
+    /// the last usage this guard saw is reported.
     pub fn snapshot_at(&self, now: Instant) -> BudgetSnapshot {
-        let mut st = self.state.lock().expect("budget mutex poisoned");
-        st.prune(now);
-        BudgetSnapshot {
-            rpm_used: st.rpm_used(),
-            tpm_used: st.tpm_used(),
-            rpd_used: st.rpd_used(),
-            total_tokens_used: st.total_tokens_used,
-            limits: self.limits,
-        }
+        let now_ms = self.stamp(now);
+        let read = |st: &mut WindowState| {
+            st.prune(now_ms);
+            BudgetSnapshot {
+                rpm_used: st.rpm_used(),
+                tpm_used: st.tpm_used(),
+                rpd_used: st.rpd_used(),
+                total_tokens_used: st.total_tokens_used,
+                limits: self.limits,
+            }
+        };
+        self.with_window(|st, _| read(st)).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            read(&mut self.state.lock().expect("budget mutex poisoned"))
+        })
     }
 
     /// Check and reserve `est_tokens` against all four caps at `Instant::now()`.
@@ -213,19 +375,23 @@ impl BudgetGuard {
 
     fn admit_entry_at(&self, now: Instant, est_tokens: u64) -> Result<(u64, u64)> {
         let req_tokens = est_tokens.max(1);
-        let mut st = self.state.lock().expect("budget mutex poisoned");
-        st.prune(now);
+        let now_ms = self.stamp(now);
+        self.with_window(|st, ledger| self.admit(st, ledger, now_ms, req_tokens))?
+            .map(|id| (id, req_tokens))
+    }
+
+    fn admit(
+        &self,
+        st: &mut WindowState,
+        ledger: Option<&Path>,
+        now_ms: u64,
+        req_tokens: u64,
+    ) -> Result<u64> {
+        st.prune(now_ms);
         if self.limits.is_unbounded() {
-            let id = st.next_id;
-            st.next_id = st.next_id.wrapping_add(1).max(1);
-            st.minute_entries.push_back(MinuteEntry {
-                id,
-                at: now,
-                tokens: req_tokens,
-            });
-            st.day_entries.push_back(DayEntry { id, at: now });
+            let id = st.push(now_ms, req_tokens);
             st.total_tokens_used = st.total_tokens_used.saturating_add(req_tokens);
-            return Ok((id, req_tokens));
+            return Ok(id);
         }
         let rpm_used = st.rpm_used();
         let tpm_used = st.tpm_used();
@@ -242,16 +408,9 @@ impl BudgetGuard {
             req_tokens,
         ) {
             Ok((_rpm, _tpm, _rpd, total)) => {
-                let id = st.next_id;
-                st.next_id = st.next_id.wrapping_add(1).max(1);
-                st.minute_entries.push_back(MinuteEntry {
-                    id,
-                    at: now,
-                    tokens: req_tokens,
-                });
-                st.day_entries.push_back(DayEntry { id, at: now });
+                let id = st.push(now_ms, req_tokens);
                 st.total_tokens_used = total;
-                Ok((id, req_tokens))
+                Ok(id)
             }
             Err(code) => {
                 let reason = match code {
@@ -271,10 +430,15 @@ impl BudgetGuard {
                         "free-tier RPD cap reached ({rpd_used}/{})",
                         self.limits.max_rpd
                     ),
-                    _ => format!(
-                        "cumulative token budget exceeded ({} + {req_tokens} > {})",
-                        st.total_tokens_used, self.limits.max_total_tokens
-                    ),
+                    _ => {
+                        let recorded = ledger
+                            .map(|p| format!("; recorded in {}", p.display()))
+                            .unwrap_or_default();
+                        format!(
+                            "cumulative token budget exceeded ({} + {req_tokens} > {}){recorded}",
+                            st.total_tokens_used, self.limits.max_total_tokens
+                        )
+                    }
                 };
                 Err(DecideError::BudgetExceeded(reason))
             }
@@ -282,37 +446,46 @@ impl BudgetGuard {
     }
 
     fn rollback_entry(&self, entry_id: u64, reserved_tokens: u64) {
-        let mut st = self.state.lock().expect("budget mutex poisoned");
-        let mut removed = false;
-        if let Some(pos) = st.minute_entries.iter().position(|e| e.id == entry_id) {
-            st.minute_entries.remove(pos);
-            removed = true;
-        }
-        if let Some(pos) = st.day_entries.iter().position(|e| e.id == entry_id) {
-            st.day_entries.remove(pos);
-            removed = true;
-        }
-        if removed {
-            st.total_tokens_used = st.total_tokens_used.saturating_sub(reserved_tokens);
+        let rolled_back = self.with_window(|st, _| {
+            let mut removed = false;
+            if let Some(pos) = st.minute_entries.iter().position(|e| e.id == entry_id) {
+                st.minute_entries.remove(pos);
+                removed = true;
+            }
+            if let Some(pos) = st.day_entries.iter().position(|e| e.id == entry_id) {
+                st.day_entries.remove(pos);
+                removed = true;
+            }
+            if removed {
+                st.total_tokens_used = st.total_tokens_used.saturating_sub(reserved_tokens);
+            }
+        });
+        if let Err(e) = rolled_back {
+            eprintln!("unsent reservation stays charged: {e}");
         }
     }
 
     fn reconcile_at(&self, entry_id: u64, reserved_tokens: u64, actual_tokens: u64, now: Instant) {
-        let mut st = self.state.lock().expect("budget mutex poisoned");
-        st.prune(now);
-        // Always adjust cumulative total_tokens_used to reflect provider-reported actuals
-        // (never refund below 0 and never drop excess even if the minute window already expired).
-        if actual_tokens > reserved_tokens {
-            let extra = actual_tokens - reserved_tokens;
-            st.total_tokens_used = st.total_tokens_used.saturating_add(extra);
-        } else if actual_tokens < reserved_tokens {
-            let refund = reserved_tokens - actual_tokens;
-            st.total_tokens_used = st.total_tokens_used.saturating_sub(refund);
-        }
-        // Update the reservation's OWN minute entry if it is still within its 60s window
-        // (leaving unrelated windows untouched).
-        if let Some(entry) = st.minute_entries.iter_mut().find(|e| e.id == entry_id) {
-            entry.tokens = actual_tokens;
+        let now_ms = self.stamp(now);
+        let reconciled = self.with_window(|st, _| {
+            st.prune(now_ms);
+            // Always adjust cumulative total_tokens_used to reflect provider-reported actuals
+            // (never refund below 0 and never drop excess even if the minute window already expired).
+            if actual_tokens > reserved_tokens {
+                let extra = actual_tokens - reserved_tokens;
+                st.total_tokens_used = st.total_tokens_used.saturating_add(extra);
+            } else if actual_tokens < reserved_tokens {
+                let refund = reserved_tokens - actual_tokens;
+                st.total_tokens_used = st.total_tokens_used.saturating_sub(refund);
+            }
+            // Update the reservation's OWN minute entry if it is still within its 60s window
+            // (leaving unrelated windows untouched).
+            if let Some(entry) = st.minute_entries.iter_mut().find(|e| e.id == entry_id) {
+                entry.tokens = actual_tokens;
+            }
+        });
+        if let Err(e) = reconciled {
+            eprintln!("reservation stays charged at its estimate: {e}");
         }
     }
 }

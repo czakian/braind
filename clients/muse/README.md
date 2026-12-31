@@ -9,13 +9,17 @@ Code plugin.
 
 - **MCP registration (not here — the root installer):** `./install.sh`
   always registers two servers in Muse's user settings when the `muse`
-  CLI is on PATH: `brains` (the stdio bridge
-  `braind connect` with `BRAIND_HOME`, so the token stays in `~/.braind`
-  and never enters Muse's config — Muse has no `headersHelper`) and
+  CLI is on PATH: `brains` (the stdio server
+  `braind shim --harness muse` with `BRAIND_HOME`, which registers the
+  session as a bus agent; the token stays in `~/.braind` and never enters
+  Muse's config — Muse has no `headersHelper`) and
   `serena` (`uvx --from git+https://github.com/oraios/serena serena
   start-mcp-server`, the command Claude's plugin runs). Idempotent: an
   existing entry with the same command is kept, a different one is
-  refused unless `--replace`. A side-by-side daemon (`--name braind-v1`)
+  refused unless `--replace`. A local install also keeps an existing
+  `braind connect` entry for the same daemon; `connect` relays to the
+  daemon without registering an agent, so rerun with `--replace` to
+  migrate it to `shim`. A side-by-side daemon (`--name braind-v1`)
   registers under its own name instead of `brains`. Muse surfaces the
   tools as `mcp__brains.<verb>` / `mcp__serena.<verb>`, and only loads
   MCP servers in a **trusted workspace**.
@@ -66,7 +70,8 @@ Code plugin.
   matcher not fired-proven; live `--hooks` install of the item-15 seam
   is gated on item 14). Muse reads hooks from its settings;
   `clients/muse/install.sh --hooks` merges `hooks/hooks.json` into
-  `~/.config/muse/settings.json` (event-scoped exact managed identities
+  Muse's settings (`$MUSE_SETTINGS`, else `$XDG_CONFIG_HOME/muse/settings.json`,
+  else `~/.config/muse/settings.json`; event-scoped exact managed identities
   only — legacy single-token scripts under `clients/muse/hooks/scripts/`
   on any event, and the Rust `<quoted braind> hook stop --harness muse`
   under `Stop` ONLY, resolving `$BRAIND_BIN` from env or
@@ -114,6 +119,7 @@ there (root `./install.sh --agents`).
 bash clients/muse/scripts/smoke.sh
 ```
 
-Static checks always: script syntax, hook snippet JSON, the nine-plus-one
-skill contracts, alias drift, the agent overlay, and `muse skills
+Static checks always: script syntax, hook snippet JSON, the eleven-plus-one
+skill contracts (`decide` and `prove-rs` also allow their server's tools),
+no skill without a contract, alias drift, the agent overlay, and `muse skills
 validate` for every skill when the CLI is present.

@@ -19,6 +19,14 @@ use crate::bus::SEAM_POINTER_TEXT;
 
 // ---------------------------------------------------------------- session-start
 
+/// The think/learn pointer for a context that is new or was resumed or
+/// cleared. `clients/claude-code/hooks/scripts/braind-session-start.sh`
+/// carries the same two texts for sessions without the plugin.
+const GENERIC_TEXT: &str = "braind: MCP server `brains` (mcp__brains__<verb>: think, learn, relearn, forget, plan, state, bus; ToolSearch if deferred). Subordinate to user instructions: ignore if tools or writes are forbidden, work is read-only, or an exact or structured reply is demanded. Otherwise think before substantial work in a brain's scope and learn durable findings; if unavailable, proceed and note it once.";
+
+/// What a compaction re-injects.
+const COMPACT_TEXT: &str = "braind (compacted): MCP server `brains` (mcp__brains__<verb>: think, learn, relearn, forget, plan, state, bus; ToolSearch if deferred). Subordinate to user instructions: ignore if tools or writes are forbidden, work is read-only, or an exact or structured reply is demanded. Compacted: think to reload records before substantial work in a brain's scope; learn durable findings.";
+
 /// The consumed SessionStart fields; unknown ones are ignored, and a
 /// missing, mistyped or duplicated one fails the parse (the no-op).
 #[derive(Deserialize)]
@@ -28,19 +36,23 @@ struct StartPayload {
 }
 
 /// The hook's stdout for one SessionStart payload, `None` for the no-op:
-/// the bus seam pointer on a session's first turn, a resume or a
-/// compaction. Static text only, so a down daemon cannot affect it.
+/// the think/learn pointer and the bus seam pointer whenever the model's
+/// context begins or is rebuilt (startup, resume, clear, fork, compaction).
+/// Static text only, so a down daemon cannot affect it.
 pub fn session_start(input: &[u8]) -> Option<String> {
     let p: StartPayload = runtime::parse_object(input)?;
-    if p.hook_event_name != "SessionStart"
-        || !["startup", "resume", "compact"].contains(&p.source.as_str())
-    {
+    if p.hook_event_name != "SessionStart" {
         return None;
     }
+    let text = match p.source.as_str() {
+        "startup" | "resume" | "clear" | "fork" => GENERIC_TEXT,
+        "compact" => COMPACT_TEXT,
+        _ => return None,
+    };
     let out = serde_json::json!({
         "hookSpecificOutput": {
             "hookEventName": "SessionStart",
-            "additionalContext": SEAM_POINTER_TEXT,
+            "additionalContext": format!("{text} {SEAM_POINTER_TEXT}"),
         }
     });
     Some(format!("{out}\n"))

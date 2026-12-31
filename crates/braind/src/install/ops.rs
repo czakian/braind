@@ -156,10 +156,11 @@ pub fn check_state_journalable(path: &Path, bytes: &[u8]) -> Result<(), String> 
     }
     let refuse = || {
         format!(
-            "legacy state {} records foreign registrations; braind never journals them. \
-             Recover: `clients/codex/install.sh --uninstall-hooks`, then move any remaining {} aside, then re-run.",
-            path.display(),
-            path.display()
+            "legacy state {path} records foreign registrations; braind never journals them. \
+             Recover: restore into hooks.json any hook it lists under `protected` that is missing, \
+             delete the entries that run a command it lists under `installed`, move {path} aside, \
+             then rerun",
+            path = path.display()
         )
     };
     let bad_prot = v
@@ -767,7 +768,7 @@ fn ensure_lock(home: &Path, lock: &mut Option<fs::File>) -> Result<(), String> {
 struct PrePlans {
     s1: Option<Stage1Plan>,
     s2: Option<hooks::Plan>,
-    revert_hooks: Option<PlannedOwned>,
+    revert_hooks: Option<(PlannedOwned, Option<String>)>,
 }
 
 fn print_plan_msgs(s1: Option<&Stage1Plan>, s2: Option<&hooks::Plan>) {
@@ -985,6 +986,7 @@ async fn execute_parts(
 
     let mut fault = Fault::from_env();
     fault.check()?;
+    let mut hooks_stale = false;
     let mut live_manifest = load_manifest(home).unwrap_or_default();
     let (mut stage1_touched, mut manifest_written, mut hooks_changed) = (false, false, false);
     let write_order = row.forward.write_order.clone();
@@ -1018,19 +1020,19 @@ async fn execute_parts(
                 }
                 "hooks.json" => {
                     let target = home.join("hooks.json");
-                    let expect_sha = read(&target)?.map(|b| sha(&b));
-                    let (action, existed) = resolve_hooks_action(
+                    let (action, base) = resolve_hooks_action(
                         home,
                         row,
                         &pd.planned,
                         &managed,
                         &mut pre,
                         orig_for_revert.as_ref(),
-                        expect_sha.is_some(),
                     )?;
-                    if read(&target)?.map(|b| sha(&b)) != expect_sha {
-                        return Err("hooks.json changed concurrently before write; refusing".into());
+                    if let Err(e) = hooks::unchanged_since(&target, base.as_deref()) {
+                        hooks_stale = true;
+                        return Err(e);
                     }
+                    let existed = base.is_some();
                     match action {
                         PlannedOwned::Keep => {}
                         PlannedOwned::Write(t) => {
@@ -1089,6 +1091,12 @@ async fn execute_parts(
         {
             let _ = save_manifest(home, &live_manifest);
         }
+        // A rerun has to plan the hooks again from the new file. A revert does
+        // that from its unfinished row; an install or uninstall records what
+        // it did write and closes, since its planned slot may now be taken.
+        if hooks_stale && row.op != "revert" {
+            settle_without_hooks(home, row, &states, &managed)?;
+        }
         return Err(e);
     }
     for (part, pd) in &mut row.parts {
@@ -1099,6 +1107,31 @@ async fn execute_parts(
     Ok(hooks_changed)
 }
 
+/// Close `row` over the parts written before the refused hooks.json write.
+fn settle_without_hooks(
+    home: &Path,
+    row: &mut OpRow,
+    states: &BTreeMap<String, PartState>,
+    managed: &ManagedSets,
+) -> Result<(), String> {
+    let written: Vec<&String> = row
+        .forward
+        .write_order
+        .iter()
+        .take_while(|p| *p != "hooks.json")
+        .collect();
+    row.parts.retain(|p, _| {
+        written.contains(&p) || states.get(p).copied() == Some(PartState::AtPlanned)
+    });
+    for (part, pd) in &mut row.parts {
+        pd.post = Some(observe_part(home, part, managed)?);
+    }
+    row.status = "done".into();
+    row.abandoned = row.parts.is_empty();
+    row.summary = format!("{} (hooks.json changed; hooks not applied)", row.summary);
+    Ok(())
+}
+
 fn resolve_hooks_action(
     home: &Path,
     row: &mut OpRow,
@@ -1106,19 +1139,18 @@ fn resolve_hooks_action(
     managed: &ManagedSets,
     pre: &mut PrePlans,
     orig: Option<&OpRow>,
-    cur_exists: bool,
-) -> Result<(PlannedOwned, bool), String> {
+) -> Result<(PlannedOwned, Option<String>), String> {
     if let Some(hp) = pre.s2.take() {
-        return Ok((hp.file, hp.existed));
+        return Ok((hp.file, hp.base));
     }
-    if let Some(act) = pre.revert_hooks.take() {
-        return Ok((act, cur_exists));
+    if let Some(planned) = pre.revert_hooks.take() {
+        return Ok(planned);
     }
     let target = home.join("hooks.json");
     if row.op == "revert" {
         let orig = orig.ok_or("cannot re-plan revert hooks.json without original row")?;
         let mset = managed.union(&orig.managed_sets());
-        let act = hooks::plan_revert_hooks(
+        let (act, base) = hooks::plan_revert_hooks(
             home,
             orig.inverse.hooks_file_existed,
             orig.inverse.hooks_whole_file.as_deref(),
@@ -1126,7 +1158,7 @@ fn resolve_hooks_action(
             &mset,
         )?;
         check_slice(&act, &target, managed, want_slice)?;
-        return Ok((act, cur_exists));
+        return Ok((act, base));
     }
     let hp = hooks::plan_events(
         home,
@@ -1141,7 +1173,7 @@ fn resolve_hooks_action(
     row.inverse.hooks_whole_file = matches!(hp.file, PlannedOwned::Remove)
         .then(|| opt_utf8(cur.as_deref()))
         .flatten();
-    Ok((hp.file, hp.existed))
+    Ok((hp.file, hp.base))
 }
 
 fn planned_slice_digest(
@@ -1197,7 +1229,14 @@ pub(super) async fn run_recorded(home: &Path, o: &Opts, args: &[String]) -> Resu
             client.put(&built.row).await?;
             (built.row, built.pre, "")
         };
-    execute_parts(home, Some(&mut client), &mut row, pre, &mut lock).await?;
+    if let Err(e) = execute_parts(home, Some(&mut client), &mut row, pre, &mut lock).await {
+        // Closed by `settle_without_hooks`: journal it so it does not block
+        // the rerun.
+        if row.status == "done" {
+            client.put(&row).await?;
+        }
+        return Err(e);
+    }
     client.put(&row).await?;
     println!("op: {}{suffix}", row.id);
     if o.hooks {
@@ -1351,7 +1390,7 @@ pub(super) async fn run_revert(
             let cur_hooks = read(&home.join("hooks.json"))?;
             inverse.hooks_file_existed = cur_hooks.is_some();
             inverse.hooks_entries = hooks::observe_slice(cur_hooks.as_deref(), &orig_managed)?;
-            let act = hooks::plan_revert_hooks(
+            let (act, base) = hooks::plan_revert_hooks(
                 home,
                 orig.inverse.hooks_file_existed,
                 orig.inverse.hooks_whole_file.as_deref(),
@@ -1365,7 +1404,7 @@ pub(super) async fn run_revert(
                     pd(obs_map["hooks.json"].clone(), planned_d),
                 );
                 forward.write_order.push("hooks.json".into());
-                revert_hooks = Some(act);
+                revert_hooks = Some((act, base));
             }
         }
         if orig.parts.contains_key(hooks::STATE) {

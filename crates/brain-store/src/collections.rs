@@ -62,6 +62,40 @@ impl CollectionSchema {
         self.fields.iter().find(|f| f.name == name)
     }
 
+    /// One filter over a declared field, as [`bind_filter`] renders it.
+    /// The value must have the field's declared type: `json_extract` has
+    /// no column affinity, so SQLite would compare a mistyped value by
+    /// storage class (every number sorts before every text) and answer
+    /// with the wrong rows.
+    fn bind(&self, f: &Filter) -> Result<(String, Box<dyn rusqlite::ToSql>)> {
+        let spec = self
+            .field(&f.field)
+            .ok_or_else(|| StoreError::UnknownVocab {
+                what: "filter field",
+                value: f.field.clone(),
+                expected: "a declared field of the collection",
+            })?;
+        let (expected, typed) = match spec.kind {
+            FieldKind::String | FieldKind::Text => ("a string", f.value.is_string()),
+            FieldKind::Number => ("a number", f.value.is_number()),
+            FieldKind::Boolean => ("a boolean", f.value.is_boolean()),
+        };
+        let textual = matches!(spec.kind, FieldKind::String | FieldKind::Text);
+        if f.op == FilterOp::Contains && !textual {
+            return Err(invalid_doc(format!(
+                "filter on {:?}: the field holds {expected}, and contains applies to strings only",
+                spec.name
+            )));
+        }
+        if !typed {
+            return Err(invalid_doc(format!(
+                "filter on {:?}: expected {expected}, got {}",
+                spec.name, f.value
+            )));
+        }
+        bind_filter(&format!("json_extract(body, '$.{}')", spec.name), f)
+    }
+
     fn validate_shape(&self) -> Result<()> {
         if self.fields.is_empty() {
             return Err(invalid_schema("a collection needs at least one field"));
@@ -352,15 +386,7 @@ impl Partition {
                 .to_string();
             args.push(Box::new(q.collection.clone()));
             for f in &q.filters {
-                let spec = schema
-                    .field(&f.field)
-                    .ok_or_else(|| StoreError::UnknownVocab {
-                        what: "filter field",
-                        value: f.field.clone(),
-                        expected: "a declared field of the collection",
-                    })?;
-                let (clause, value) =
-                    bind_filter(&format!("json_extract(body, '$.{}')", spec.name), f)?;
+                let (clause, value) = schema.bind(f)?;
                 sql.push_str(&clause);
                 args.push(value);
             }
@@ -613,15 +639,7 @@ impl Collections<'_> {
         let mut sql = format!("SELECT {DOC_COLS} FROM documents WHERE collection = ?");
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(collection.to_string())];
         for f in filters {
-            let spec = schema
-                .field(&f.field)
-                .ok_or_else(|| StoreError::UnknownVocab {
-                    what: "filter field",
-                    value: f.field.clone(),
-                    expected: "a declared field of the collection",
-                })?;
-            let (clause, value) =
-                bind_filter(&format!("json_extract(body, '$.{}')", spec.name), f)?;
+            let (clause, value) = schema.bind(f)?;
             sql.push_str(&clause);
             args.push(value);
         }
@@ -875,6 +893,68 @@ mod tests {
 
         assert!(c.delete("decisions", "adr-2").unwrap());
         assert!(!c.delete("decisions", "adr-2").unwrap());
+    }
+
+    #[test]
+    fn mistyped_filter_values_refuse_on_list_and_row_selection() {
+        let (_d, p) = partition();
+        let c = p.collections();
+        c.declare("decisions", &decisions(), "").unwrap();
+        c.put(
+            "decisions",
+            "one",
+            json!({ "title": "5", "rationale": "because", "priority": 5, "final": true }),
+        )
+        .unwrap();
+        let f = |field: &str, op: FilterOp, value: Value| Filter {
+            field: field.into(),
+            op,
+            value,
+        };
+        // (field, op, mistyped value, expected type named by the refusal)
+        let cases = [
+            ("priority", FilterOp::Gte, json!("3"), "a number"),
+            ("priority", FilterOp::Lt, json!("3"), "a number"),
+            ("priority", FilterOp::Eq, json!(true), "a number"),
+            ("priority", FilterOp::Contains, json!("5"), "a number"),
+            ("final", FilterOp::Eq, json!("true"), "a boolean"),
+            ("final", FilterOp::Ne, json!(1), "a boolean"),
+            ("title", FilterOp::Eq, json!(5), "a string"),
+            ("title", FilterOp::Gt, json!(false), "a string"),
+            ("rationale", FilterOp::Eq, json!(1), "a string"),
+        ];
+        for (field, op, value, expected) in cases {
+            let filter = f(field, op, value);
+            let listed = c.list("decisions", std::slice::from_ref(&filter), 10);
+            let selected = p.select_rows(
+                &RowQuery {
+                    collection: "decisions".into(),
+                    filters: vec![filter.clone()],
+                    ready: false,
+                },
+                Some(10),
+            );
+            for err in [listed.map(drop), selected.map(drop)] {
+                let Err(StoreError::InvalidDocument(msg)) = err else {
+                    panic!("{filter:?} must refuse, got {err:?}");
+                };
+                assert!(msg.contains(&format!("{field:?}")), "{msg}");
+                assert!(msg.contains(expected), "{msg}");
+            }
+        }
+        // Correctly typed values answer.
+        for filter in [
+            f("priority", FilterOp::Gte, json!(3)),
+            f("priority", FilterOp::Lt, json!(5.5)),
+            f("final", FilterOp::Eq, json!(true)),
+            f("title", FilterOp::Eq, json!("5")),
+            f("rationale", FilterOp::Contains, json!("caus")),
+        ] {
+            let listed = c
+                .list("decisions", std::slice::from_ref(&filter), 10)
+                .unwrap();
+            assert_eq!(listed.len(), 1, "{filter:?}");
+        }
     }
 
     #[test]

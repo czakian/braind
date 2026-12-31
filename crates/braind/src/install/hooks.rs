@@ -212,11 +212,15 @@ fn load_state(home: &Path) -> Result<State, String> {
         {
             c if c.is_empty() && v["settled"] == true => (c, Vec::new()),
             c if c.is_empty() => return Err(bad("empty installed list but not settled")),
-            _ if v["settled"] != true => {
-                return Err(bad(
-                    "an unsettled legacy record is an interrupted shell install; \
-                     finish or undo it with clients/codex/install.sh first",
-                ))
+            c if v["settled"] != true => {
+                let commands = c.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>();
+                return Err(format!(
+                    "{path} records an interrupted shell install. Recover: delete the hooks.json \
+                     entries that run {}, restore any hook the record lists under `protected` that \
+                     hooks.json lacks, move {path} aside, then rerun",
+                    commands.join(", "),
+                    path = path.display()
+                ));
             }
             c => (c, Vec::new()),
         },
@@ -391,6 +395,8 @@ pub struct Plan {
     pub(super) target: PathBuf,
     pub(super) state_path: PathBuf,
     pub(super) existed: bool,
+    /// sha256 of the hooks.json bytes `file` was computed from; `None` = absent.
+    pub(super) base: Option<String>,
     pub(super) file: PlannedOwned,
     state_write: Option<String>,
     state_remove: bool,
@@ -405,11 +411,12 @@ pub enum Planned<'a> {
 }
 
 impl Plan {
-    fn new(home: &Path, existed: bool) -> Self {
+    fn new(home: &Path, base: Option<String>) -> Self {
         Plan {
             target: home.join("hooks.json"),
             state_path: home.join(STATE),
-            existed,
+            existed: base.is_some(),
+            base,
             file: PlannedOwned::Keep,
             state_write: None,
             state_remove: false,
@@ -434,6 +441,9 @@ impl Plan {
         }
         if dry_run {
             return Ok(());
+        }
+        if !matches!(self.file, PlannedOwned::Keep) {
+            unchanged_since(&self.target, self.base.as_deref())?;
         }
         match &self.file {
             PlannedOwned::Keep => {}
@@ -481,6 +491,18 @@ impl Plan {
     pub fn state_path(&self) -> &Path {
         &self.state_path
     }
+}
+
+/// Refuses when `target` no longer holds what a plan was computed from, so a
+/// write never discards an edit made since. Called immediately before writing.
+pub(super) fn unchanged_since(target: &Path, base: Option<&str>) -> Result<(), String> {
+    if read(target)?.map(|b| sha(&b)).as_deref() == base {
+        return Ok(());
+    }
+    Err(format!(
+        "{} changed after it was read, so it was not written; rerun to plan from the current file",
+        target.display()
+    ))
 }
 
 /// One owned registration inside hooks.json, preserving key order via `group_raw`.
@@ -573,24 +595,25 @@ pub(super) fn slice_digest(entries: &[OwnedEntry]) -> String {
         .as_bytes())
 }
 
-/// Compute the hooks.json write/remove needed to restore `pre_entries` (or `whole_file` if absent).
+/// Compute the hooks.json write/remove needed to restore `pre_entries` (or `whole_file` if absent),
+/// with the digest of the bytes it was computed from.
 pub(super) fn plan_revert_hooks(
     home: &Path,
     existed_before: bool,
     whole_file: Option<&str>,
     pre_entries: &[OwnedEntry],
     managed: &ManagedSets,
-) -> Result<PlannedOwned, String> {
-    let Some((mut doc, _)) = read_target(&home.join("hooks.json"))? else {
+) -> Result<(PlannedOwned, Option<String>), String> {
+    let Some((mut doc, base)) = read_target(&home.join("hooks.json"))? else {
         if let Some(text) = whole_file {
-            return Ok(PlannedOwned::Write(text.into()));
+            return Ok((PlannedOwned::Write(text.into()), None));
         }
         if pre_entries.is_empty() {
-            return Ok(PlannedOwned::Keep);
+            return Ok((PlannedOwned::Keep, None));
         }
         let mut doc = J::Obj(Map::new());
         apply_pre_entries(&mut doc, pre_entries)?;
-        return Ok(PlannedOwned::Write(render(&doc)));
+        return Ok((PlannedOwned::Write(render(&doc)), None));
     };
     if let J::Obj(top) = &mut doc {
         if let Some(J::Obj(events)) = top.get_mut("hooks") {
@@ -616,9 +639,9 @@ pub(super) fn plan_revert_hooks(
         apply_pre_entries(&mut doc, pre_entries)?;
     }
     if !existed_before && pre_entries.is_empty() && is_installer_shape(&doc, None, None) {
-        Ok(PlannedOwned::Remove)
+        Ok((PlannedOwned::Remove, Some(base)))
     } else {
-        Ok(PlannedOwned::Write(render(&doc)))
+        Ok((PlannedOwned::Write(render(&doc)), Some(base)))
     }
 }
 
@@ -689,7 +712,7 @@ pub(super) fn plan_events(
 pub(super) fn plan_install_cmds(home: &Path, cmds: &[(HookEvent, String)]) -> Result<Plan, String> {
     let st = load_state(home)?;
     let found = read_target(&home.join("hooks.json"))?;
-    let mut plan = Plan::new(home, found.is_some());
+    let mut plan = Plan::new(home, found.as_ref().map(|(_, sha)| sha.clone()));
     let created = found.is_none() || st.created;
     let prior_continuous = found.as_ref().is_none_or(|(_, orig_sha)| {
         st.created && st.installed_sha256.as_deref() == Some(orig_sha.as_str())
@@ -781,7 +804,7 @@ pub(super) fn plan_uninstall_cmds(
 ) -> Result<Plan, String> {
     let st = load_state(home)?;
     let found = read_target(&home.join("hooks.json"))?;
-    let mut plan = Plan::new(home, found.is_some());
+    let mut plan = Plan::new(home, found.as_ref().map(|(_, sha)| sha.clone()));
     let keep = |drop: bool, v: &[String]| if drop { Vec::new() } else { v.to_vec() };
     let has_ev = |ev: HookEvent| cmds.iter().any(|(e, _)| *e == ev);
     let Some((mut doc, orig_sha)) = found else {

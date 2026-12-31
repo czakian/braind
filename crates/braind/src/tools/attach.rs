@@ -1,5 +1,7 @@
 //! attach / detach / discover / delete — the partition plane (DESIGN-v1 §8.2).
 
+use brain_core::chunk::{chunk, ContentType, DEFAULT_MAX_TOKENS};
+
 use super::*;
 
 pub(super) fn tools() -> Vec<Tool> {
@@ -315,6 +317,7 @@ pub async fn attach(state: &AppState, session_id: &str, args: Value) -> Result<V
                 parent_agent_id: labels.parent_agent_id.clone(),
                 role: labels.role.clone(),
                 force_role: labels.force_role.unwrap_or(false),
+                subscriptions: labels.subscriptions.clone(),
             };
             // The stored cwd may be the attach-level fallback; the
             // session (and the ack) mirror what is registered.
@@ -623,9 +626,17 @@ const README_CHARS: usize = 600;
 fn rank_text(b: &brain_store::BrainEntry) -> String {
     let words = b.name.as_str().replace(['/', '-', '_'], " ");
     if b.description.trim().is_empty() {
-        words
-    } else {
-        format!("{words}: {}", b.description.trim())
+        return words;
+    }
+    // One chunk's worth: an encoder embeds a document whole or not at
+    // all, and the opening of a long description is what names the brain.
+    let text = format!("{words}: {}", b.description.trim());
+    match chunk(&text, ContentType::Markdown, DEFAULT_MAX_TOKENS)
+        .into_iter()
+        .next()
+    {
+        Some(first) => first.text,
+        None => text,
     }
 }
 
@@ -658,6 +669,31 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
         0.0
     } else {
         dot / (na.sqrt() * nb.sqrt())
+    }
+}
+
+/// What `discover` reads from one partition rather than from the catalog.
+#[derive(Default)]
+struct Probe {
+    /// `None` for a plain or unreadable partition: plain rows gain no keys.
+    kind: Option<brain_store::partition::PartitionKind>,
+    /// Live records and ledger items; `None` when they cannot be read.
+    counts: Option<(usize, usize)>,
+}
+
+fn probe(name: &BrainName, p: &brain_store::Partition) -> Probe {
+    let counts = p
+        .live_entity_count()
+        .and_then(|records| Ok((records, p.ledger().count()?)));
+    if let Err(e) = &counts {
+        tracing::warn!(brain = %name, error = %e, "discover cannot count partition");
+    }
+    Probe {
+        kind: p
+            .partition_kind()
+            .ok()
+            .filter(|k| *k != brain_store::partition::PartitionKind::Plain),
+        counts: counts.ok(),
     }
 }
 
@@ -694,21 +730,27 @@ pub async fn discover(state: &AppState, session_id: &str, args: Value) -> Result
     }
 
     // Rank: one query embedding, one batch of description embeddings.
+    // Failures isolate per description: a partition whose text the
+    // embedder refuses is left unscored and ranks last, and only a
+    // failure of the query or of every description fails the ranking.
     let mut scores: Vec<Option<f32>> = vec![None; entries.len()];
     let mut ranking_error = None;
     if let Some(ctx) = &context {
         let texts: Vec<String> = entries.iter().map(rank_text).collect();
         let ranked = async {
             let q = state.embedder.embed_query(ctx).await?;
-            let docs = if texts.is_empty() {
-                vec![]
-            } else {
-                state.embedder.embed_docs(&texts).await?
-            };
-            Ok::<_, brain_embed::EmbedError>(docs.iter().map(|d| cosine(&q, d)).collect::<Vec<_>>())
+            let docs = brain_embed::write::embed_dense(state.embedder.as_ref(), &texts).await;
+            if !docs.is_empty() && docs.iter().all(Result::is_err) {
+                return Err(docs.into_iter().find_map(Result::err).expect("non-empty"));
+            }
+            Ok::<_, brain_embed::EmbedError>(
+                docs.into_iter()
+                    .map(|d| d.ok().map(|d| cosine(&q, &d)))
+                    .collect::<Vec<_>>(),
+            )
         };
         match ranked.await {
-            Ok(s) => scores = s.into_iter().map(Some).collect(),
+            Ok(s) => scores = s,
             Err(e) if a.attach.is_some() => {
                 return Err(refuse(format!("cannot rank partitions to attach: {e}")))
             }
@@ -724,24 +766,31 @@ pub async fn discover(state: &AppState, session_id: &str, args: Value) -> Result
                 .then(entries[i].name.cmp(&entries[j].name))
         });
     }
-    // D3: each row's space/bundle kind, from its manifest (the
-    // catalog carries no kind column — it stays a rebuildable
-    // summary, the manifest stays authoritative). Plain and
-    // unreadable both read as `None`, and plain rows gain NO keys:
-    // default discover output is unchanged until a kind is set.
-    let kinds: Vec<Option<brain_store::partition::PartitionKind>> = entries
+    // Counts and the D3 space/bundle kind come from the partition itself:
+    // the shared handle when the brain is open, a fresh open otherwise.
+    // The catalog carries no kind column (it stays a rebuildable summary,
+    // the manifest stays authoritative) and its counts date from its last
+    // scan, so they are reported, dated, only when the partition cannot
+    // be read.
+    let open: std::collections::HashMap<_, _> = state.open_brains().await.into_iter().collect();
+    let probes: Vec<Probe> = entries
         .iter()
-        .map(|b| {
-            brain_store::Partition::open_in(&state.home.brains_dir(), &b.path)
-                .ok()
-                .and_then(|p| p.partition_kind().ok())
-                .filter(|k| *k != brain_store::partition::PartitionKind::Plain)
+        .map(|b| match open.get(&b.name) {
+            Some(handle) => probe(&b.name, &handle.partition),
+            None => match brain_store::Partition::open_in(&state.home.brains_dir(), &b.path) {
+                Ok(p) => probe(&b.name, &p),
+                Err(e) => {
+                    tracing::warn!(brain = %b.name, error = %e, "discover cannot open partition");
+                    Probe::default()
+                }
+            },
         })
         .collect();
     let brains: Vec<Value> = order
         .iter()
         .map(|&i| {
             let b = &entries[i];
+            let (records, items) = probes[i].counts.unwrap_or((b.record_count, b.item_count));
             let mut v = json!({
                 "name": b.name,
                 "canonical": b.name.canonical(&b.origin).ok(),
@@ -750,9 +799,12 @@ pub async fn discover(state: &AppState, session_id: &str, args: Value) -> Result
                 "parent": b.parent,
                 "pinned": b.pinned,
                 "model": b.model,
-                "records": b.record_count,
-                "items": b.item_count,
+                "records": records,
+                "items": items,
             });
+            if probes[i].counts.is_none() {
+                v["counts_as_of"] = json!(b.last_scan_at);
+            }
             if let Some(s) = scores[i] {
                 v["score"] = json!(s);
             }
@@ -762,7 +814,7 @@ pub async fn discover(state: &AppState, session_id: &str, args: Value) -> Result
             if mapped.as_ref() == Some(&b.name) {
                 v["mapped"] = json!(true);
             }
-            match &kinds[i] {
+            match &probes[i].kind {
                 Some(brain_store::partition::PartitionKind::Space) => {
                     v["kind"] = json!("space");
                 }

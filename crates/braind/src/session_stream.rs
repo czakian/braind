@@ -17,11 +17,13 @@
 //! bounded outbound queue ([`OutboundQueue`], capacity
 //! `[grpc] session_buffer_events`). E5's subscribe is a finite
 //! replay, so the live tail re-subscribes on a short poll (and
-//! immediately on a subscription change), deduplicating by
+//! immediately on a subscription change), reading only past what
+//! earlier polls read and deduplicating by
 //! event_id everything this stream already queued — redelivery
 //! across RECONNECTS stays lawful, duplication within one
 //! stream never happens. A frame is `mark_sent` only after the
-//! outbound write hands it to the transport; the cursor moves
+//! outbound write hands it to the transport (frames written together
+//! are marked in one pass, before any later client frame); the cursor moves
 //! only via `EventSource::ack` on a client `Ack` frame (the ack
 //! law — a refused ack answers with an in-stream `ErrorFrame`
 //! and the stream stays open). `Read` marks read without
@@ -55,6 +57,10 @@ use crate::state::AppState;
 /// replay drains. Short enough to feel live, long enough that an
 /// idle stream costs a cheap page scan a few times a second.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Frames the pump may hand the transport before it records them as
+/// sent, all in one pass.
+const MARK_BATCH: usize = 32;
 
 /// Consecutive resync refusals tolerated before the stream gives
 /// up loudly: one for the client's cursor, one spare for the
@@ -115,8 +121,10 @@ pub struct OutboundQueue {
     /// Coalesce-drops since the last gap Digest was POPPED (i.e.
     /// actually written): the digest frame riding the queue is
     /// rebuilt from this on every further drop, and popping it
-    /// is what settles the note.
+    /// is what settles the note. One entry per distinct event id,
+    /// however many deliveries of it were dropped.
     dropped: Vec<(EventClass, String)>,
+    dropped_ids: HashSet<String>,
 }
 
 impl OutboundQueue {
@@ -127,6 +135,7 @@ impl OutboundQueue {
             tokens: VecDeque::new(),
             event_count: 0,
             dropped: Vec::new(),
+            dropped_ids: HashSet::new(),
         }
     }
 
@@ -214,6 +223,7 @@ impl OutboundQueue {
             QueuedFrame::Frame(frame) => {
                 if matches!(frame.frame, Some(server_frame::Frame::Digest(_))) {
                     self.dropped.clear();
+                    self.dropped_ids.clear();
                 }
             }
         }
@@ -221,7 +231,9 @@ impl OutboundQueue {
     }
 
     fn record_drop(&mut self, class: EventClass, event_id: String) {
-        self.dropped.push((class, event_id));
+        if self.dropped_ids.insert(event_id.clone()) {
+            self.dropped.push((class, event_id));
+        }
     }
 
     /// (Re)build the gap Digest from every drop since the last
@@ -243,8 +255,15 @@ impl OutboundQueue {
             .map(|(_, id)| id.clone())
             .collect();
         let truncated = self.dropped.len() as u64 > ids.len() as u64;
-        let digest = BusDigest::new(counts, ids, truncated)
-            .expect("counts and ids derive from the same drop list");
+        let digest = match BusDigest::new(counts, ids, truncated) {
+            Ok(digest) => digest,
+            // The note is advisory (dropped events redeliver from the
+            // log), so a note that cannot be built never ends the stream.
+            Err(e) => {
+                tracing::warn!(error = %e, "gap digest not updated");
+                return;
+            }
+        };
         let frame = digest_frame(&digest);
         if let Some(slot) = self.frames.iter_mut().rev().find(
             |f| matches!(f, QueuedFrame::Frame(fr) if matches!(fr.frame, Some(server_frame::Frame::Digest(_)))),
@@ -409,6 +428,8 @@ pub async fn serve_session(
         parent_agent_id: nz(register.parent_agent_id.clone()),
         role: nz(register.role.clone()),
         force_role: register.force_role,
+        // A repeated field has no "absent": empty names nothing.
+        subscriptions: Some(register.subscriptions.clone()).filter(|s| !s.is_empty()),
     };
     let labels = input.clone();
     let frame_subs = register.subscriptions.clone();
@@ -506,7 +527,7 @@ pub async fn serve_session(
     } else {
         committed.stream_generation
     };
-    let (tx, rx) = mpsc::channel::<Result<ServerFrame, Status>>(1);
+    let (tx, rx) = mpsc::channel::<Result<ServerFrame, Status>>(MARK_BATCH);
     tokio::spawn(pump(
         app,
         session_id,
@@ -561,6 +582,8 @@ async fn pump(
     let mut pending: Option<DeliveredBusEvent> = None;
     let mut source_rx: Option<crate::bus::BusEventReceiver> = None;
     let mut need_subscribe = true;
+    // How far the replays have read: each poll pages only what is new.
+    let mut scan = crate::bus::ScanPosition::default();
     let mut resync_streak = 0u32;
     let mut empty_polls = 0u32;
     let mut finish: Option<Finish> = None;
@@ -591,7 +614,12 @@ async fn pump(
             // empty — since the last look.
             refresh_subs(&app, &session_id, &mut subs);
             match app
-                .subscribe(&session_id, &subs, subscribe_cursor.as_ref())
+                .subscribe_scan(
+                    &session_id,
+                    &subs,
+                    subscribe_cursor.as_ref(),
+                    Some(&mut scan),
+                )
                 .await
             {
                 Ok(rx) => {
@@ -634,43 +662,13 @@ async fn pump(
             break;
         }
 
-        // The head frame, encoded for the writer branch. An event
-        // the encoder refuses (it cannot: E5 builds the follow
-        // ref) fails the stream loudly instead of being skipped.
-        let outgoing: Option<(ServerFrame, Option<String>)> = match queue.front() {
-            Some(QueuedFrame::Frame(frame)) => Some((frame.clone(), None)),
-            Some(QueuedFrame::Event(event)) => {
-                // N3 routing (A8): daemon decides wake eligibility at delivery;
-                // fenced role holders and wake=off/seam get digest only.
-                let mut ev = event.clone();
-                // Self-wake: a session never wakes for its own
-                // publish (the event still streams as a digest).
-                let self_sent = ev
-                    .sender_agent_id
-                    .as_deref()
-                    .is_some_and(|sender| sender == agent_id);
-                ev.wake_eligible = app.wake_eligible_for(&session_id)
-                    && ev.class != crate::bus::EventClass::PresenceDelta
-                    && !self_sent;
-                if ev.incarnation.is_none() {
-                    ev.incarnation = queue.front_token().map(|s| s.to_string());
-                    ev.delivery_id = ev
-                        .incarnation
-                        .as_ref()
-                        .map(|inc| format!("{inc}:{}", ev.event_id));
-                }
-                match bus_event_frame(&ev) {
-                    Ok(frame) => Some((frame, Some(event.event_id.clone()))),
-                    Err(e) => {
-                        queue.pop_front();
-                        finish = Some(Finish::Failed(Status::internal(format!(
-                            "event frame encode: {e}"
-                        ))));
-                        continue;
-                    }
-                }
+        let outgoing = match encode_head(&app, &session_id, &agent_id, &queue) {
+            Ok(outgoing) => outgoing,
+            Err(status) => {
+                queue.pop_front();
+                finish = Some(Finish::Failed(status));
+                continue;
             }
-            None => None,
         };
         let can_send = outgoing.is_some();
         let source_open = source_rx.is_some() && pending.is_none() && finish.is_none();
@@ -678,28 +676,31 @@ async fn pump(
 
         tokio::select! {
             permit = tx.reserve(), if can_send => {
-                let (frame, sent_id) = outgoing.expect("guarded by can_send");
                 match permit {
                     Ok(permit) => {
-                        permit.send(Ok(frame));
-                        // The token pops with THIS queued frame
-                        // (2f7b turn-2 F2) — captured before the
-                        // handoff, never looked up after it.
-                        let (_, token) = queue
-                            .pop_front_with_token()
-                            .expect("the sent frame was the queue head");
-                        if let Some(event_id) = sent_id {
-                            // SENT evidence lands only now — after
-                            // the write. A failure stays unmarked:
-                            // the event is unackable and redelivers
-                            // next Register, never half-settled.
-                            if let Err(e) = app
-                                .mark_sent_incarnation(
-                                    &session_id,
-                                    &event_id,
-                                    token.as_deref(),
-                                )
-                                .await
+                        let (frame, sent_id) = outgoing.expect("guarded by can_send");
+                        let mut written = Vec::new();
+                        write_head(permit, frame, sent_id, &mut queue, &mut written);
+                        // Take whatever else the channel has room for
+                        // now, so one pass records them all. An encode
+                        // failure stays at the head for the next turn.
+                        while written.len() < MARK_BATCH {
+                            let Ok(permit) = tx.try_reserve() else { break };
+                            let Ok(Some((frame, sent_id))) =
+                                encode_head(&app, &session_id, &agent_id, &queue)
+                            else {
+                                break;
+                            };
+                            write_head(permit, frame, sent_id, &mut queue, &mut written);
+                        }
+                        // SENT evidence lands only now — after the
+                        // write, and before any client frame is read. A
+                        // failure stays unmarked: the event is unackable
+                        // and redelivers next Register, never
+                        // half-settled.
+                        if !written.is_empty() {
+                            for (event_id, e) in
+                                app.mark_sent_frames(&session_id, &written).await
                             {
                                 tracing::warn!(session = %session_id, %event_id, error = %e, "mark_sent failed");
                             }
@@ -720,11 +721,15 @@ async fn pump(
                     msg = inbound.next(), if inbound_open => {
                 match msg {
                     Some(Ok(frame)) => {
-                        empty_polls = 0;
+                        let replaying = source_rx.is_some();
                         handle_client_frame(
                             &app, &session_id, frame, &mut queue, &mut subs,
                             &mut source_rx, &mut need_subscribe, &mut finish,
                         ).await;
+                        // A replay abandoned undelivered is read again.
+                        if replaying && source_rx.is_none() {
+                            scan.rewind();
+                        }
                     }
                     // Half-close or transport death: stop taking
                     // new work, drain the queue, end.
@@ -739,8 +744,8 @@ async fn pump(
             }, if source_open => {
                 match event {
                     Some(Ok(delivered)) => {
-                        empty_polls = 0;
                         if seen.first_seen(&delivered) {
+                            empty_polls = 0;
                             let token = delivered.incarnation.clone();
                             if let PushOutcome::WouldBlock(event) =
                                 queue.push_delivered(delivered.event, token.clone())
@@ -756,6 +761,7 @@ async fn pump(
                         queue.push_frame(resync_frame(reason, &cursor));
                         subscribe_cursor = Some(cursor);
                         source_rx = None;
+                        scan.rewind();
                         resync_streak += 1;
                         if resync_streak > MAX_RESYNC_STREAK {
                             finish = Some(Finish::Failed(Status::internal(
@@ -797,6 +803,69 @@ async fn pump(
                 }
             }
         }
+    }
+    // A stream that outlived its session may have registered deliveries
+    // since the end or expiry released them.
+    if !app.session_is_live(&session_id) {
+        app.bus_sessions().release_expired(&session_id);
+    }
+}
+
+/// The queue's head as a wire frame, with the event id when it is an
+/// event. An event the encoder refuses (it cannot: E5 builds the follow
+/// ref) is an error, which fails the stream loudly instead of skipping
+/// it.
+fn encode_head(
+    app: &AppState,
+    session_id: &str,
+    agent_id: &str,
+    queue: &OutboundQueue,
+) -> Result<Option<(ServerFrame, Option<String>)>, Status> {
+    let event = match queue.front() {
+        Some(QueuedFrame::Frame(frame)) => return Ok(Some((frame.clone(), None))),
+        Some(QueuedFrame::Event(event)) => event,
+        None => return Ok(None),
+    };
+    // N3 routing (A8): daemon decides wake eligibility at delivery;
+    // fenced role holders and wake=off/seam get digest only.
+    let mut ev = event.clone();
+    // Self-wake: a session never wakes for its own publish (the event
+    // still streams as a digest).
+    let self_sent = ev
+        .sender_agent_id
+        .as_deref()
+        .is_some_and(|sender| sender == agent_id);
+    ev.wake_eligible = app.wake_eligible_for(session_id)
+        && ev.class != crate::bus::EventClass::PresenceDelta
+        && !self_sent;
+    if ev.incarnation.is_none() {
+        ev.incarnation = queue.front_token().map(|s| s.to_string());
+        ev.delivery_id = ev
+            .incarnation
+            .as_ref()
+            .map(|inc| format!("{inc}:{}", ev.event_id));
+    }
+    let frame =
+        bus_event_frame(&ev).map_err(|e| Status::internal(format!("event frame encode: {e}")))?;
+    Ok(Some((frame, Some(event.event_id.clone()))))
+}
+
+/// Hand the encoded head to the transport and pop it, noting an event
+/// in `written`. The delivery token pops with THIS queued frame (2f7b
+/// turn-2 F2): captured before the handoff, never looked up after it.
+fn write_head(
+    permit: mpsc::Permit<'_, Result<ServerFrame, Status>>,
+    frame: ServerFrame,
+    sent_id: Option<String>,
+    queue: &mut OutboundQueue,
+    written: &mut Vec<(String, Option<String>)>,
+) {
+    permit.send(Ok(frame));
+    let (_, token) = queue
+        .pop_front_with_token()
+        .expect("the sent frame was the queue head");
+    if let Some(event_id) = sent_id {
+        written.push((event_id, token));
     }
 }
 

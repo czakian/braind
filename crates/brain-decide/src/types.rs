@@ -663,7 +663,8 @@ impl DecisionRequest {
 pub enum CalibrationKind {
     /// Direct single-pass closed-set probabilities (e.g. `gemini-decision-2`).
     NativeDecisionApi,
-    /// OpenAI-compatible chat completion with token logprobs normalization.
+    /// OpenAI-compatible chat completion whose structured JSON confidence is
+    /// capped by the probability of the tokens spelling each deciding number.
     OpenAiLogprobs,
     /// OpenAI-compatible chat completion with structured JSON probabilities.
     OpenAiStructuredJson,

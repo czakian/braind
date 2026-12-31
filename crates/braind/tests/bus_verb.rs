@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 
 const BUDGET: usize = 512;
 const HTTP_TOKEN: &str = "bus-verb-token";
+const TOKEN: &str = "bus-verb-grpc-token";
 
 fn test_state(home: &std::path::Path) -> Arc<AppState> {
     let embedder = Arc::new(HashEmbedder::new(64));
@@ -36,10 +37,16 @@ struct Servers {
     http_addr: std::net::SocketAddr,
 }
 
+/// One request carrying the daemon's bearer token.
+fn authed<T>(message: T) -> Request<T> {
+    braind::grpc::attach_bearer(Request::new(message), Some(TOKEN)).unwrap()
+}
+
 async fn serve(state: Arc<AppState>) -> Servers {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let serve_state = state.clone();
+    std::fs::write(serve_state.home.token_path(), TOKEN).unwrap();
     tokio::spawn(async move { serve_with(serve_state, listener, BUDGET).await.unwrap() });
     let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_addr = http_listener.local_addr().unwrap();
@@ -75,7 +82,7 @@ fn unique_request_id(verb: &str) -> String {
 
 /// One verb over real gRPC; returns (body, is_error).
 async fn grpc_call(client: &mut Client, session: &str, verb: &str, args: Value) -> (Value, bool) {
-    let req = Request::new(VerbRequest {
+    let req = authed(VerbRequest {
         session_id: session.to_string(),
         args_json: args.to_string(),
         request_id: unique_request_id(verb),
@@ -106,12 +113,12 @@ async fn grpc_ok(client: &mut Client, session: &str, verb: &str, args: Value) ->
 }
 
 /// One verb over the real `/mcp` HTTP socket; returns (body, isError).
-async fn mcp_call(
+async fn mcp_reply(
     http_addr: std::net::SocketAddr,
     session: &str,
     tool: &str,
     args: Value,
-) -> (Value, bool) {
+) -> Value {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let payload = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                           "params": { "name": tool, "arguments": args } })
@@ -130,7 +137,16 @@ async fn mcp_call(
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .expect("HTTP response must have a header block");
-    let resp: Value = serde_json::from_slice(&raw[split + 4..]).unwrap();
+    serde_json::from_slice(&raw[split + 4..]).unwrap()
+}
+
+async fn mcp_call(
+    http_addr: std::net::SocketAddr,
+    session: &str,
+    tool: &str,
+    args: Value,
+) -> (Value, bool) {
+    let resp = mcp_reply(http_addr, session, tool, args).await;
     let text = resp
         .pointer("/result/content/0/text")
         .and_then(|v| v.as_str())
@@ -704,4 +720,330 @@ async fn p6_bus_copy_never_promises_push_delivery() {
     .await;
     let keys: Vec<&str> = q.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(keys, ["ref"], "publish reply is the bare ref: {q}");
+}
+
+// ── a digest that cannot be built, or only partly ────────────────────────
+
+/// Pin `brain`'s manifest to another model revision: it stays on disk and
+/// in the catalog, and refuses to open.
+fn make_unopenable(home: &std::path::Path, brain: &str) {
+    let db = home.join("brains").join(brain).join("state.sqlite");
+    let raw = rusqlite::Connection::open(db).unwrap();
+    raw.execute(
+        "UPDATE manifest SET value = 'other-revision' WHERE key = 'model_revision'",
+        [],
+    )
+    .unwrap();
+}
+
+/// The terminal/`content[1]` digest of one `bus wake_diag` reply (a verb
+/// that reads no brain) on each transport.
+async fn digests(servers: &mut Servers, session: &str) -> [String; 2] {
+    let args = json!({ "op": "wake_diag" });
+    let req = authed(VerbRequest {
+        session_id: session.to_string(),
+        args_json: args.to_string(),
+        request_id: unique_request_id("bus"),
+    });
+    let resp = servers.client.bus(req).await.unwrap();
+    let (_, terminal) = collect(resp.into_inner()).await.unwrap();
+    assert!(!terminal.is_error);
+    let reply = mcp_reply(servers.http_addr, session, "bus", args).await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let http = reply["result"]["content"][1]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    [terminal.digest, http]
+}
+
+#[tokio::test]
+async fn m1_a_failed_digest_is_announced_not_absent() {
+    let home = tempfile::tempdir().unwrap();
+    {
+        let state = test_state(home.path());
+        register(&state, "sess-broken", &["team/beta"], &["team/beta"]).await;
+    }
+    make_unopenable(home.path(), "team/beta");
+    let mut servers = serve(test_state(home.path())).await;
+
+    for digest in digests(&mut servers, "sess-broken").await {
+        assert!(
+            digest.starts_with("braind-digest: bus digest unavailable: "),
+            "{digest:?}"
+        );
+        assert!(digest.contains("model pin mismatch"), "{digest}");
+        assert!(digest.ends_with("; pull the inbox"), "{digest}");
+        assert_eq!(digest.lines().count(), 1, "{digest}");
+        assert!(digest.len() <= 300, "bounded: {} bytes", digest.len());
+    }
+}
+
+#[tokio::test]
+async fn m1_one_unopenable_prefix_member_is_skipped_and_reported() {
+    let home = tempfile::tempdir().unwrap();
+    let chat = {
+        let state = test_state(home.path());
+        for brain in ["team/alpha", "team/beta"] {
+            state
+                .create_brain(&BrainName::parse(brain).unwrap(), "team space")
+                .await
+                .unwrap();
+        }
+        dispatch(
+            &state,
+            "sess-team",
+            "attach",
+            json!({ "brains": ["team/"],
+                    "agent": { "harness": "muse", "subscriptions": ["team/"] } }),
+        )
+        .await;
+        let out = dispatch(
+            &state,
+            "sess-writer",
+            "bus",
+            json!({ "op": "publish", "brain": "team/alpha", "class": "chat",
+                    "body": "the build finished" }),
+        )
+        .await;
+        out["ref"].as_str().unwrap().to_string()
+    };
+    make_unopenable(home.path(), "team/beta");
+    let state = test_state(home.path());
+    let mut servers = serve(state.clone()).await;
+
+    for digest in digests(&mut servers, "sess-team").await {
+        assert!(digest.contains(&chat), "{digest}");
+        assert!(digest.contains("chat=1"), "{digest}");
+        let skipped = digest
+            .lines()
+            .find(|l| l.contains("skipped"))
+            .unwrap_or_else(|| panic!("the skipped brain is reported: {digest}"));
+        assert!(skipped.contains("team/beta"), "{skipped}");
+        // Composing stream notices onto it keeps the report.
+        let composed = braind::bus::compose_terminal_digest(
+            &digest,
+            &[],
+            &["cursor expired".to_string()],
+            &[],
+            0,
+        );
+        assert!(composed.contains(skipped), "{composed}");
+        assert!(composed.contains("RESYNC REQUIRED"), "{composed}");
+    }
+    // The explicit pull reports it too.
+    let pulled = dispatch(&state, "sess-team", "bus", json!({ "op": "digest" })).await;
+    assert!(
+        pulled["notices"][0]
+            .as_str()
+            .is_some_and(|n| n.contains("team/beta")),
+        "{pulled}"
+    );
+    // The healthy brain stays usable: its events page and ack.
+    let page = dispatch(&state, "sess-team", "bus", json!({ "op": "inbox" })).await;
+    let ids: Vec<&str> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["event_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 2, "registration delta and chat: {page}");
+    dispatch(
+        &state,
+        "sess-team",
+        "bus",
+        json!({ "op": "ack", "event_ids": ids }),
+    )
+    .await;
+    // With nothing left unacked the skip is still announced.
+    for digest in digests(&mut servers, "sess-team").await {
+        assert!(digest.contains("team/beta"), "{digest:?}");
+    }
+}
+
+// ── reading what was acked ───────────────────────────────────────────────
+
+#[tokio::test]
+async fn m1_an_acked_event_stays_readable_after_unsubscribing() {
+    let home = tempfile::tempdir().unwrap();
+    let state = test_state(home.path());
+    register(&state, "sess-reader", &["room"], &["room"]).await;
+    let out = dispatch(&state, "sess-writer", "bus", publish_args("note")).await;
+    let id = event_id_of(out["ref"].as_str().unwrap()).to_string();
+    let page = dispatch(&state, "sess-reader", "bus", json!({ "op": "inbox" })).await;
+    let ids: Vec<&str> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["event_id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&id.as_str()), "{page}");
+    let args = json!({ "op": "ack", "event_ids": ids });
+    dispatch(&state, "sess-reader", "bus", args).await;
+    state
+        .update_session("sess-reader", |s| {
+            s.subscriptions = vec!["elsewhere".into()]
+        })
+        .unwrap();
+
+    let args = json!({ "op": "read_ack", "event_ids": [id] });
+    let read = dispatch(&state, "sess-reader", "bus", args).await;
+    assert!(read.to_string().contains(&id), "{read}");
+    // An event this session was never given stays foreign.
+    let out = dispatch(&state, "sess-writer", "bus", publish_args("later")).await;
+    let later = event_id_of(out["ref"].as_str().unwrap()).to_string();
+    let args = json!({ "op": "read_ack", "event_ids": [later] });
+    let refusal = dispatch_err(&state, "sess-reader", "bus", args).await;
+    assert!(refusal.contains(&later), "{refusal}");
+}
+
+// ── subscribe ────────────────────────────────────────────────────────────
+
+/// `subscribe` replaces the stored set, so an omitted argument is
+/// refused rather than read as "clear"; only an explicit `[]` clears.
+#[tokio::test]
+async fn subscribe_requires_its_argument_and_an_empty_list_clears() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let s = "sess-subscribe";
+    register(&st, s, &["room"], &[]).await;
+    let subs = ["room", "hall/"];
+    dispatch(
+        &st,
+        s,
+        "bus",
+        json!({ "op": "subscribe", "subscriptions": subs }),
+    )
+    .await;
+
+    let refusal = dispatch_err(&st, s, "bus", json!({ "op": "subscribe" })).await;
+    assert!(
+        refusal.contains("bus subscribe requires subscriptions (pass [] to clear)"),
+        "{refusal}"
+    );
+    assert_eq!(st.session(s).subscriptions, subs);
+
+    let cleared = dispatch(
+        &st,
+        s,
+        "bus",
+        json!({ "op": "subscribe", "subscriptions": [] }),
+    )
+    .await;
+    assert_eq!(cleared["subscriptions"], json!([]));
+    assert!(st.session(s).subscriptions.is_empty());
+}
+
+// ── publish receipts and refusals ────────────────────────────────────────
+
+/// The same home under other `[bus]` caps: a restart with a changed config.
+fn test_state_capped(
+    home: &std::path::Path,
+    set: impl FnOnce(&mut braind::config::BusConfig),
+) -> Arc<AppState> {
+    let embedder = Arc::new(HashEmbedder::new(64));
+    let mut config = Config::default();
+    config.origin.user = Some("tester".into());
+    config.origin.host = Some("testhost".into());
+    set(&mut config.bus);
+    AppState::open(BraindHome::new(home), config, embedder.clone(), embedder).unwrap()
+}
+
+/// A rate refusal passes with time, so it leaves no receipt behind: the
+/// same `request_id` lands once capacity is free, and only once.
+#[tokio::test]
+async fn a_rate_limited_publish_is_retryable_under_the_same_request_id() {
+    let home = tempfile::tempdir().unwrap();
+    let s = "sess-limited";
+    register(&test_state(home.path()), s, &["room"], &["room"]).await;
+    let args = json!({ "op": "publish", "brain": "room", "class": "chat",
+                       "body": "blocked for now", "request_id": "retry-rate" });
+    {
+        let st = test_state_capped(home.path(), |bus| {
+            bus.burst = 0;
+            bus.rate_per_min = 0;
+        });
+        let refusal = dispatch_err(&st, s, "bus", args.clone()).await;
+        assert!(refusal.contains("bus rate limited"), "{refusal}");
+    }
+    let st = test_state(home.path());
+    let first = dispatch(&st, s, "bus", args.clone()).await;
+    let again = dispatch(&st, s, "bus", args).await;
+    assert_eq!(first, again, "the landed publish replays");
+    let page = dispatch(&st, s, "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(items_of_class(&page, "chat").len(), 1, "{page}");
+}
+
+/// A refusal the request itself decides stays the stored answer for its
+/// `request_id`, whatever changes afterwards.
+#[tokio::test]
+async fn a_validation_refusal_stays_stored_for_its_request_id() {
+    let home = tempfile::tempdir().unwrap();
+    let s = "sess-oversize";
+    register(&test_state(home.path()), s, &["room"], &["room"]).await;
+    let args = json!({ "op": "publish", "brain": "room", "class": "chat",
+                       "body": "x".repeat(100), "request_id": "retry-oversize" });
+    let refusal = {
+        let st = test_state_capped(home.path(), |bus| bus.max_body_bytes = 10);
+        dispatch_err(&st, s, "bus", args.clone()).await
+    };
+    assert!(refusal.contains("event body is 100 bytes"), "{refusal}");
+    let st = test_state(home.path());
+    assert_eq!(dispatch_err(&st, s, "bus", args).await, refusal);
+}
+
+/// A store another writer holds past the busy timeout refuses the
+/// append without consuming the `request_id`.
+#[tokio::test]
+async fn a_busy_store_refusal_is_retryable_under_the_same_request_id() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let s = "sess-busy";
+    register(&st, s, &["room"], &["room"]).await;
+    let args = json!({ "op": "publish", "brain": "room", "class": "chat",
+                       "body": "held up", "request_id": "retry-busy" });
+    let state_db = BraindHome::new(home.path())
+        .brain_dir(&BrainName::parse("room").unwrap())
+        .join(brain_store::partition::STATE_DB);
+    let holder = rusqlite::Connection::open(state_db).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let refusal = dispatch_err(&st, s, "bus", args.clone()).await;
+    assert!(refusal.contains("database is locked"), "{refusal}");
+    holder.execute_batch("ROLLBACK").unwrap();
+
+    dispatch(&st, s, "bus", args).await;
+    let page = dispatch(&st, s, "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(items_of_class(&page, "chat").len(), 1, "{page}");
+}
+
+// ── inbox paging ─────────────────────────────────────────────────────────
+
+/// A page the limit cut says so and counts what is left; the items
+/// left behind are not handed over, so they cannot be acked yet.
+#[tokio::test]
+async fn inbox_reports_what_the_page_left_behind() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    let s = "sess-long";
+    register(&st, s, &["room"], &["room"]).await;
+    let mut chats = Vec::new();
+    for i in 0..60 {
+        let out = dispatch(&st, s, "bus", publish_args(&format!("m{i}"))).await;
+        chats.push(event_id_of(out["ref"].as_str().unwrap()).to_string());
+    }
+
+    // 60 chats and the one registration delta are owed.
+    let page = dispatch(&st, s, "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 50);
+    assert_eq!(page["truncated"], true, "{page}");
+    assert_eq!(page["remaining"], 11, "{page}");
+
+    let beyond = chats.last().unwrap();
+    let refusal = dispatch_err(&st, s, "bus", json!({ "op": "ack", "event_ids": [beyond] })).await;
+    assert!(refusal.contains(beyond.as_str()), "{refusal}");
+
+    let all = dispatch(&st, s, "bus", json!({ "op": "inbox", "limit": 500 })).await;
+    assert_eq!(all["items"].as_array().unwrap().len(), 61);
+    assert_eq!(all["truncated"], false, "{all}");
+    assert_eq!(all["remaining"], 0, "{all}");
 }

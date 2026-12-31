@@ -134,8 +134,8 @@ pub const GRPC_MESSAGE_CEILING_BYTES: usize = 64 * 1024 * 1024;
 /// config written before it existed still loads: binary before keys.
 /// `enabled` is tri-state because enablement interacts with the build:
 /// `None` (an old config, or `[grpc]` without the key) means AUTO — on
-/// when the binary was built with `--features grpc`, off (exactly the
-/// pre-T1 daemon) when it was not. An explicit `enabled = true` in a
+/// when the binary was built with the `grpc` feature (a default), off
+/// (exactly the pre-T1 daemon) when it was not. An explicit `enabled = true` in a
 /// build without the feature refuses loudly instead of being ignored.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -158,14 +158,17 @@ pub struct GrpcConfig {
     /// else backpressures the pump.
     pub session_buffer_events: usize,
     /// Allow binding `[grpc] bind` on a non-loopback interface (e.g. a
-    /// Tailscale IP or `0.0.0.0` in a container). When true, the gRPC
-    /// listener enforces bearer-token authentication (`<home>/token`) on
-    /// every RPC and `Session` stream.
+    /// Tailscale IP or `0.0.0.0` in a container). The listener requires
+    /// the bearer token (`<home>/token`) on every RPC and `Session`
+    /// stream wherever it is bound.
     pub allow_remote: bool,
     /// Client-side remote gRPC URL (e.g. `"http://100.89.137.107:27247"`).
     /// When set (or overridden by `BRAIND_GRPC_URL` / `--remote`), `braind
     /// shim` and `braind corpus import` dial the remote server with bearer
-    /// authentication from `<home>/token` instead of a local daemon.
+    /// authentication from `<home>/token` instead of a local daemon. An
+    /// `https://` URL is dialled over TLS against the system trust roots;
+    /// the daemon itself serves plaintext, so TLS needs a terminator in
+    /// front of it.
     pub remote: Option<String>,
 }
 
@@ -243,6 +246,20 @@ impl GrpcConfig {
         }
     }
 
+    /// The remote daemon a client command was pointed at, if any: CLI
+    /// `--remote` > `BRAIND_GRPC_URL` > `[grpc] remote`, blanks ignored.
+    pub fn selected_remote<'a>(
+        &'a self,
+        cli_remote: Option<&'a str>,
+        env_remote: Option<&'a str>,
+    ) -> Option<&'a str> {
+        [cli_remote, env_remote, self.remote.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+    }
+
     /// Resolve the gRPC target URL for client commands (`shim`, `corpus import`).
     /// Precedence: CLI `--remote` > `BRAIND_GRPC_URL` > `[grpc] remote` > local
     /// `[grpc] bind:port`. Returns `(url, is_remote)` where `is_remote` is true
@@ -254,17 +271,7 @@ impl GrpcConfig {
         cli_remote: Option<&str>,
         env_remote: Option<&str>,
     ) -> Result<(String, bool), String> {
-        let explicit = cli_remote
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| env_remote.map(str::trim).filter(|s| !s.is_empty()))
-            .or_else(|| {
-                self.remote
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            });
-        if let Some(raw) = explicit {
+        if let Some(raw) = self.selected_remote(cli_remote, env_remote) {
             return Ok((normalize_remote_url(raw)?, true));
         }
         let addrs = self.listener_addrs()?;
@@ -313,8 +320,9 @@ pub struct BusConfig {
     /// Docket hop cap (D2): an item whose hop_count reaches this
     /// refuses new claims (delegation depth).
     pub max_hops: i64,
-    /// Docket slot cap (D2): in-progress claims one agent may hold
-    /// per partition before another claim refuses.
+    /// Docket slot cap (D2): live claims (in progress, blocked within
+    /// lease, awaiting review) one agent may hold per partition before
+    /// another claim refuses.
     pub max_claims_per_agent: i64,
     /// Wake mode: off | seam | on (default on for real-verified
     /// adapters only — codex + supervised stream-json + muse with a

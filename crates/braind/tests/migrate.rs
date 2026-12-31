@@ -410,6 +410,85 @@ async fn a_snapshot_that_lags_its_journal_is_refused() {
     assert!(!home.path().join(braind::migrate::STAGING).exists());
 }
 
+#[tokio::test]
+async fn a_brain_without_its_snapshot_is_refused_by_name() {
+    // Each brain keeps one of the files that mark it as a brain.
+    for keeps in ["brain.toml", "journal"] {
+        let v0 = tempfile::tempdir().unwrap();
+        for name in ["alpha", "beta"] {
+            let r = record(name, Kind::Fact, "one", "first", 1);
+            let toml = format!("name = \"{name}\"\n");
+            write_v0(v0.path(), name, &toml, &[r], false);
+        }
+        let beta = v0.path().join("brains/beta");
+        std::fs::remove_dir_all(beta.join("store")).unwrap();
+        if keeps == "brain.toml" {
+            std::fs::remove_dir_all(beta.join("journal")).unwrap();
+        } else {
+            std::fs::remove_file(beta.join("brain.toml")).unwrap();
+        }
+        // Neither a stray file nor an empty directory is a brain.
+        std::fs::write(v0.path().join("brains/notes.txt"), "scratch").unwrap();
+        std::fs::create_dir_all(v0.path().join("brains/empty")).unwrap();
+
+        let home = tempfile::tempdir().unwrap();
+        let s = state(home.path());
+        let opts = MigrateOptions {
+            from: v0.path().to_path_buf(),
+            ..Default::default()
+        };
+        let err = migrate(&s, &opts).await.unwrap_err();
+        assert!(
+            err.contains("\"beta\"") && err.contains("store/records.jsonl is missing"),
+            "{keeps}: {err}"
+        );
+        assert!(
+            s.catalog.list().unwrap().is_empty(),
+            "nothing half-imported"
+        );
+        // The complete brain still imports when selected.
+        let reports = migrate(
+            &s,
+            &MigrateOptions {
+                only: vec!["alpha".into()],
+                ..opts
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].v1, "alpha");
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_journal_is_an_error_not_a_missing_journal() {
+    let v0 = tempfile::tempdir().unwrap();
+    let r = record("alpha", Kind::Fact, "one", "first", 1);
+    write_v0(v0.path(), "alpha", "name = \"alpha\"\n", &[r], false);
+    // A journal that cannot be listed as a directory.
+    let journal = v0.path().join("brains/alpha/journal");
+    std::fs::remove_dir_all(&journal).unwrap();
+    std::fs::write(&journal, "not a directory").unwrap();
+
+    let home = tempfile::tempdir().unwrap();
+    let s = state(home.path());
+    let opts = MigrateOptions {
+        from: v0.path().to_path_buf(),
+        ..Default::default()
+    };
+    let err = migrate(&s, &opts).await.unwrap_err();
+    assert!(err.contains("alpha/journal"), "{err}");
+    assert!(
+        s.catalog.list().unwrap().is_empty(),
+        "nothing half-imported"
+    );
+
+    // A brain that has no journal at all imports from its snapshot.
+    std::fs::remove_file(&journal).unwrap();
+    assert_eq!(migrate(&s, &opts).await.unwrap().len(), 1);
+}
+
 /// Dry-run the importer against a REAL v0 home (read-only: v0 is parsed,
 /// never written; the v1 side is a temp home). Opt-in:
 /// `BRAIND_V0_HOME=~/.braind cargo test -p braind --test migrate -- --ignored --nocapture`

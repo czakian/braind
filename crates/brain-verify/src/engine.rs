@@ -280,13 +280,19 @@ struct Snapshot {
 
 enum AuditError {
     Malformed(String),
-    SemanticMismatch(String),
+    /// A well-formed audit that the reviewed expectations reject. `records`
+    /// are the rejection diagnostics, naming only what is wrong. `detail`
+    /// is the full account for troubleshooting.
+    SemanticMismatch {
+        records: Vec<String>,
+        detail: String,
+    },
 }
 
 impl From<AuditError> for VerifyError {
     fn from(err: AuditError) -> Self {
         match err {
-            AuditError::Malformed(msg) | AuditError::SemanticMismatch(msg) => {
+            AuditError::Malformed(msg) | AuditError::SemanticMismatch { detail: msg, .. } => {
                 VerifyError::AuditFailed(msg)
             }
         }
@@ -1443,7 +1449,9 @@ fn normalize_claims(raw_claims: Vec<RawProofClaim>) -> Vec<ClaimRecord> {
 /// @8 accepts the pinned Aeneas scalar_tac failure with its solver note and goal.
 /// @9 requires a recognized diagnostic origin and anchored message, and
 /// allows equation rewrite fallout only alongside independent evidence.
-const REPLAY_POLICY_VERSION: &str = "engine-driver@9";
+/// @10 treats kernel resource failures as inconclusive and credits only
+/// listed kernel type errors.
+const REPLAY_POLICY_VERSION: &str = "engine-driver@10";
 
 fn parse_expected_index_ordered(expected_bytes: &[u8]) -> Result<Vec<RawProofClaim>> {
     let expected_val: Value = serde_json::from_slice(expected_bytes).map_err(|e| {
@@ -1473,6 +1481,68 @@ fn parse_expected_index_claims(expected_bytes: &[u8]) -> Result<Vec<ClaimRecord>
     Ok(normalize_claims(parse_expected_index_ordered(
         expected_bytes,
     )?))
+}
+
+/// One record per way an audit differs from the reviewed index. A record
+/// names the claim that changed and, for its lists, only the entries added or
+/// removed, so nothing that stayed the same can satisfy `expect_substring`.
+fn index_differences(actual: &RawProofIndex, expected: &RawProofIndex) -> Vec<String> {
+    let mut records = Vec::new();
+    if actual.lean != expected.lean {
+        records.push(format!(
+            "Lean version changed from {} to {}",
+            expected.lean, actual.lean
+        ));
+    }
+    let find = |index: &'_ RawProofIndex, theorem: &str| {
+        index.claims.iter().position(|c| c.theorem == theorem)
+    };
+    for old in &expected.claims {
+        let theorem = &old.theorem;
+        let Some(new) = find(actual, theorem).map(|i| &actual.claims[i]) else {
+            records.push(format!("theorem {theorem}: claim removed"));
+            continue;
+        };
+        if new.statement != old.statement {
+            records.push(format!(
+                "theorem {theorem}: statement changed\nfrom: {}\nto: {}",
+                old.statement, new.statement
+            ));
+        }
+        for (label, before, after) in [
+            ("axioms", &old.axioms, &new.axioms),
+            (
+                "selected dependencies",
+                &old.direct_selected_dependencies,
+                &new.direct_selected_dependencies,
+            ),
+        ] {
+            if before == after {
+                continue;
+            }
+            let only = |from: &[String], other: &[String]| {
+                from.iter()
+                    .filter(|name| !other.contains(name))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            records.push(format!(
+                "theorem {theorem}: {label} changed, added [{}], removed [{}]",
+                only(after, before),
+                only(before, after)
+            ));
+        }
+    }
+    for new in &actual.claims {
+        if find(expected, &new.theorem).is_none() {
+            records.push(format!("theorem {}: claim added", new.theorem));
+        }
+    }
+    if records.is_empty() {
+        records.push("claim order or unindexed fields differ from expected_index".into());
+    }
+    records
 }
 
 fn audit_claims_and_compare(
@@ -1508,16 +1578,18 @@ fn audit_claims_and_compare(
     for claim in &raw.claims {
         for ax in &claim.axioms {
             if !STANDARD_AXIOMS.contains(&ax.as_str()) {
-                return Err(AuditError::SemanticMismatch(format!(
-                    "theorem {:?} uses non-standard axiom {ax:?}",
-                    claim.theorem
-                )));
+                let record = format!("theorem {:?} uses non-standard axiom {ax:?}", claim.theorem);
+                return Err(AuditError::SemanticMismatch {
+                    records: vec![record.clone()],
+                    detail: record,
+                });
             }
             if !allowed.contains(ax.as_str()) {
-                return Err(AuditError::SemanticMismatch(format!(
-                    "theorem {:?} uses disallowed axiom {ax:?} (allowed: {:?})",
-                    claim.theorem, audit_spec.allowed_axioms
-                )));
+                let record = format!("theorem {:?} uses disallowed axiom {ax:?}", claim.theorem);
+                return Err(AuditError::SemanticMismatch {
+                    detail: format!("{record} (allowed: {:?})", audit_spec.allowed_axioms),
+                    records: vec![record],
+                });
             }
             axioms_union.insert(ax.clone());
         }
@@ -1527,10 +1599,15 @@ fn audit_claims_and_compare(
         AuditError::Malformed(format!("expected_index is not valid JSON: {e}"))
     })?;
     if checked_val != expected_val {
-        return Err(AuditError::SemanticMismatch(format!(
-            "audit output differs from expected_index {:?}.\nactual:\n{checked_val:#}\nexpected:\n{expected_val:#}",
-            audit_spec.expected_index.display()
-        )));
+        let expected: RawProofIndex = serde_json::from_value(expected_val.clone())
+            .map_err(|e| AuditError::Malformed(format!("expected_index schema mismatch: {e}")))?;
+        return Err(AuditError::SemanticMismatch {
+            records: index_differences(&raw, &expected),
+            detail: format!(
+                "audit output differs from expected_index {:?}.\nactual:\n{checked_val:#}\nexpected:\n{expected_val:#}",
+                audit_spec.expected_index.display()
+            ),
+        });
     }
 
     let claims = normalize_claims(raw.claims);
@@ -2103,9 +2180,9 @@ fn is_inconclusive_lean_diagnostic(record: &str) -> bool {
 /// diagnostics: they never apply on the handwritten path, and the audit
 /// step runs only after every module step exited 0 (so its failures come
 /// from the driver itself, not mutant re-elaboration). Atomic single-line
-/// diagnostics
-/// (sorry, backtick simp, capital No-goals, kernel prefix with payload)
-/// are complete as observed and apply on both paths.
+/// diagnostics (sorry, backtick simp, capital No-goals) are complete as
+/// observed, and kernel type errors match the listed message prefixes.
+/// Both apply on both paths.
 ///
 /// Residual trust (documented): arbitrary Lean metaprograms can
 /// manufacture even a full shape, so negative sources remain trusted
@@ -2119,9 +2196,12 @@ fn is_affirmative_proof_rejection(combined: &str, engine_path: bool) -> bool {
         matches_any(policy::STRUCTURED.iter().map(|parts| {
             message.starts_with(parts[0]) && matches_all(message, parts)
         })),
-        matches_any(policy::ATOMIC.iter().map(|m| {
-            message == *m || (*m == "(kernel) " && message.starts_with(m))
-        })),
+        matches_any(
+            policy::ATOMIC
+                .iter()
+                .map(|m| message == *m)
+                .chain(policy::KERNEL.iter().map(|m| message.starts_with(m))),
+        ),
         matches_any(policy::ENGINE.iter().map(|m| message.starts_with(m))),
         engine_path,
         matches_any(policy::TACTIC.iter().map(|parts| {
@@ -2140,7 +2220,7 @@ fn is_affirmative_proof_rejection(combined: &str, engine_path: bool) -> bool {
 }
 
 /// Match a negative's `expect_substring` against the DECODED rejection
-/// diagnostics — never raw serialized output, where JSON escaping hides
+/// diagnostics, or for an index mismatch the records of what differs — never raw serialized output, where JSON escaping hides
 /// quoted text and information records plus metadata keys (`endPos`)
 /// forge false attributions. The complete expectation must occur within
 /// ONE eligible record: joining records would manufacture substrings
@@ -3142,11 +3222,11 @@ fn replay_profiled(
                                     ),
                                 });
                             }
-                            Err(AuditError::SemanticMismatch(msg)) => {
+                            Err(AuditError::SemanticMismatch { records, detail }) => {
                                 caught_output = Some((
-                                    vec![msg.clone()],
+                                    records,
                                     format!(
-                                        "{}\n{}\n{msg}",
+                                        "{}\n{}\n{detail}",
                                         drv_out.stdout, drv_out.stderr
                                     ),
                                 ));
@@ -3303,6 +3383,57 @@ fn replay_profiled(
     receipt.receipt_sha256 = compute_receipt_sha256(&receipt);
     profile.mark("receipt", &mut phase);
     Ok(receipt)
+}
+
+/// Hex characters of `receipt_sha256` carried by a proof reference.
+const PROOF_SHA_PREFIX_LEN: usize = 12;
+
+/// Why a receipt's claims cannot be cited as evidence, if they cannot.
+/// Citing needs a `proved` verdict and a run of every declared negative
+/// control with all of them rejected.
+fn evidence_withheld(receipt: &VerificationReceipt) -> Option<String> {
+    let declared = receipt.negatives_declared;
+    let checked = receipt.negatives_checked;
+    let passed = receipt.negatives_passed;
+    if receipt.verdict != "proved" {
+        Some(format!("verdict is {:?}, not \"proved\"", receipt.verdict))
+    } else if checked != declared {
+        Some(format!("{checked} of {declared} negative controls ran"))
+    } else if passed != declared {
+        Some(format!("{passed} of {declared} negative controls passed"))
+    } else if receipt.claims.is_empty() {
+        Some("the receipt has no audited claims".into())
+    } else {
+        None
+    }
+}
+
+/// The replay result shown to CLI and MCP callers: the receipt plus
+/// `proof_evidence_refs`, one per claim. When the claims cannot be cited the
+/// list is empty and `proof_evidence_withheld` gives the reason. `format_ref`
+/// takes the manifest path, theorem name and receipt hash prefix.
+pub fn receipt_with_proof_evidence(
+    receipt: &VerificationReceipt,
+    format_ref: impl Fn(&str, &str, &str) -> std::result::Result<String, String>,
+) -> std::result::Result<Value, String> {
+    let mut out = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
+    let mut refs = Vec::new();
+    match evidence_withheld(receipt) {
+        Some(reason) => out["proof_evidence_withheld"] = reason.into(),
+        None => {
+            let sha = &receipt.receipt_sha256;
+            let prefix = &sha[..sha.len().min(PROOF_SHA_PREFIX_LEN)];
+            for claim in &receipt.claims {
+                refs.push(format_ref(
+                    &receipt.manifest_path,
+                    &claim.theorem,
+                    prefix,
+                )?);
+            }
+        }
+    }
+    out["proof_evidence_refs"] = refs.into();
+    Ok(out)
 }
 
 /// Verify a [`VerificationReceipt`] against the live files under `repo_root`,
@@ -3645,7 +3776,7 @@ mod tests {
             allowed_axioms: STANDARD_AXIOMS.iter().map(|s| s.to_string()).collect(),
         };
         match audit_claims_and_compare(stdout, &spec, stdout.as_bytes()) {
-            Err(AuditError::SemanticMismatch(msg)) => {
+            Err(AuditError::SemanticMismatch { detail: msg, .. }) => {
                 assert!(
                     msg.contains("non-standard axiom")
                         && msg.contains("t._native.bv_decide.ax_1_5"),
@@ -4365,6 +4496,171 @@ mod tests {
         }
     }
 
+    // The kernel renderings are those of `Lean.Kernel.Exception.toMessageData`
+    // in the pinned toolchain's `Lean/Message.lean`.
+    fn failed_step(stdout: String) -> CmdOutcome {
+        CmdOutcome {
+            success: false,
+            exit_code: 1,
+            timed_out: false,
+            killed_by_signal: false,
+            stdout,
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            pipes_open: false,
+        }
+    }
+
+    fn json_error(data: &str) -> String {
+        serde_json::json!({"severity": "error", "kind": "[anonymous]", "data": data}).to_string()
+    }
+
+    #[test]
+    fn kernel_resource_failures_are_not_rejections() {
+        let genuine = json_error(
+            "Type mismatch\n  x\nhas type\n  Nat\nbut is expected to have type\n  String",
+        );
+        for resource in [
+            "(kernel) deterministic timeout",
+            "(kernel) excessive memory consumption detected",
+            "(kernel) deep recursion detected, use `set_option maxRecDepth <num>` to increase the limit",
+            "(kernel) interrupted",
+        ] {
+            let alone = failed_step(json_error(resource));
+            let err = classify_negative_lean_json("m", "lean M", &alone, &[]);
+            assert!(
+                matches!(err, Err(VerifyError::NegativeMismatch { .. })),
+                "handwritten credited {resource:?}: {err:?}"
+            );
+            // A genuine rejection beside it does not make the run conclusive.
+            let mixed = failed_step(format!("{genuine}\n{}", json_error(resource)));
+            assert!(
+                classify_negative_lean_json("m", "lean M", &mixed, &[]).is_err(),
+                "handwritten credited a run containing {resource:?}"
+            );
+            let audit = failed_step(format!("M.lean:1:0: error: {resource}\n"));
+            assert!(
+                classify_negative_lean_outcome("m", "lean M", &audit, None).is_err(),
+                "audit credited {resource:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_listed_kernel_type_errors_are_rejections() {
+        for rejection in [
+            "(kernel) declaration type mismatch, 't' has type\n  Nat\nbut it is expected to have type\n  String",
+            "(kernel) declaration type mismatch",
+            "(kernel) declaration has metavariables 't'",
+            "(kernel) declaration has free variables 't', expression: \n  x",
+            "(kernel) function expected\n  f a",
+            "(kernel) type expected\n  a",
+            "(kernel) let-declaration type mismatch 'x'",
+            "(kernel) type mismatch at\n  a",
+            "(kernel) application type mismatch\n  f a\nargument has type\n  Nat\nbut function has type\n  String → Nat",
+            "(kernel) invalid projection\n  a",
+            "(kernel) type of theorem 't' is not a proposition\n  Nat",
+        ] {
+            let out = failed_step(json_error(rejection));
+            let credited = classify_negative_lean_json("m", "lean M", &out, &[]);
+            assert!(matches!(credited, Ok(Some(_))), "{rejection:?}: {credited:?}");
+        }
+        // Name collisions and free-form kernel exceptions refute no proof.
+        for other in [
+            "(kernel) constant has already been declared 't'",
+            "(kernel) compiler failed to check the declaration",
+        ] {
+            let out = failed_step(json_error(other));
+            assert!(
+                classify_negative_lean_json("m", "lean M", &out, &[]).is_err(),
+                "credited {other:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn index_differences_name_only_what_changed() {
+        let claim = |theorem: &str, statement: &str, axioms: &[&str], deps: &[&str]| {
+            serde_json::json!({
+                "theorem": theorem, "statement": statement, "axioms": axioms,
+                "directSelectedDependencies": deps
+            })
+        };
+        let index = |claims: Vec<Value>| -> RawProofIndex {
+            serde_json::from_value(serde_json::json!({"lean": "4.36.0", "claims": claims})).unwrap()
+        };
+        let expected = index(vec![
+            claim("kept", "kept_prop", &["Quot.sound"], &["kept_dep"]),
+            claim("edited", "p", &["propext", "Quot.sound"], &["kept"]),
+            claim("gone", "q", &[], &[]),
+        ]);
+        let actual = index(vec![
+            claim("kept", "kept_prop", &["Quot.sound"], &["kept_dep"]),
+            claim("edited", "r", &["propext", "Classical.choice"], &["kept"]),
+            claim("new", "s", &[], &[]),
+        ]);
+        assert_eq!(
+            index_differences(&actual, &expected),
+            [
+                "theorem edited: statement changed\nfrom: p\nto: r",
+                "theorem edited: axioms changed, added [Classical.choice], removed [Quot.sound]",
+                "theorem gone: claim removed",
+                "theorem new: claim added",
+            ]
+        );
+    }
+
+    #[test]
+    fn evidence_refs_need_a_proved_verdict_and_every_control_passed() {
+        let cite = |verdict: &str, declared: usize, checked: usize, passed: usize| {
+            let receipt: VerificationReceipt = serde_json::from_value(serde_json::json!({
+                "schema": PROOF_RECEIPT_SCHEMA,
+                "manifest_path": "verify.toml",
+                "manifest_sha256": "0",
+                "source_shas": {},
+                "toolchain": {
+                    "pinned_toolchain_file": "lean-toolchain",
+                    "lean_version": "4.36.0",
+                    "aeneas_pin": DEFAULT_AENEAS_PIN
+                },
+                "obligation_digest": "0",
+                "claims": [{
+                    "theorem": "t", "statement": "p", "axioms": [],
+                    "direct_selected_dependencies": []
+                }],
+                "axioms_union": [],
+                "negatives_declared": declared,
+                "negatives_checked": checked,
+                "negatives_passed": passed,
+                "verdict": verdict,
+                "receipt_sha256": "0123456789abcdef"
+            }))
+            .unwrap();
+            receipt_with_proof_evidence(&receipt, |path, theorem, sha| {
+                Ok(format!("{path}#{theorem}@{sha}"))
+            })
+            .unwrap()
+        };
+        for complete in [cite("proved", 2, 2, 2), cite("proved", 0, 0, 0)] {
+            assert_eq!(
+                complete["proof_evidence_refs"],
+                serde_json::json!(["verify.toml#t@0123456789ab"])
+            );
+            assert!(complete.get("proof_evidence_withheld").is_none());
+        }
+        for (withheld, reason) in [
+            (cite("typechecked", 2, 2, 2), "not \"proved\""),
+            (cite("proved", 2, 0, 0), "0 of 2 negative controls ran"),
+            (cite("proved", 2, 1, 1), "1 of 2 negative controls ran"),
+            (cite("proved", 2, 2, 1), "1 of 2 negative controls passed"),
+        ] {
+            assert_eq!(withheld["proof_evidence_refs"], serde_json::json!([]));
+            let text = withheld["proof_evidence_withheld"].as_str().unwrap();
+            assert!(text.contains(reason), "{text}");
+        }
+    }
+
     #[test]
     fn bounded_command_handles_max_timeout_and_setsid_pipe_holder() {
         let dir = tempfile::tempdir().unwrap();
@@ -4538,7 +4834,7 @@ config = "comp/config.json"
         let diff = r#"{"lean":"4.36.0","claims":[{"theorem":"t","statement":"False","axioms":[],"directSelectedDependencies":[]}]}"#;
         assert!(matches!(
             audit_claims_and_compare(diff, &spec, exp),
-            Err(AuditError::SemanticMismatch(_))
+            Err(AuditError::SemanticMismatch { .. })
         ));
     }
 }

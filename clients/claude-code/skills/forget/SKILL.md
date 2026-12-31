@@ -12,7 +12,7 @@ allowed-tools: mcp__brains__think, mcp__brains__forget, mcp__plugin_braind_brain
   when it can).
 - **Tools:** `think` (read it and what cites it), `forget`.
 - **Confirm with the user:** every forget, with its reason; `hard: true`
-  (physical removal at compaction) only when the user asks for it.
+  (erases the content, irreversibly) only when the user asks for it.
 - **Never:** forget a record because it is inconvenient, or without
   checking its backlinks.
 

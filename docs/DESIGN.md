@@ -138,7 +138,7 @@ Plus two vector columns (not in the JSON export of the record, recomputable):
 - `vector`: `FixedSizeList<f32, D>` — dense document embedding (D ≥ 768, §5.1)
 - `token_vectors`: `List<FixedSizeList<f32, Dt>>` — ColBERT per-token embeddings for MaxSim reranking
 
-Long bodies are chunked — recursive structure-aware splitting (headings → paragraphs → sentences) targeting ~200–300 tokens with **zero overlap**, per the fragmentation research ([docs/research/fragmentation.md](research/fragmentation.md); code splits at function/impl boundaries) — into child rows sharing a `record_id`; each chunk carries its index and a **heading breadcrumb** (the section path it fell under). Retrieval matches chunks; what gets *returned* is kind-dependent: atomic kinds return their whole (contractually small, §3.3) body, while `source` and other long records return the matched chunk in an envelope with expansion affordances — see §5.6.
+Long bodies are chunked — recursive structure-aware splitting (headings → paragraphs and fences → sentences → lines → words → characters) targeting ~200–300 tokens with **zero overlap**, per the fragmentation research ([docs/research/fragmentation.md](research/fragmentation.md); code splits at function/impl boundaries) — into child rows sharing a `record_id`. Chunk text is a verbatim slice of the body (heading lines included), and no chunk exceeds 300 tokens as priced by the conservative `TokenCounter`. The encoders refuse a document longer than their 512-token window instead of truncating it; only queries are truncated. The chunk bound is an estimate of the tokenizer, so a rare chunk still lands over the window: the write path embeds it as consecutive windows that cover all of it (its token matrix is the windows' matrices in order, its dense vector their length-weighted mean), so it stays one searchable chunk and nothing is cut off. Each chunk carries its index and a **heading breadcrumb** (the section path it fell under). Retrieval matches chunks; what gets *returned* is kind-dependent: atomic kinds return their whole (contractually small, §3.3) body, while `source` and other long records return the matched chunk in an envelope with expansion affordances — see §5.6.
 
 The non-content fields are the record's **ranking and lifecycle metadata** — every one of them has a defined consumer, so nothing is tracked for its own sake:
 
@@ -273,7 +273,7 @@ query ──► embed_query (bge-m3) ──► Lance ANN top-K (K=100, filtered:
 
 - Document token vectors are computed at write time and stored in the `token_vectors` column, so reranking is pure math (a batched matmul + rowmax + sum — implemented in candle, no model forward pass for documents at query time). Only the query is ColBERT-encoded per call.
 - If Lance's native multivector/MaxSim search is available in the Rust crate at build time we use it; otherwise MaxSim runs in-process over the K candidates. Either way the interface and scores are identical — this is an implementation detail behind `Reranker`.
-- Final score blends rerank score with record priors: `score' = maxsim_z * w1 + confidence * w2 + recency_decay * w3 + utility * w4` (weights in config; defaults 0.7/0.1/0.1/0.1). `utility` is the feedback-driven prior from §5.5, maintained as an exponentially-weighted moving average over feedback outcomes (`used` = 1.0, `stale` = 0.25, `misleading` = 0.0; α and the neutral resting value in config) that decays toward neutral in the absence of feedback — records that repeatedly helped rank above records that merely match, but old credit fades and one bad outcome doesn't erase a helpful history. The recency term keeps brand-new records competitive against high-utility incumbents.
+- Final score blends the rerank score and the first-stage dense score with record priors: `score' = maxsim_z * w1 + dense_z * w2 + confidence * w3 + recency_decay * w4 + utility * w5`, both relevance terms z-scored over the candidate pool. Relevance holds 0.7 and each prior 0.1. How the 0.7 is split is a measured property of the encoder pair: with bge-m3 the dense score holds 0.30 and MaxSim 0.40, because the two encoders are of comparable strength and miss different things, and reranking alone scored below the dense stage it reranks; a dense model that has not been measured against the reranker has no share (`brain_embed::dense_rank_share`), so its candidates are reranked on MaxSim alone. `utility` is the feedback-driven prior from §5.5, maintained as an exponentially-weighted moving average over feedback outcomes (`used` = 1.0, `stale` = 0.25, `misleading` = 0.0; α and the neutral resting value in config) that decays toward neutral in the absence of feedback — records that repeatedly helped rank above records that merely match, but old credit fades and one bad outcome doesn't erase a helpful history. The recency term keeps brand-new records competitive against high-utility incumbents.
 - Cross-brain queries fan out per attached brain in parallel, then merge candidates before the rerank stage so ColBERT ranks one unified pool (per-brain score normalization via z-scores).
 - Every returned record gets `access_count += 1` and a journal access entry (async, off the read path — reads never take the write lock; see §6).
 
@@ -332,7 +332,7 @@ The scarcest resource in the search loop is not retrieval latency — it's the *
 
 **1. Result envelopes.** `think` returns envelopes, not documents: title, kind, topics, brain attribution, score, confidence/staleness flags, an evidence summary, leads — and an **excerpt**. For atomic kinds the excerpt *is* the body (their §3.3 contract requires atomic bodies, so they're inherently envelope-sized). For `source` and other chunked records it's the matched chunk with its heading breadcrumb (`"Qwen3 tech report › 4 Evaluation › 4.2 Long-context"`), which tells the agent where it landed inside the document without shipping the document.
 
-**2. Response budget.** `think` takes `budget_tokens` (default 4k, config). The server assembles results best-first until the budget is spent, then stops and says so: `truncated: true`, plus a cursor. An agent with a tight context asks for a smaller budget; nothing is silently dropped.
+**2. Response budget.** `think` takes `budget_tokens` (by default sized to the requested page, never below 4k). The server assembles results best-first until the budget is spent, then stops and says so: `truncated: true`, plus a cursor. An agent with a tight context asks for a smaller budget; nothing is silently dropped.
 
 **3. Paging.** The ranked candidate list for a query is computed once against a pinned Lance dataset version (an MVCC as-of read), and the returned `cursor` pages deeper into *that* list — page two is ranks 9–16 of the same ranking, stable even while writers land new records. Cursors are session-scoped and expire with the session's idle TTL (§8.3).
 
@@ -854,10 +854,29 @@ interactive session; that value is the
 `off`/`seam`: shim selects the seam adapter. `on`: adapter selected from
 harness label + launch facts (`select_adapter`); unverified launches fall
 back to seam (stderr note for agy/claude only today — a loud attach-time
-notice for every unverified launch is an open gap, §15.5). Retention is
-designed to reuse the frozen live window (90 days / 100,000 events per
-source, A7) with no second cap; the store helpers exist but archival /
-loud cap-overrun wiring is not yet connected (§15.5).
+notice for every unverified launch is an open gap, §15.5). Retention
+reuses the frozen live window (90 days / 100,000 events per source, A7)
+with no second cap. Age runs from admission to the log. An event a
+durable consumer is owed (a retained, non-ended session or role
+subscription, or a durable group) and whose checkpoint has not passed it
+stays live past the age half. The count half bounds that hold: when it
+forces an owed event out, the same transaction appends an overrun notice
+(class `blocker`) to the log, addressed to the session, role or group
+and naming the archived events. One notice is written per checkpoint
+position; events forced out later from the same position are named by
+the archive resync on the next inbox pull.
+
+A checkpoint ahead of the log head (the log was restored from an older
+copy, or lost its tail) is not caught up. Opening the brain lowers it to
+the surviving head, so events appended at the reused seqs are delivered,
+and the session's next pull is refused with a resync naming both
+positions.
+
+An archive resync counts as told only once the inbox pull or the pulled
+digest has named the archived event ids (up to 100 per notice; the next
+pull names the rest). The envelope digest and the event stream carry a
+one-line pointer to the inbox; the stream replays past a gap it has
+pointed at, but an ack cannot cross an archived event no pull has named.
 
 ### 15.3 Role lifecycle (A4)
 
@@ -905,6 +924,30 @@ N3 WakeDispatcher. Daemon drill: `crates/braind/tests/group_wiring.rs`
 advances group cursor→restart persistence→next message; stream
 assignee-only + WakeDispatcher dispatch).
 
+An assignment is offered to one member at a time: the first live member
+by name. When an assignment lapses (its lease runs out unsettled) or is
+released (the assignee's agent ends), the pick moves to the next live
+member after that one, wrapping round, and stays there until it lapses
+in turn; a sole live member keeps being offered the event. A member
+whose stream merely drops keeps its assignment until the lease runs out.
+The pick is volatile like membership and leases.
+
+A group checkpoint behind an archived event it owes cannot be settled
+across it silently. The ack is refused with a resync that names the
+archived events (up to 100 per refusal, oldest first) and, in the same
+publish, moves the group checkpoint past exactly the ones named, short
+of any owed event still live. Retrying the ack names the rest, then
+settles. Members' pulls stop reporting what the group checkpoint has
+passed. An archived event that only a group filter matches is owed to
+the group, never to a member's own cursor, so one that is no group copy
+(presence) raises no notice.
+
+A group filter is one namespace over brain names and tags, so a member's
+replay reaches back to the group checkpoint in every source its cursor
+names, whether or not a brain of the filter's name exists. Delivery
+re-checks names and tags per event, and what the member already settled
+on its own cursor is not redelivered.
+
 Failure semantics (proven where named): adapter exit 0 with a warning,
 or timeout, is `unknown`, never success (`wake.rs` tests). Protected
 events (blocker/delegation/owner_question/completion) are retained in
@@ -929,7 +972,9 @@ is detected by the separate exit monitor; events remain unacked.
 5. `BRAIND_SHIM_SESSION_ID` is not propagated to the supervised child
    by `spawn_supervised`, so supervised shared-session MCP settlement
    is not drill-verified.
-6. A7 retention helpers not wired into archival / cap-overrun notice.
+6. ~~A7 retention helpers not wired into archival / cap-overrun
+   notice.~~ Done: the daemon's sweep holds durable checkpoints and
+   appends the overrun notice (§15.2).
 
 MQTT (N4): rumqttd is rejected as core and deferred as an edge bridge —
 decision record `plan/braind-next:01M9MK0PCPSR7FT6N8JZ0NNA4B` (spike

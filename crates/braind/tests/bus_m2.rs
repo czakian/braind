@@ -940,22 +940,17 @@ fn pub_eid(n: u128) -> String {
     ulid::Ulid::from(n).to_string()
 }
 
-/// Append straight into `room` with a source `created_at` 89 days in
-/// the past (inside the 90-day live window, so the append itself
-/// keeps it live): the outbox publisher stamps the SOURCE mutation's
-/// time, so a late publish is an old-`created_at` row with a HIGH
-/// seq that a LATER age sweep archives while lower seqs stay live.
+/// Append straight into `room`, admitted 89 days in the past (inside
+/// the 90-day live window, so the row stays live): the historical
+/// append form admits at the source time, giving an old row with a
+/// HIGH seq that a LATER age sweep archives while lower seqs stay
+/// live.
 async fn append_aged(st: &AppState, n: u128, body: &str) -> String {
     let room = BrainName::parse("room").unwrap();
     let brain = st.brain(&room).await.unwrap();
     let mut ev = brain_store::NewEvent::new(pub_eid(n), brain_store::EventClass::Chat, body);
     ev.created_at = Some((chrono::Utc::now() - chrono::Duration::days(89)).to_rfc3339());
-    brain
-        .partition
-        .bus()
-        .append_with_caps(&ev, &st.config.bus.caps(), chrono::Utc::now())
-        .unwrap()
-        .event_id
+    brain.partition.bus().append(&ev).unwrap().event_id
 }
 
 /// The age-based retention sweep two days on: archives exactly the
@@ -1179,4 +1174,445 @@ async fn item69_subscription_change_resets_told_archive_floor() {
     ack_page(&st, "sess-a", &page).await;
     let after = dispatch(&st, "sess-a", "bus", json!({ "op": "inbox" })).await;
     assert!(inbox_items(&after).is_empty(), "{after}");
+}
+
+// ── retention: durable checkpoints hold what they have not passed ──
+
+fn test_state_keeping(home: &std::path::Path, live_max_events: u64) -> Arc<AppState> {
+    let embedder = Arc::new(HashEmbedder::new(64));
+    let mut config = Config::default();
+    config.origin.user = Some("tester".into());
+    config.origin.host = Some("testhost".into());
+    config.bus.burst = 1_000_000;
+    config.bus.rate_per_min = 1_000_000;
+    config.bus.live_max_events = live_max_events;
+    AppState::open(BraindHome::new(home), config, embedder.clone(), embedder).unwrap()
+}
+
+/// `room`'s head seq.
+async fn room_head(st: &AppState) -> i64 {
+    let room = st.brain(&BrainName::parse("room").unwrap()).await.unwrap();
+    room.partition.bus().head_seq().unwrap()
+}
+
+/// Register `sess-pub` and `sess-sub` (with `subs`), publish until
+/// `room`'s head is 40, and settle everything for `sess-sub`.
+async fn settle_sub_at_40(st: &AppState, subs: &[&str]) {
+    register(st, "sess-pub", &["room"], &["elsewhere/"], None).await;
+    register(st, "sess-sub", &["room"], subs, None).await;
+    while room_head(st).await < 40 {
+        publish_chat(st, "sess-pub", "settled history", json!([])).await;
+    }
+    loop {
+        let page = dispatch(st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+        if inbox_items(&page).is_empty() {
+            break;
+        }
+        ack_page(st, "sess-sub", &page).await;
+    }
+    assert_eq!(checkpoint_of(st, "sess-sub"), 40);
+}
+
+/// The one-source checkpoint position of `session`.
+fn checkpoint_of(st: &AppState, session: &str) -> i64 {
+    let blob = st.session(session).cursor_blob.expect("checkpoint");
+    let cursor = brain_store::Cursor::decode(&blob).unwrap();
+    *cursor.positions().values().next().expect("one source")
+}
+
+/// An event admitted to `room` 91 days ago: past the age half of
+/// the live window the moment it is swept.
+async fn append_expired(st: &AppState, n: u128, body: &str) -> String {
+    let room = st.brain(&BrainName::parse("room").unwrap()).await.unwrap();
+    let mut ev = brain_store::NewEvent::new(pub_eid(n), brain_store::EventClass::Chat, body);
+    ev.created_at = Some((chrono::Utc::now() - chrono::Duration::days(91)).to_rfc3339());
+    // The historical append form admits at the source time.
+    room.partition.bus().append(&ev).unwrap().event_id
+}
+
+/// Pull until a page arrives, returning the resync notices met on
+/// the way and every delivered item.
+async fn pull_through_notices(st: &AppState, session: &str) -> (Vec<String>, Vec<Value>) {
+    let mut notices = Vec::new();
+    for _ in 0..4 {
+        match tools::dispatch(st, session, "bus", json!({ "op": "inbox", "limit": 200 })).await {
+            Ok(page) => return (notices, inbox_items(&page).clone()),
+            Err(e) => notices.push(e.to_string()),
+        }
+    }
+    panic!("inbox keeps refusing: {notices:?}");
+}
+
+fn overrun_notices(items: &[Value]) -> Vec<&str> {
+    items
+        .iter()
+        .filter_map(|i| i["preview"].as_str())
+        .filter(|p| p.starts_with("retention overrun"))
+        .collect()
+}
+
+#[tokio::test]
+async fn retention_holds_an_unsettled_event_past_the_retention_age() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    settle_sub_at_40(&st, &["room"]).await;
+    let owed = append_expired(&st, 9201, "owed past the retention age").await;
+    assert_eq!(room_head(&st).await, 41);
+
+    let report = st.publish_outbox_once().await;
+    assert!(report.failures.is_empty(), "{report:?}");
+
+    let (notices, items) = pull_through_notices(&st, "sess-sub").await;
+    assert!(notices.is_empty(), "nothing was lost: {notices:?}");
+    assert!(
+        items.iter().any(|i| i["event_id"] == json!(owed)),
+        "the held event is delivered: {items:?}"
+    );
+
+    // Once settled, the hold is released and the age half applies.
+    dispatch(
+        &st,
+        "sess-sub",
+        "bus",
+        json!({ "op": "ack", "event_ids": [owed] }),
+    )
+    .await;
+    let room = st.brain(&BrainName::parse("room").unwrap()).await.unwrap();
+    assert!(room
+        .partition
+        .bus()
+        .get(&owed)
+        .unwrap()
+        .unwrap()
+        .archived_at
+        .is_some());
+}
+
+#[tokio::test]
+async fn retention_overrun_notifies_the_consumer_naming_the_lost_events() {
+    let home = tempfile::tempdir().unwrap();
+    let lost = {
+        let st = test_state(home.path());
+        settle_sub_at_40(&st, &["room"]).await;
+        let lost = publish_chat(&st, "sess-pub", "about to overrun", json!([])).await;
+        publish_chat(&st, "sess-pub", "newer", json!([])).await;
+        publish_chat(&st, "sess-pub", "newest", json!([])).await;
+        lost
+    };
+    // The count half of the window now holds only the newest two, so
+    // the checkpoint at 40 can no longer be served from it.
+    let st = test_state_keeping(home.path(), 2);
+    st.brain(&BrainName::parse("room").unwrap()).await.unwrap();
+    let report = st.publish_outbox_once().await;
+    assert!(report.failures.is_empty(), "{report:?}");
+    let room = st.brain(&BrainName::parse("room").unwrap()).await.unwrap();
+    assert!(room
+        .partition
+        .bus()
+        .get(&lost)
+        .unwrap()
+        .unwrap()
+        .archived_at
+        .is_some());
+
+    let (_, items) = pull_through_notices(&st, "sess-sub").await;
+    let overruns = overrun_notices(&items);
+    assert_eq!(overruns.len(), 1, "one notice per checkpoint: {items:?}");
+    assert!(overruns[0].contains("seq 41"), "{overruns:?}");
+    assert!(
+        overruns[0].contains(&format!("room:events:{lost}")),
+        "{overruns:?}"
+    );
+    // The notice is the owner's alone, and settles like any event.
+    let (_, others) = pull_through_notices(&st, "sess-pub").await;
+    assert!(overrun_notices(&others).is_empty(), "{others:?}");
+    let to_ack: Vec<&Value> = items.iter().map(|i| &i["event_id"]).collect();
+    dispatch(
+        &st,
+        "sess-sub",
+        "bus",
+        json!({ "op": "ack", "event_ids": to_ack }),
+    )
+    .await;
+    let after = dispatch(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    assert!(inbox_items(&after).is_empty(), "{after}");
+}
+
+#[tokio::test]
+async fn retention_overrun_notifies_a_durable_group() {
+    let home = tempfile::tempdir().unwrap();
+    {
+        let st = test_state(home.path());
+        register(&st, "sess-pub", &["room"], &["elsewhere/"], None).await;
+        register(&st, "sess-worker", &["room"], &["group:workers=room"], None).await;
+        for i in 0..3 {
+            publish_chat(&st, "sess-pub", &format!("group work {i}"), json!([])).await;
+        }
+    }
+    let st = test_state_keeping(home.path(), 2);
+    st.brain(&BrainName::parse("room").unwrap()).await.unwrap();
+    st.publish_outbox_once().await;
+
+    let (_, items) = pull_through_notices(&st, "sess-worker").await;
+    let overruns = overrun_notices(&items);
+    assert_eq!(overruns.len(), 1, "{items:?}");
+    assert!(overruns[0].contains("group:workers"), "{overruns:?}");
+    // It is addressed work for the members, never a group claim.
+    let notice = items
+        .iter()
+        .find(|i| i["preview"].as_str().unwrap().starts_with("retention"))
+        .unwrap();
+    assert!(notice["generation"].is_null(), "{notice}");
+    dispatch(
+        &st,
+        "sess-worker",
+        "bus",
+        json!({ "op": "ack", "event_ids": [notice["event_id"]] }),
+    )
+    .await;
+}
+
+// ── a checkpoint ahead of the head is a lost log tail ──
+
+/// Cut `room`'s log back to `head`, as restoring an older copy of
+/// its state file would: the later rows and their receipts are gone
+/// and the sequence restarts after `head`.
+fn lose_log_tail(home: &std::path::Path, head: i64) {
+    let conn = rusqlite::Connection::open(home.join("brains/room/state.sqlite")).unwrap();
+    for table in ["bus_acks", "bus_event_tags"] {
+        conn.execute(
+            &format!(
+                "DELETE FROM {table} WHERE event_id IN \
+                 (SELECT event_id FROM bus_events WHERE seq > ?1)"
+            ),
+            [head],
+        )
+        .unwrap();
+    }
+    conn.execute("DELETE FROM bus_events WHERE seq > ?1", [head])
+        .unwrap();
+    conn.execute(
+        "UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'bus_events'",
+        [head],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_lost_log_tail_resyncs_and_replays_events_at_reused_seqs() {
+    let home = tempfile::tempdir().unwrap();
+    let acked_through = {
+        let st = test_state(home.path());
+        register(&st, "sess-pub", &["room"], &["elsewhere/"], None).await;
+        register(&st, "sess-sub", &["room"], &["room"], None).await;
+        for i in 0..5 {
+            publish_chat(&st, "sess-pub", &format!("before {i}"), json!([])).await;
+        }
+        let page = dispatch(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+        ack_page(&st, "sess-sub", &page).await;
+        checkpoint_of(&st, "sess-sub")
+    };
+    let survived = acked_through - 3;
+    lose_log_tail(home.path(), survived);
+
+    let st = test_state(home.path());
+    // Published BEFORE the subscriber returns, onto reused seqs.
+    let one = publish_chat(&st, "sess-pub", "after one", json!([])).await;
+    let two = publish_chat(&st, "sess-pub", "after two", json!([])).await;
+    assert!(room_head(&st).await < acked_through);
+
+    // A digest reports the loss without consuming the notice.
+    let digest = st.envelope_digest("sess-sub").await.unwrap_err();
+    assert!(digest.to_string().contains("log tail lost"), "{digest}");
+
+    let notice = dispatch_err(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    assert!(
+        notice.contains(&format!("seq {acked_through}"))
+            && notice.contains(&format!("seq {survived}")),
+        "names the checkpoint and the surviving head: {notice}"
+    );
+    let page = dispatch(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(inbox_ids(&page), vec![one.as_str(), two.as_str()], "{page}");
+    ack_page(&st, "sess-sub", &page).await;
+    assert_eq!(checkpoint_of(&st, "sess-sub"), survived + 2);
+}
+
+#[tokio::test]
+async fn a_checkpoint_ahead_of_the_head_resyncs_once() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-pub", &["room"], &["elsewhere/"], None).await;
+    register(&st, "sess-sub", &["room"], &["room"], None).await;
+    publish_chat(&st, "sess-pub", "one", json!([])).await;
+    let page = dispatch(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    ack_page(&st, "sess-sub", &page).await;
+    let head = room_head(&st).await;
+    let room = st.brain(&BrainName::parse("room").unwrap()).await.unwrap();
+    let ahead = brain_store::Cursor::new().with_recovery_position(
+        &room.canonical,
+        head + 20,
+        &room.partition.bus().source_incarnation().unwrap(),
+    );
+    st.update_session("sess-sub", |s| s.cursor_blob = Some(ahead.encode()))
+        .unwrap();
+
+    let notice = dispatch_err(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    assert!(notice.contains(&format!("seq {}", head + 20)), "{notice}");
+    assert!(notice.contains(&format!("seq {head}")), "{notice}");
+    let empty = dispatch(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    assert!(inbox_items(&empty).is_empty(), "{empty}");
+    let next = publish_chat(&st, "sess-pub", "next", json!([])).await;
+    let page = dispatch(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(inbox_ids(&page), vec![next.as_str()], "{page}");
+}
+
+#[tokio::test]
+async fn a_lost_log_tail_lowers_the_group_checkpoint() {
+    let home = tempfile::tempdir().unwrap();
+    {
+        let st = test_state(home.path());
+        register(&st, "sess-pub", &["room"], &["elsewhere/"], None).await;
+        register(&st, "sess-worker", &["room"], &["group:workers=room"], None).await;
+        publish_chat(&st, "sess-pub", "settled work", json!([])).await;
+        for _ in 0..4 {
+            let page = dispatch(&st, "sess-worker", "bus", json!({ "op": "inbox" })).await;
+            let Some(item) = inbox_items(&page)
+                .iter()
+                .find(|i| i["settlement_target"] == json!("group:workers"))
+                .cloned()
+            else {
+                break;
+            };
+            dispatch(
+                &st,
+                "sess-worker",
+                "bus",
+                json!({ "op": "ack", "event_ids": [item["event_id"]],
+                        "target": "group:workers", "generation": item["generation"] }),
+            )
+            .await;
+        }
+    }
+    let settled_head = {
+        let st = test_state(home.path());
+        room_head(&st).await
+    };
+    lose_log_tail(home.path(), settled_head - 1);
+
+    let st = test_state(home.path());
+    let fresh = publish_chat(&st, "sess-pub", "work at a reused seq", json!([])).await;
+    assert_eq!(room_head(&st).await, settled_head);
+    let (notices, items) = pull_through_notices(&st, "sess-worker").await;
+    assert!(
+        notices.iter().any(|n| n.contains(&format!(
+            "checkpoint at seq {settled_head} in room is ahead of the head at seq {}",
+            settled_head - 1
+        ))),
+        "{notices:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|i| i["event_id"] == json!(fresh)
+                && i["settlement_target"] == json!("group:workers")),
+        "{items:?}"
+    );
+}
+
+// ── a resync notice is told only by a surface that carries it ──
+
+#[tokio::test]
+async fn envelope_and_stream_sightings_leave_the_resync_notice_owed() {
+    use braind::bus::EventSource;
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-pub", &["room"], &["elsewhere/"], None).await;
+    register(&st, "sess-sub", &["room"], &["room"], None).await;
+    let mut archived = Vec::new();
+    for i in 0..12 {
+        archived.push(publish_chat(&st, "sess-pub", &format!("old {i}"), json!([])).await);
+    }
+    archive_room_but(&st, 0).await;
+
+    // The envelope digest points at the inbox, naming no id.
+    let envelope = st.envelope_digest("sess-sub").await.unwrap_err();
+    let braind::bus::BusError::ResyncRequired { reason, .. } = envelope else {
+        panic!("expected a resync, got {envelope}");
+    };
+    let pointer = braind::bus::render_resync_envelope(&reason);
+    // Twelve chats and the two registration presence deltas.
+    assert!(pointer.contains("14 archived events;"), "{pointer}");
+    assert!(pointer.contains("pull the inbox"), "{pointer}");
+    assert!(!pointer.contains(":events:"), "{pointer}");
+    // The stream sees the gap once, then delivers live events.
+    let refusal = st
+        .subscribe("sess-sub", &["room".to_string()], None)
+        .await
+        .err()
+        .expect("the stream reports the gap");
+    assert!(refusal.to_string().contains("archived event"), "{refusal}");
+    let live = publish_chat(&st, "sess-pub", "live", json!([])).await;
+    let mut stream = st
+        .subscribe("sess-sub", &["room".to_string()], None)
+        .await
+        .expect("an announced gap does not refuse the stream again");
+    let delivered = stream.recv().await.expect("a frame").expect("live event");
+    assert_eq!(delivered.event.event_id, live);
+
+    let notice = dispatch_err(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    for id in &archived {
+        assert!(
+            notice.contains(&format!("room:events:{id}")),
+            "the pull names {id}: {notice}"
+        );
+    }
+    let page = dispatch(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    assert_eq!(inbox_ids(&page), vec![live.as_str()], "{page}");
+    ack_page(&st, "sess-sub", &page).await;
+}
+
+#[tokio::test]
+async fn a_notice_too_long_for_one_pull_names_the_rest_on_the_next() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-pub", &["room"], &["elsewhere/"], None).await;
+    register(&st, "sess-sub", &["room"], &["room"], None).await;
+    let mut archived = Vec::new();
+    for i in 0..130 {
+        archived.push(publish_chat(&st, "sess-pub", &format!("old {i}"), json!([])).await);
+    }
+    archive_room_but(&st, 0).await;
+
+    let first = dispatch_err(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    let second = dispatch_err(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    for id in &archived {
+        let needle = format!("room:events:{id}");
+        assert!(
+            first.contains(&needle) != second.contains(&needle),
+            "{id} is named exactly once"
+        );
+    }
+    let page = dispatch(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    assert!(inbox_items(&page).is_empty(), "{page}");
+}
+
+#[tokio::test]
+async fn a_live_event_below_the_told_floor_still_gets_a_notice_when_archived() {
+    let home = tempfile::tempdir().unwrap();
+    let st = test_state(home.path());
+    register(&st, "sess-pub", &["room"], &["elsewhere/"], None).await;
+    register(&st, "sess-sub", &["room"], &["room"], None).await;
+    let low = publish_chat(&st, "sess-pub", "low, still live", json!([])).await;
+    let high = append_aged(&st, 9301, "high, aged").await;
+    sweep_aged(&st).await;
+
+    let notice = dispatch_err(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    assert!(notice.contains(&high), "{notice}");
+    assert!(!notice.contains(&low), "{notice}");
+
+    publish_chat(&st, "sess-pub", "newer", json!([])).await;
+    archive_room_but(&st, 1).await;
+    let second = dispatch_err(&st, "sess-sub", "bus", json!({ "op": "inbox" })).await;
+    assert!(second.contains(&format!("room:events:{low}")), "{second}");
+    assert!(!second.contains(&high), "{second}");
 }

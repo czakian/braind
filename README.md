@@ -29,7 +29,7 @@ For standalone Lean 4 setup/verification without republishing the daemon, run
 Run `./install.sh --lean4 --verify-braind` to re-extract and check the
 [bus cursor, cross-partition search, ColBERT, budget, consensus, triage, and freshness proofs](verification/README.md)
 against the Rust in this checkout. `verification/verify.toml` declares the closed input set
-with **37 audited claims** and **18 negative-control mutants** (committed alongside the code
+with **37 audited claims** and **25 negative-control mutants** (committed alongside the code
 with `lean-toolchain`, handwritten `.lean`, and `index.json`; generated `.llbc`, Aeneas `.lean`,
 and `.olean` stay ephemeral).
 
@@ -104,7 +104,7 @@ The v1 design ([docs/DESIGN-v1.md](docs/DESIGN-v1.md)), revised 2026-09-07:
 | Reviewer skills for Claude Code, Codex, agy and Muse: one canonical `agent-review` skill (JSON request/result) with `codex-review` / `claude-review` / `gemini-review` / `muse-review` aliases, multi-turn headless runner, central config, `seeds/review` procedures (`install.sh --agents`; [clients/review/](clients/review/)) | ✅ |
 | Storage (SQLite + Lance), catalog, thin daemon runtime, plan ledger, collections + read-only SQL, view descriptors | ✅ v1 |
 | Shared global instructions: repo-root `AGENTS.md` installed to `~/.agents/AGENTS.md` on every `install.sh` run and symlinked into Muse/Claude Code (`~/.claude/CLAUDE.md`), Codex (`~/.codex/AGENTS.md`) and agy (`~/.gemini/config/AGENTS.md`) ([clients/agents/](clients/agents/)) | ✅ |
-| CLI: `braind migrate` (v0 import), `braind reembed`, `braind corpus import`, standalone `braind decide` and `braind verify`; `install.sh`; `seeds/braind` procedures | ✅ v1 (P6) |
+| CLI: `braind migrate` (v0 import), `braind reembed`, `braind maintain` (compact and prune Lance tables, daemon stopped), `braind corpus import`, standalone `braind decide` and `braind verify`; `install.sh`; `seeds/braind` procedures | ✅ v1 (P6) |
 | Client cutover: the ten skills, plugin pointed at the v1 daemon | 🔜 P7 |
 
 ## Development
@@ -115,11 +115,17 @@ binary + `include/` tree from a
 [protobuf release](https://github.com/protocolbuffers/protobuf/releases)
 into `~/.local`; set `PROTOC=` if it's not on PATH.
 
-`cargo test --workspace` · `cargo clippy --workspace --all-targets` ·
+Full gate: `cargo test --workspace` · `cargo clippy --workspace --all-targets`
+(`grpc` is a default feature of `braind`, so both cover the gRPC front-end,
+the shim and their transport tests) ·
+a test that needs a missing tool or condition (`python3`, `cargo-kani`, util-linux `script`, a
+non-root user, the parked Codex rollouts) fails; `BRAIND_ALLOW_MISSING_TEST_TOOLS=1` skips it ·
 candle: `cargo test -p brain-embed --features candle -- --ignored --test-threads=1`
-(downloads ~2.3GB of models) · evals: `cargo run -p brain-evals`
-(`-- --fixtures --gate 0.746 --nav-gate 1.0 --route-gate 0.916 --decide-gate 0.90` for the
-frozen offline retrieval floor plus the navigation, routing, and decision/triage suites;
+(downloads ~2.3GB of models) · evals: the retrieval gate is part of `cargo test --workspace`,
+which runs the frozen offline fixtures with floors nDCG@10 0.746, navigated 1.0, routed 0.916
+and decide 0.90 (see [evals/README.md](evals/README.md); `cargo run -p brain-evals --
+--fixtures --gate 0.746 --nav-gate 1.0 --route-gate 0.916 --decide-gate 0.90` prints the
+tables of the same run;
 run live probes separately without `--fixtures`:
 `cargo run -p brain-evals -- --live-decide --decide-gate 0.90`
 (unthrottled locally; upstream account spend caps apply; `--fixtures` refuses `--live-decide`) · crates: `brain-core`
@@ -135,7 +141,8 @@ trust roots in `~/.braind/prove-rs.toml` (`0600`, unknown keys refuse loudly).
 Pass `profile` (`"gemini"` or `"openai"`) for a single model, or
 `profiles: ["gemini", "openai"]` (`--profiles gemini,openai` on CLI) to submit
 the same inputs to both models side-by-side (`preflight` runs across every
-model before any API call). Live **`decide`** calls require **either** an API
+model before any API call, and `summary.shared_backends` lists profiles that
+resolve to one model and endpoint). Live **`decide`** calls require **either** an API
 key (`~/.braind/gemini_api_key` `chmod 600` / `GEMINI_API_KEY` for `gemini` /
 `gemini-decision-2`; `~/.braind/openai_api_key` `chmod 600` / `OPENAI_API_KEY`
 for `openai` / `gpt-6-luna` on `/v1/decisions` — **never** commit keys to this
@@ -158,9 +165,27 @@ default = "gemini" # or "openai" / "local" (decide only) / a named profile under
 # Optional local/self-hosted OpenAI-compatible decision model (for braind-decide only):
 # [decide.providers.local]
 # kind = "openai_compat"
-# endpoint = "http://127.0.0.1:8000/v1/chat/completions"
+# endpoint = "http://127.0.0.1:8000/v1/chat/completions" # or the base URL, ".../v1"
 # model = "<local-model-name>"
 ```
+
+Without `max_output_tokens`, an `openai_compat` request asks for an output
+limit sized to its questions and options (at least 1024); a reply cut at the
+limit is reported as truncated.
+
+With `use_logprobs = true`, an `openai_compat` answer's confidence is at most
+the probability the model gave the tokens of the number that decided it.
+
+A `[decide.providers.<name>]` table needs `kind` unless its name is `gemini`,
+`openai` or `fixture`, and a key its kind does not read is refused.
+
+A profile may set `budget = { max_rpm, max_tpm, max_rpd, max_total_tokens }`
+(omitted caps are unlimited; calls are unthrottled by default). Usage against
+finite caps is counted per quota scope (provider kind, host and key source) in
+`budget-<digest>.json` under `$BRAIND_COORD_DIR`, else
+`${XDG_STATE_HOME:-$HOME/.local/state}/braind-coord`, so `braind decide` calls
+and separate MCP servers share it (`coord_dir` in `prove-rs.toml` does not move
+it). `max_total_tokens` is cumulative until that ledger file is deleted.
 
 Proof workflow: commit `verify.toml` (`brain-verify/manifest@2`),
 `lean-toolchain`, handwritten `.lean`, `index.json`, and negative-control
@@ -171,7 +196,9 @@ fails closed), triage with `braind-prove-rs.triage` (or standalone
 `braind-prove-rs.replay` (`repo_root`, `manifest_path: "verification/verify.toml"`)
 (or standalone `braind verify replay verification/verify.toml` from this repo
 root), cite MCP `receipt.proof_evidence_refs` or CLI `proof_evidence_refs` as `EvidenceType::Proof`
-(`<rel-manifest.toml>#<Theorem>@<hex>`, ≥ 6 hex digits) in `learn`/`relearn`,
+(`<rel-manifest.toml>#<Theorem>@<hex>`, ≥ 6 hex digits) in `learn`/`relearn`
+(the list is empty, with `proof_evidence_withheld` giving the reason, unless the
+claims are proved and every negative control ran and passed),
 and re-check drift with `braind-prove-rs.freshness` (`repo_root`, `receipt`)
 (or standalone `braind verify freshness --receipt <file.json|->`).
 
@@ -197,6 +224,27 @@ on `status`/`replay`/`freshness` and opt-in `brain`/`key` cataloguing into the
 standalone `braind verify` CLI invokes `brain-verify` directly on the local host
 without `allow_remote` gating or `brain`/`key` cataloguing flags.
 
+### gRPC transport and remote clients
+
+`braind serve` runs the `[grpc]` listener (default `127.0.0.1:27247`) beside
+`/mcp`. Every RPC and the `Session` stream require the bearer token in
+`<home>/token`, on loopback as on any other interface; `[grpc] allow_remote =
+true` only permits binding a non-loopback address. A client selects a remote
+daemon with `--remote`, `BRAIND_GRPC_URL` or `[grpc] remote`, and needs a copy
+of the server's token in its own home. `corpus import` and `markdown import`
+then use gRPC even when `[grpc] enabled = false`, and refuse `--remote`
+together with `--transport http`.
+
+The daemon itself serves plaintext. Use an `http://` remote only over a network
+that already encrypts (a VPN such as Tailscale). An `https://` remote is
+dialled over TLS and verified against the system trust roots (`SSL_CERT_FILE`
+overrides them), so it needs a TLS terminator in front of the listener that
+forwards HTTP/2. Both ends drop a peer that stops answering HTTP/2 pings.
+
+When a call was sent but its reply was lost, the shim re-sends it under the same
+`request_id` for a few seconds, waiting out a restarting daemon; if it still has
+no answer it reports the outcome as unknown and names the `request_id`.
+
 Install (systemd user unit; refuses to replace anything it did not
 install): `./install.sh --help`. Every install run also installs the
 repo-root `AGENTS.md` (the shared global agent instructions, under
@@ -209,7 +257,11 @@ a once-only `AGENTS.md.bak-braind` backup), `--dry-run` writes
 nothing, and `clients/agents/install.sh --uninstall` removes only
 the links (and a pristine stable copy) it owns. To change the global
 instructions, edit the repo `AGENTS.md` and rerun an install. Side by side with another daemon:
-`./install.sh --name braind-v1 --home ~/.braind-v1 --port 27247 --start --seed`.
+`./install.sh --name braind-v1 --home ~/.braind-v1 --port 27346 --start --seed`.
+A local install writes `[grpc] port` (`--grpc-port`, default `--port` + 1, so
+27347 here) into the new home's `config.toml`, preflights both ports, and
+registers shims that dial that daemon. An existing `config.toml` is kept; give
+a side-by-side home its own `[grpc] port`, or its daemon listens on 27247.
 Import v0 brains: `braind migrate --from ~/.braind --dry-run` to plan, then
 without `--dry-run` with the daemon stopped.
 

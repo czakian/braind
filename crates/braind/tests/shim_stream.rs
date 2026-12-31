@@ -35,6 +35,13 @@ fn test_config() -> Config {
     config
 }
 
+const TOKEN: &str = "shim-stream-token";
+
+/// One request carrying the daemon's bearer token.
+fn authed<T>(message: T) -> Request<T> {
+    braind::grpc::attach_bearer(Request::new(message), Some(TOKEN)).unwrap()
+}
+
 /// A daemon (real AppState + real gRPC front-end) over `home`.
 async fn daemon(home: &std::path::Path) -> (Arc<AppState>, std::net::SocketAddr) {
     let e = Arc::new(HashEmbedder::new(64));
@@ -42,6 +49,7 @@ async fn daemon(home: &std::path::Path) -> (Arc<AppState>, std::net::SocketAddr)
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let serve_state = state.clone();
+    std::fs::write(serve_state.home.token_path(), TOKEN).unwrap();
     tokio::spawn(async move {
         let _ = serve_with(serve_state, listener, 512).await;
     });
@@ -111,6 +119,8 @@ fn shim_for(addr: std::net::SocketAddr, subscriptions: &[&str]) -> ShimClient {
         labels(subscriptions),
         SID.to_string(),
     )
+    .with_token(Some(TOKEN.into()))
+    .unwrap()
 }
 
 /// Feed one batch of JSON-RPC lines through the shim loop; parsed replies.
@@ -446,7 +456,7 @@ async fn terminal_envelope_carries_agent_id_and_digest() {
         "agent": { "harness": "native-test", "subscriptions": [A] },
     });
     let resp = client
-        .attach(Request::new(VerbRequest {
+        .attach(authed(VerbRequest {
             session_id: "native-sess".into(),
             args_json: attach_args.to_string(),
             request_id: String::new(),
@@ -474,7 +484,7 @@ async fn terminal_envelope_carries_agent_id_and_digest() {
 
     let e1 = publish(&state, 601, StoreClass::Blocker, "native blocker", &[]).await;
     let resp = client
-        .plan(Request::new(VerbRequest {
+        .plan(authed(VerbRequest {
             session_id: "native-sess".into(),
             args_json: json!({ "brain": A, "op": "list" }).to_string(),
             request_id: String::new(),
@@ -497,7 +507,7 @@ async fn terminal_envelope_carries_agent_id_and_digest() {
 
     // A session with neither agent nor subscriptions: frozen empties.
     let resp = client
-        .plan(Request::new(VerbRequest {
+        .plan(authed(VerbRequest {
             session_id: "bare-sess".into(),
             args_json: json!({ "brain": A, "op": "list" }).to_string(),
             request_id: String::new(),
@@ -728,9 +738,8 @@ async fn unknown_tool_refusal_digest_matches_the_http_edge() {
     let http_port = http.local_addr().unwrap().port();
     let http_state = state.clone();
     tokio::spawn(async move {
-        let _ = axum::serve(http, braind::mcp::router(http_state, "tok".into())).await;
+        let _ = axum::serve(http, braind::mcp::router(http_state, TOKEN.into())).await;
     });
-    std::fs::write(home.path().join("token"), "tok\n").unwrap();
     let mut config = test_config();
     config.daemon.bind = "127.0.0.1".into();
     config.daemon.port = http_port;
@@ -831,7 +840,9 @@ async fn stream_reconnect_keeps_labels_changed_by_a_later_attach() {
     let mut launch = labels(&[A]);
     launch.persona = Some("persona-v1".into());
     let mut client =
-        ShimClient::with_session_id(format!("http://{}", proxy.addr), launch, SID.to_string());
+        ShimClient::with_session_id(format!("http://{}", proxy.addr), launch, SID.to_string())
+            .with_token(Some(TOKEN.into()))
+            .unwrap();
     let reply = call_one(
         &mut client,
         1,

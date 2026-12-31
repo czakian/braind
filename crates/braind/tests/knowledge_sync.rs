@@ -242,3 +242,84 @@ async fn export_missing_brain_refuses() {
     .unwrap_err();
     assert!(err.contains("nope"), "{err}");
 }
+
+#[tokio::test]
+async fn bare_export_refreshes_nested_brains_and_reports_what_it_leaves_out() {
+    let home = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let s = state(home.path());
+    call(
+        &s,
+        "attach",
+        json!({"brains":["a","a/b"],"create":true,"write":"a","description":"fixture"}),
+    )
+    .await;
+    let note = |brain: &str, title: &str| json!({"brain":brain,"title":title,"kind":"fact","body":title,"evidence":[{"type":"url","ref":"https://example.com/n"}]});
+    call(&s, "learn", note("a", "outer note")).await;
+    call(&s, "learn", note("a/b", "first nested note")).await;
+    let bh = BraindHome::new(home.path());
+    for name in ["a", "a/b"] {
+        let name = brain_core::BrainName::parse(name).unwrap();
+        export_brain_at(&bh, &name, out.path()).await.unwrap();
+    }
+
+    // The nested brain grows after it was first exported.
+    call(&s, "learn", note("a/b", "second nested note")).await;
+    // A directory no brain name can address, and a brain the checkout
+    // tracks that this home does not hold.
+    std::fs::create_dir_all(home.path().join("brains/a/Not A Brain")).unwrap();
+    std::fs::create_dir_all(out.path().join("brains/elsewhere/deep")).unwrap();
+    std::fs::write(out.path().join("brains/elsewhere/deep/manifest.json"), "{}").unwrap();
+
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_knowledge-sync"))
+        .args(["export", "--out", out.path().to_str().unwrap()])
+        .env("BRAIND_HOME", home.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{stderr}");
+    let reports: Vec<Value> = serde_json::from_slice(&o.stdout).unwrap();
+    let exported: Vec<(&str, u64)> = reports
+        .iter()
+        .map(|r| (r["brain"].as_str().unwrap(), r["records"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(exported, [("a", 1), ("a/b", 2)]);
+    assert!(stderr.contains("a/Not A Brain"), "{stderr}");
+    assert!(stderr.contains("elsewhere/deep"), "{stderr}");
+    // Lance directories are part of a partition, not brains to warn about.
+    assert!(!stderr.contains("knowledge.lance"), "{stderr}");
+}
+
+#[tokio::test]
+async fn markdown_view_keeps_topics_that_share_a_slug() {
+    let home = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let s = state(home.path());
+    call(
+        &s,
+        "attach",
+        json!({"brains":["ksbrain"],"create":true,"write":"ksbrain","description":"fixture"}),
+    )
+    .await;
+    for (title, topic) in [("slashed note", "ops/cache"), ("dashed note", "ops-cache")] {
+        call(&s, "learn", json!({"title":title,"kind":"fact","body":title,"topics":[topic],"evidence":[{"type":"url","ref":"https://example.com/s"}]})).await;
+    }
+    let bh = BraindHome::new(home.path());
+    let name = brain_core::BrainName::parse("ksbrain").unwrap();
+    export_brain_at(&bh, &name, out.path()).await.unwrap();
+
+    // Every topic in the index links to the file holding its records.
+    let md = out.path().join("brains/ksbrain/markdown");
+    let index = std::fs::read_to_string(md.join("INDEX.md")).unwrap();
+    for (title, topic) in [("slashed note", "ops/cache"), ("dashed note", "ops-cache")] {
+        let link = format!("- [{topic}](");
+        let line = index.lines().find(|l| l.starts_with(&link)).unwrap();
+        let file = line[link.len()..].split(')').next().unwrap();
+        let text = std::fs::read_to_string(md.join(file)).unwrap();
+        assert!(text.starts_with(&format!("# {topic}\n")), "{file}: {text}");
+        assert!(text.contains(title), "{file}: {text}");
+    }
+    let first = snapshot(out.path());
+    export_brain_at(&bh, &name, out.path()).await.unwrap();
+    assert_eq!(first, snapshot(out.path()));
+}

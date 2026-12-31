@@ -115,7 +115,14 @@ async fn main() {
                     .await
                     .map(|r| vec![r])
             } else {
-                knowledge_sync::export_all_at(&home_ref, &out).await
+                knowledge_sync::export_all_at(&home_ref, &out)
+                    .await
+                    .map(|all| {
+                        for w in &all.warnings {
+                            eprintln!("knowledge-sync: warning: {w}");
+                        }
+                        all.reports
+                    })
             }
         }
         "add" => {

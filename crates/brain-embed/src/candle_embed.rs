@@ -19,14 +19,17 @@ use candle_core::{DType, Device, Tensor};
 use candle_nn::{Activation, VarBuilder};
 use candle_transformers::models::{bert, xlm_roberta};
 use hf_hub::{api::sync::ApiBuilder, Repo, RepoType};
-use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
+use tokenizers::Tokenizer;
 use tracing::{debug, info, warn};
 
-use crate::{EmbedError, Embedder, LateInteractionEncoder, ModelId, Result, TokenMatrix};
+use crate::{
+    check_document_length, truncate_query_ids, EmbedError, Embedder, LateInteractionEncoder,
+    ModelId, Result, TokenMatrix, ENCODER_WINDOW,
+};
 
 /// Pinned model identities (§5.1): brains record what produced their
 /// vectors; bump these deliberately, never implicitly.
-pub const BGE_M3_REPO: &str = "BAAI/bge-m3";
+pub use crate::BGE_M3_REPO;
 pub const BGE_M3_REVISION: &str = "5617a9f61b028005a4858fdac845db406aefb181";
 pub const BGE_M3_DIM: usize = 1024;
 pub const COLBERT_REPO: &str = "answerdotai/answerai-colbert-small-v1";
@@ -233,57 +236,78 @@ use crate::normalize as l2_normalize;
 
 // ── Tokenizer helpers ─────────────────────────────────────────────────────────
 
-/// Build a tokenizer with truncation at `max_len` and batch-longest padding.
-fn make_tokenizer(path: &Path, max_len: usize) -> Result<Tokenizer> {
+/// Build a tokenizer that returns every text whole and unpadded. Length is
+/// decided by [`token_rows`], so any truncation or padding configured in
+/// tokenizer.json is cleared.
+fn make_tokenizer(path: &Path) -> Result<Tokenizer> {
     let mut tok = Tokenizer::from_file(path)
         .map_err(|e| EmbedError::ModelUnavailable(format!("tokenizer load: {e}")))?;
-    tok.with_truncation(Some(TruncationParams {
-        max_length: max_len,
-        ..Default::default()
-    }))
-    .map_err(|e| EmbedError::ModelUnavailable(format!("truncation setup: {e}")))?;
-    tok.with_padding(Some(PaddingParams {
-        strategy: PaddingStrategy::BatchLongest,
-        ..Default::default()
-    }));
+    tok.with_truncation(None)
+        .map_err(|e| EmbedError::ModelUnavailable(format!("truncation setup: {e}")))?;
+    tok.with_padding(None);
     Ok(tok)
 }
 
-/// Tokenize a batch and return (input_ids, attention_mask, token_type_ids).
-fn tokenize_batch(
+/// Which side of retrieval a text is encoded for, deciding what happens to
+/// one longer than the model window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Document,
+    Query,
+}
+
+/// Token ids per text, special tokens included, fitted to the window with
+/// `reserved` positions left for markers: a document over it is refused, a
+/// query is cut.
+fn token_rows(
     tok: &Tokenizer,
     texts: &[String],
-    device: &Device,
-) -> std::result::Result<(Tensor, Tensor, Tensor), candle_core::Error> {
+    reserved: usize,
+    side: Side,
+) -> Result<Vec<Vec<u32>>> {
     let encodings = tok
         .encode_batch(texts.to_vec(), true)
-        .map_err(|e| candle_core::Error::Msg(format!("tokenize: {e}")))?;
+        .map_err(|e| EmbedError::Backend(format!("tokenize: {e}")))?;
+    encodings
+        .iter()
+        .map(|enc| {
+            let ids = enc.get_ids().to_vec();
+            match side {
+                Side::Document => {
+                    check_document_length(ids.len(), reserved, ENCODER_WINDOW)?;
+                    Ok(ids)
+                }
+                Side::Query => Ok(truncate_query_ids(ids, ENCODER_WINDOW - reserved)),
+            }
+        })
+        .collect()
+}
 
-    // Callers all guard emptiness today, but this is the one indexing on the
-    // model input path — refuse explicitly rather than panic on a refactor.
-    let batch = encodings.len();
-    let Some(first) = encodings.first() else {
+/// Right-pad id rows to the longest one and upload (input_ids, attention_mask,
+/// token_type_ids); every row is a single sequence, so all type ids are zero.
+fn batch_tensors(
+    rows: &[Vec<u32>],
+    device: &Device,
+) -> std::result::Result<(Tensor, Tensor, Tensor), candle_core::Error> {
+    // Callers all guard emptiness today, but this is the model input path:
+    // refuse explicitly rather than build a zero-width tensor on a refactor.
+    let batch = rows.len();
+    let seq = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if seq == 0 {
         return Err(candle_core::Error::Msg("tokenize: empty batch".into()));
-    };
-    let seq = first.get_ids().len();
+    }
 
     let mut ids = vec![0u32; batch * seq];
     let mut mask = vec![0u32; batch * seq];
-    let mut ttype = vec![0u32; batch * seq];
-
-    for (i, enc) in encodings.iter().enumerate() {
-        let enc_ids = enc.get_ids();
-        let enc_mask = enc.get_attention_mask();
-        let enc_type = enc.get_type_ids();
+    for (i, row) in rows.iter().enumerate() {
         let offset = i * seq;
-        ids[offset..offset + enc_ids.len()].copy_from_slice(enc_ids);
-        mask[offset..offset + enc_mask.len()].copy_from_slice(enc_mask);
-        ttype[offset..offset + enc_type.len()].copy_from_slice(enc_type);
+        ids[offset..offset + row.len()].copy_from_slice(row);
+        mask[offset..offset + row.len()].fill(1);
     }
 
     let ids = Tensor::from_vec(ids, (batch, seq), device)?;
     let mask = Tensor::from_vec(mask, (batch, seq), device)?;
-    let ttype = Tensor::from_vec(ttype, (batch, seq), device)?;
+    let ttype = Tensor::zeros((batch, seq), DType::U32, device)?;
     Ok((ids, mask, ttype))
 }
 
@@ -296,11 +320,11 @@ struct BgeM3Inner {
 }
 
 impl BgeM3Inner {
-    fn embed_batch_sync(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+    fn embed_batch_sync(&self, texts: &[String], side: Side) -> Result<Vec<Vec<f32>>> {
         let mut out = Vec::with_capacity(texts.len());
-        // Chunks are ~300 tokens by design (§5.1); 512 is the hard truncation limit.
         for chunk in texts.chunks(MICRO_BATCH) {
-            let (ids, mask, ttype) = tokenize_batch(&self.tokenizer, chunk, &self.device)
+            let rows = token_rows(&self.tokenizer, chunk, 0, side)?;
+            let (ids, mask, ttype) = batch_tensors(&rows, &self.device)
                 .map_err(|e| EmbedError::Backend(format!("bge-m3 tokenize: {e}")))?;
 
             // forward: [batch, seq, 1024]
@@ -351,8 +375,7 @@ impl BgeM3Embedder {
         let model = xlm_roberta::XLMRobertaModel::new(&cfg, model_vb)
             .map_err(|e| EmbedError::ModelUnavailable(format!("bge-m3 model: {e}")))?;
 
-        // 512-token truncation; ~300-token chunks are the design unit (§5.1).
-        let tokenizer = make_tokenizer(&files.tokenizer, 512)?;
+        let tokenizer = make_tokenizer(&files.tokenizer)?;
 
         let id = ModelId {
             model: BGE_M3_REPO.into(),
@@ -368,6 +391,13 @@ impl BgeM3Embedder {
             id,
             queries: Default::default(),
         })
+    }
+
+    async fn embed(&self, texts: Vec<String>, side: Side) -> Result<Vec<Vec<f32>>> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || inner.embed_batch_sync(&texts, side))
+            .await
+            .map_err(|e| EmbedError::Backend(format!("spawn_blocking: {e}")))?
     }
 }
 
@@ -388,11 +418,7 @@ impl Embedder for BgeM3Embedder {
         if texts.iter().any(|t| t.trim().is_empty()) {
             return Err(EmbedError::Backend("empty text".into()));
         }
-        let inner = Arc::clone(&self.inner);
-        let texts_owned = texts.to_vec();
-        tokio::task::spawn_blocking(move || inner.embed_batch_sync(&texts_owned))
-            .await
-            .map_err(|e| EmbedError::Backend(format!("spawn_blocking: {e}")))?
+        self.embed(texts.to_vec(), Side::Document).await
     }
 
     async fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
@@ -401,7 +427,7 @@ impl Embedder for BgeM3Embedder {
         }
         self.queries
             .get(text, async {
-                let mut result = self.embed_docs(&[text.to_string()]).await?;
+                let mut result = self.embed(vec![text.to_string()], Side::Query).await?;
                 result
                     .pop()
                     .ok_or_else(|| EmbedError::Backend("empty result".into()))
@@ -425,22 +451,19 @@ struct ColbertInner {
 }
 
 impl ColbertInner {
-    fn encode_batch_sync(&self, texts: &[String], is_query: bool) -> Result<Vec<TokenMatrix>> {
+    fn encode_batch_sync(&self, texts: &[String], side: Side) -> Result<Vec<TokenMatrix>> {
         let mut out = Vec::with_capacity(texts.len());
         for chunk in texts.chunks(MICRO_BATCH) {
-            let mats = self.encode_chunk(chunk, is_query)?;
+            let mats = self.encode_chunk(chunk, side)?;
             out.extend(mats);
         }
         Ok(out)
     }
 
-    fn encode_chunk(&self, texts: &[String], is_query: bool) -> Result<Vec<TokenMatrix>> {
-        let marker_id = if is_query {
-            self.query_marker_id
-        } else {
-            self.doc_marker_id
-        };
-        let (ids, mask, ttype_zeros, mask_rows) = self.tokenize_with_marker(texts, marker_id)?;
+    fn encode_chunk(&self, texts: &[String], side: Side) -> Result<Vec<TokenMatrix>> {
+        let rows = self.tokenize_with_marker(texts, side)?;
+        let (ids, mask, ttype_zeros) = batch_tensors(&rows, &self.device)
+            .map_err(|e| EmbedError::Backend(format!("colbert tensors: {e}")))?;
 
         // BERT forward: [batch, seq+1, 384]
         let hidden = self
@@ -463,16 +486,13 @@ impl ColbertInner {
             .map_err(|e| EmbedError::Backend(format!("colbert proj: {e}")))?;
 
         let mut out = Vec::with_capacity(batch);
-        for (i, mask_row) in mask_rows.iter().enumerate() {
+        for (i, ids_row) in rows.iter().enumerate() {
             let row_base = i * seq_len;
-            let mut token_data: Vec<f32> = Vec::with_capacity(seq_len * COLBERT_DIM);
-            // Padding rows are dropped via the attention mask. Punctuation-only
+            let mut token_data: Vec<f32> = Vec::with_capacity(ids_row.len() * COLBERT_DIM);
+            // Positions past the row's own length are padding. Punctuation-only
             // doc tokens are kept in v0 (ColBERT filters them; needs per-token
             // vocab inspection — deferred, §5.3).
-            for (j, &m) in mask_row.iter().enumerate() {
-                if m == 0 {
-                    continue; // padding token
-                }
+            for j in 0..ids_row.len() {
                 let row = &mut proj_rows[row_base + j];
                 l2_normalize(row);
                 token_data.extend_from_slice(row);
@@ -485,54 +505,24 @@ impl ColbertInner {
         Ok(out)
     }
 
-    /// Tokenize on CPU and insert `marker_id` at position 1 (after `[CLS]`,
-    /// ColBERT convention §5.3) before uploading once to `self.device`.
-    /// The tokenizer truncates at 511, so `seq + 1` never exceeds BERT's 512 limit.
-    fn tokenize_with_marker(
-        &self,
-        texts: &[String],
-        marker_id: u32,
-    ) -> Result<(Tensor, Tensor, Tensor, Vec<Vec<u32>>)> {
-        let encodings = self
-            .tokenizer
-            .encode_batch(texts.to_vec(), true)
-            .map_err(|e| EmbedError::Backend(format!("colbert tokenize: {e}")))?;
-        let batch = encodings.len();
-        let Some(first) = encodings.first() else {
-            return Err(EmbedError::Backend("colbert tokenize: empty batch".into()));
+    /// Token rows with the side's marker inserted at position 1 (after
+    /// `[CLS]`, ColBERT convention §5.3); one window position is reserved for
+    /// it, so a row never exceeds BERT's limit.
+    fn tokenize_with_marker(&self, texts: &[String], side: Side) -> Result<Vec<Vec<u32>>> {
+        let marker_id = match side {
+            Side::Query => self.query_marker_id,
+            Side::Document => self.doc_marker_id,
         };
-        let seq = first.get_ids().len();
-        if seq == 0 {
-            return Err(EmbedError::Backend(
-                "colbert tokenize: empty sequence without [CLS]".into(),
-            ));
+        let mut rows = token_rows(&self.tokenizer, texts, 1, side)?;
+        for row in &mut rows {
+            if row.is_empty() {
+                return Err(EmbedError::Backend(
+                    "colbert tokenize: empty sequence without [CLS]".into(),
+                ));
+            }
+            row.insert(1, marker_id);
         }
-        let new_seq = seq + 1;
-        let mut new_ids = vec![0u32; batch * new_seq];
-        let mut new_mask = vec![0u32; batch * new_seq];
-        let mut mask_rows = Vec::with_capacity(batch);
-
-        for (i, enc) in encodings.iter().enumerate() {
-            let enc_ids = enc.get_ids();
-            let enc_mask = enc.get_attention_mask();
-            let dst = i * new_seq;
-            new_ids[dst] = enc_ids[0];
-            new_mask[dst] = enc_mask[0];
-            new_ids[dst + 1] = marker_id;
-            new_mask[dst + 1] = 1;
-            let copy_len = enc_ids.len().saturating_sub(1).min(seq - 1);
-            new_ids[dst + 2..dst + 2 + copy_len].copy_from_slice(&enc_ids[1..1 + copy_len]);
-            new_mask[dst + 2..dst + 2 + copy_len].copy_from_slice(&enc_mask[1..1 + copy_len]);
-            mask_rows.push(new_mask[dst..dst + new_seq].to_vec());
-        }
-
-        let ids = Tensor::from_vec(new_ids, (batch, new_seq), &self.device)
-            .map_err(|e| EmbedError::Backend(format!("marker ids: {e}")))?;
-        let mask = Tensor::from_vec(new_mask, (batch, new_seq), &self.device)
-            .map_err(|e| EmbedError::Backend(format!("marker mask: {e}")))?;
-        let ttype_zeros = Tensor::zeros((batch, new_seq), DType::U32, &self.device)
-            .map_err(|e| EmbedError::Backend(format!("ttype zeros: {e}")))?;
-        Ok((ids, mask, ttype_zeros, mask_rows))
+        Ok(rows)
     }
 
     /// Linear projection: [B, S, 384] → [B, S, 96].
@@ -583,8 +573,7 @@ impl ColbertEncoder {
             debug!("colbert: linear.bias present");
         }
 
-        // Tokenizer with 511-token truncation (512 - 1 slot reserved for marker).
-        let tokenizer = make_tokenizer(&files.tokenizer, 511)?;
+        let tokenizer = make_tokenizer(&files.tokenizer)?;
 
         // ColBERT marker tokens: [unused0] = query marker, [unused1] = doc marker.
         // answerai-colbert follows the standard BERT unused-token convention.
@@ -634,10 +623,11 @@ impl LateInteractionEncoder for ColbertEncoder {
         }
         let inner = Arc::clone(&self.inner);
         let text_owned = text.to_string();
-        let mut result =
-            tokio::task::spawn_blocking(move || inner.encode_batch_sync(&[text_owned], false))
-                .await
-                .map_err(|e| EmbedError::Backend(format!("spawn_blocking: {e}")))??;
+        let mut result = tokio::task::spawn_blocking(move || {
+            inner.encode_batch_sync(&[text_owned], Side::Document)
+        })
+        .await
+        .map_err(|e| EmbedError::Backend(format!("spawn_blocking: {e}")))??;
         result
             .pop()
             .ok_or_else(|| EmbedError::Backend("empty result".into()))
@@ -652,7 +642,7 @@ impl LateInteractionEncoder for ColbertEncoder {
                 let inner = Arc::clone(&self.inner);
                 let text_owned = text.to_string();
                 let mut result = tokio::task::spawn_blocking(move || {
-                    inner.encode_batch_sync(&[text_owned], true)
+                    inner.encode_batch_sync(&[text_owned], Side::Query)
                 })
                 .await
                 .map_err(|e| EmbedError::Backend(format!("spawn_blocking: {e}")))??;
@@ -672,7 +662,7 @@ impl LateInteractionEncoder for ColbertEncoder {
         }
         let inner = Arc::clone(&self.inner);
         let texts_owned = texts.to_vec();
-        tokio::task::spawn_blocking(move || inner.encode_batch_sync(&texts_owned, false))
+        tokio::task::spawn_blocking(move || inner.encode_batch_sync(&texts_owned, Side::Document))
             .await
             .map_err(|e| EmbedError::Backend(format!("spawn_blocking: {e}")))?
     }

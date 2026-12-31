@@ -45,18 +45,18 @@ typed `InputBlock`s), **`braind-prove-rs`** (`status`, `inspect_ir`, `triage`,
 Kani vacuity, `brain-verify/manifest@2` clean-room replay), and **`lean4`**
 (`lean-beam-mcp`: interactive Lean tactic stepping). Live `decide` needs
 `~/.braind/gemini_api_key`/`GEMINI_API_KEY`,
-`~/.braind/openai_api_key`/`OPENAI_API_KEY`, or a local `openai_compat` model;
-live `triage` requires `zero_output_tokens == true` (`gemini` or `openai`
-`/v1/decisions` only — `openai_compat` is rejected at preflight).
-`profile: "fixture"` is offline test data only; never commit keys or store them
-in records. Outputs are uncalibrated probabilistic estimates — not proofs.
-`braind-prove-rs` fails closed outside `~/.braind/prove-rs.toml`
-`trusted_repo_roots`. Both `replay` and `check` return `{profile, receipt}`.
-Consider any `profile.refactor_hint` and save only the inner receipt.
-Use `receipt.proof_evidence_refs` for `learn`/`relearn`
-(`type: "proof"`). Exact syntax lives in the eleven skills (`attach`, `detach`,
-`discover`, `learn`, `relearn`, `forget`, `create-brain`, `create-skill`,
-`scheme`, `decide`, `prove-rs`) inside `skills/braind`.
+`~/.braind/openai_api_key`/`OPENAI_API_KEY`, or a local `openai_compat` model; live
+`triage` requires `zero_output_tokens == true` (`gemini` or `openai` `/v1/decisions`
+only — `openai_compat` is rejected at preflight). `profile: "fixture"` is offline test
+data only; never commit keys or store them in records. Outputs are uncalibrated
+probabilistic estimates — not proofs. `braind-prove-rs` fails closed outside
+`~/.braind/prove-rs.toml` `trusted_repo_roots`. Both `replay` and `check` return
+`{profile, receipt}`. Consider any `profile.refactor_hint` and save only the inner
+receipt. Use `receipt.proof_evidence_refs` for `learn`/`relearn` (`type: "proof"`). The
+list is empty, with `receipt.proof_evidence_withheld` giving the reason, unless the
+claims are proved and every negative control ran and passed. Exact syntax lives in the
+eleven skills (`attach`, `detach`, `discover`, `learn`, `relearn`, `forget`,
+`create-brain`, `create-skill`, `scheme`, `decide`, `prove-rs`) inside `skills/braind`.
 
 ## Fast checks and repeated searches
 
@@ -116,7 +116,5 @@ absent. Rows are authority for values; projections only help discovery.
 
 A short home pointer sends each harness here; repo prose directives are
 canonical for project work, and `.braind/brain.toml` is daemon discovery only.
-There is no universal MCP server name: use the server exactly as registered in
-your harness. For reference only: the Muse PLUGIN registration is `brains`
-(`clients/claude-code/.mcp.json`); the installer user registration uses
-`brains` for the default daemon or `--name` for side-by-side installs.
+There is no universal MCP server name: use the one your harness registered
+(`brains`, or `--name` side by side). The Claude Code PLUGIN ships no MCP server.

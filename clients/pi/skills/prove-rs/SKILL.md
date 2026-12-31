@@ -24,14 +24,17 @@ description: "Run spec-driven Rust IR inspection, VERIFY_RUBRIC_V2 triage, Kani 
      probabilistic estimates — never proofs; inspect `calibration_notice`,
      `assessments[qid]`, `worst_contract_status`, and mandatory vs advisory
      `obligations`.
-  4. `check_spec`: run bounded `cargo kani` harness/vacuity checks (vacuity
-     checks reachable normal returns under harness assumptions only).
+  4. `check_spec`: run bounded `cargo kani` harnesses. `vacuous` means a
+     harness has no reachable check and `no_harnesses` that there is none to
+     run; an assumption that removes only some paths is not detected.
   5. Prove in Lean 4 (`lean4` MCP) and commit `verify.toml`
      (`brain-verify/manifest@2`), `lean-toolchain`, handwritten `.lean`,
      `index.json`, and `[[negatives]]` mutants (never `.llbc`, Aeneas `.lean`,
      or `.olean`).
   6. `replay` (acquires host-user replay slot lock) returns `receipt.proof_evidence_refs`
      for `brains.learn`/`brains.relearn` (`evidence: [{type: "proof", ref: ...}]`).
+     The list is empty unless the claims are proved and every negative control
+     ran and passed.
   7. `freshness` validates a proof receipt against live files.
 - **Security:** executing tools fail closed unless `repo_root` is under
   `$BRAIND_HOME/prove-rs.toml` `trusted_repo_roots` (empty by default). Child

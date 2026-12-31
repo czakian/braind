@@ -31,8 +31,9 @@ the judgment that makes the resulting record worth having.
    `fact`/`procedure` → file ref (pin the commit SHA) or command with expected output;
    `insight` → `synthesized-from` ids, a benchmark, or a URL; `decision` → ADR/PR/commit
    refs. If you genuinely can't produce contract-matching evidence, write the record
-   anyway — the server lands it at reduced confidence with `needs_evidence` rather than
-   rejecting it — but don't treat that as a substitute for trying.
+   anyway — the server lands it at reduced confidence (at most 0.5) with
+   `needs_evidence` rather than rejecting it — but don't treat that as a substitute for
+   trying.
 
 5. **Suggest topics and tags.** Offer `topics` from the controlled taxonomy if you
    recognize the right path; otherwise omit and let the server classify via centroid

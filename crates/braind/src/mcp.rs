@@ -48,6 +48,28 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
+/// The refusal for a message that is neither a request nor a
+/// notification: a batch (not supported), a bare value, or an object with
+/// no `id` and no `method`. It is answered so that it is never mistaken
+/// for a notification and dropped with the sender still waiting. `None`
+/// for a message to handle.
+pub(crate) fn refuse_malformed(msg: &Value) -> Option<Value> {
+    let reason = match msg {
+        Value::Object(m)
+            if m.contains_key("id") || m.get("method").is_some_and(Value::is_string) =>
+        {
+            return None
+        }
+        Value::Array(_) => "batch requests are not supported; send one message at a time",
+        _ => "not a JSON-RPC request or notification",
+    };
+    Some(rpc_error(
+        Value::Null,
+        -32600,
+        &format!("invalid request: {reason}"),
+    ))
+}
+
 /// One tool result. The T3d envelope digest rides ONLY as
 /// `content[1]` `{type: text}` when present and non-empty — absent
 /// digest means no second item at all (the pre-bus reply shape),
@@ -84,8 +106,8 @@ fn tool_result_with_digest(
 /// may fail the verb: a resync the stored cursor can no longer
 /// honor rides as the loud resync line (the legacy surface has no
 /// Session stream to surface it, so the envelope is the only
-/// non-silent seam); anything else logs and the reply ships
-/// digest-less rather than wrong.
+/// non-silent seam); anything else logs and rides as the bounded
+/// unavailable notice, never as an absent digest.
 async fn legacy_envelope_digest(app: &AppState, session_id: &str, tool: &str) -> Option<String> {
     let session = app.session_snapshot(session_id);
     if session.subscriptions.is_empty() && session.agent_id.is_none() {
@@ -102,9 +124,9 @@ async fn legacy_envelope_digest(app: &AppState, session_id: &str, tool: &str) ->
         Err(e) => {
             tracing::warn!(
                 session = %session_id, tool = tool, error = %e,
-                "legacy envelope digest unavailable; reply ships without it"
+                "legacy envelope digest unavailable"
             );
-            None
+            Some(crate::bus::render_digest_unavailable(&e.to_string()))
         }
     }
 }
@@ -120,6 +142,9 @@ async fn handle_mcp(State(serve): State<Serve>, headers: HeaderMap, body: Bytes)
                 .into_response()
         }
     };
+    if let Some(refusal) = refuse_malformed(&req) {
+        return axum::Json(refusal).into_response();
+    }
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
 

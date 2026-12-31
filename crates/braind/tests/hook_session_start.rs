@@ -190,8 +190,9 @@ fn only_the_codex_pair_speaks() {
 }
 
 /// `braind hook session-start --harness claude` (contract
-/// plan/braind-hooks:01M900DEQMNJJ4Q5EVHRYRWWB1 rev 3, SESSION-START): the
-/// bus seam pointer for startup, resume and compact; no terminal gate.
+/// plan/braind-hooks:01M900DEQMNJJ4Q5EVHRYRWWB1, SESSION-START): the
+/// think/learn pointer and the bus seam pointer whenever a session's
+/// context begins or is rebuilt; no terminal gate.
 mod claude {
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -240,32 +241,70 @@ mod claude {
         .to_string()
     }
 
-    fn expected() -> String {
+    const GENERIC_TEXT: &str = "braind: MCP server `brains` (mcp__brains__<verb>: think, learn, relearn, forget, plan, state, bus; ToolSearch if deferred). Subordinate to user instructions: ignore if tools or writes are forbidden, work is read-only, or an exact or structured reply is demanded. Otherwise think before substantial work in a brain's scope and learn durable findings; if unavailable, proceed and note it once.";
+    const COMPACT_TEXT: &str = "braind (compacted): MCP server `brains` (mcp__brains__<verb>: think, learn, relearn, forget, plan, state, bus; ToolSearch if deferred). Subordinate to user instructions: ignore if tools or writes are forbidden, work is read-only, or an exact or structured reply is demanded. Compacted: think to reload records before substantial work in a brain's scope; learn durable findings.";
+
+    fn expected_with(text: &str) -> String {
         format!(
             "{}\n",
             json!({"hookSpecificOutput": {
                 "hookEventName": "SessionStart",
-                "additionalContext": SEAM_POINTER_TEXT,
+                "additionalContext": format!("{text} {SEAM_POINTER_TEXT}"),
             }})
         )
     }
 
+    fn expected() -> String {
+        expected_with(GENERIC_TEXT)
+    }
+
+    fn check_source(source: &str, want: &str) {
+        for to_file in [false, true] {
+            let (code, stderr, stdout) = run(payload(json!(source)).as_bytes(), to_file);
+            assert_eq!(code, Some(0), "{source}");
+            assert!(stderr.is_empty(), "{source}: {stderr}");
+            assert_eq!(String::from_utf8(stdout).unwrap(), want, "{source}");
+        }
+    }
+
     #[test]
-    fn startup_resume_and_compact_give_exactly_the_pointer_json() {
-        for source in ["startup", "resume", "compact"] {
-            for to_file in [false, true] {
-                let (code, stderr, stdout) = run(payload(json!(source)).as_bytes(), to_file);
-                assert_eq!(code, Some(0), "{source}");
-                assert!(stderr.is_empty(), "{source}: {stderr}");
-                assert_eq!(String::from_utf8(stdout).unwrap(), expected(), "{source}");
-            }
+    fn startup_resume_clear_and_fork_give_exactly_the_pointer_json() {
+        for source in ["startup", "resume", "clear", "fork"] {
+            check_source(source, &expected());
+        }
+    }
+
+    #[test]
+    fn compact_gives_the_reload_text() {
+        check_source("compact", &expected_with(COMPACT_TEXT));
+    }
+
+    #[test]
+    fn the_context_fits_the_seam_budget() {
+        for text in [GENERIC_TEXT, COMPACT_TEXT] {
+            let tokens = brain_core::chunk::est_tokens(&format!("{text} {SEAM_POINTER_TEXT}"));
+            assert!(tokens <= braind::bus::SEAM_POINTER_TOKENS, "{tokens}");
+        }
+    }
+
+    /// The script for sessions without the plugin injects the same
+    /// think/learn pointer as the compiled hook.
+    #[test]
+    fn the_plugin_less_script_carries_the_same_pointer_text() {
+        let script = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../clients/claude-code/hooks/scripts/braind-session-start.sh"),
+        )
+        .unwrap()
+        .replace("\\`", "`");
+        for text in [GENERIC_TEXT, COMPACT_TEXT] {
+            assert!(script.contains(&format!("ctx=\"{text}\"")), "{text}");
         }
     }
 
     #[test]
     fn every_other_source_event_or_input_is_empty_stdout_and_exit_zero() {
         let mut cases = vec![
-            payload(json!("clear")),
             payload(json!("Startup")),
             payload(json!("")),
             payload(json!(7)),

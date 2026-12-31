@@ -53,8 +53,9 @@ struct ThinkArgs {
     /// Follow pointer: brain:entity, #n/#a-b, items:<id>, <coll>:<key>.
     r#ref: Option<String>,
     // Follow views by ref kind — chunk: context (default) | section |
-    // outline; record: record (default) | evidence | chain; view:
-    // result (default) | record | evidence | chain; row: row.
+    // outline; record: record (default) | evidence | chain | backlinks;
+    // view: result (default) | record | evidence | chain | backlinks; row:
+    // row.
     #[serde(default)]
     /// Follow view (by ref kind; see handler).
     view: Option<String>,
@@ -204,18 +205,15 @@ async fn think_search(state: &AppState, session_id: &str, a: ThinkArgs) -> Resul
 }
 
 /// Follow mode: one `follow` dispatching on the pointer's source (§9) —
-/// record/evidence/chain/outline/context/section for records and chunks,
-/// row for ledger rows.
-async fn think_expand(state: &AppState, _session_id: &str, a: ThinkArgs) -> Result<Value> {
+/// record/evidence/chain/backlinks/outline/context/section for records and
+/// chunks, row for ledger rows. What cites a record is looked up in its own
+/// brain and in the named (default: attached) ones; an attached brain that
+/// cannot be opened is named in `unsearched` instead of refusing the read.
+async fn think_expand(state: &AppState, session_id: &str, a: ThinkArgs) -> Result<Value> {
     let pointer = parse_ref(state, a.r#ref.as_deref().unwrap_or_default())?;
-    let brain = state.brain(pointer.brain()).await?;
-    let attached = AttachedBrain {
-        brain: pointer.brain().clone(),
-        canonical: brain.canonical.clone(),
-        partition: &brain.partition,
-        knowledge: &brain.knowledge,
-        window_floor: None,
-    };
+    let session = state.session(session_id);
+    let (set, unsearched) = citing_set(state, &session, &a.brains, pointer.brain()).await?;
+    let stores = attached(&set);
     let defaults = FollowOpts::default();
     let opts = FollowOpts {
         before: a.before.unwrap_or(defaults.before),
@@ -225,12 +223,12 @@ async fn think_expand(state: &AppState, _session_id: &str, a: ThinkArgs) -> Resu
         offset: a.offset,
         query_ref: a.query_ref.clone(),
     };
-    Ok(follow(
-        &attached,
-        &DaemonViews(state),
-        &pointer,
-        a.view.as_deref(),
-        &opts,
-    )
-    .await?)
+    let views = DaemonViews(state);
+    let space = Space {
+        stores: &stores,
+        views: &views,
+    };
+    let mut out = follow(&space, 0, &pointer, a.view.as_deref(), &opts).await?;
+    note_unsearched(&mut out, &unsearched);
+    Ok(out)
 }

@@ -20,6 +20,13 @@ use braind::state::AppState;
 use serde_json::{json, Value};
 use tonic::Status;
 
+const TOKEN: &str = "receipts-token";
+
+/// One request carrying the daemon's bearer token.
+fn authed<T>(message: T) -> Request<T> {
+    braind::grpc::attach_bearer(Request::new(message), Some(TOKEN)).unwrap()
+}
+
 fn open_state(home: &std::path::Path) -> Arc<AppState> {
     let mut config = Config::default();
     config.origin.user = Some("tester".into());
@@ -31,6 +38,7 @@ fn open_state(home: &std::path::Path) -> Arc<AppState> {
 async fn serve(state: Arc<AppState>) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    std::fs::write(state.home.token_path(), TOKEN).unwrap();
     let handle = tokio::spawn(async move {
         let _ = serve_with(state, listener, 512).await;
     });
@@ -46,7 +54,7 @@ async fn verb_call(
     args: Value,
     request_id: &str,
 ) -> Result<(Vec<u8>, bool), Status> {
-    let req = Request::new(VerbRequest {
+    let req = authed(VerbRequest {
         session_id: session.to_string(),
         args_json: args.to_string(),
         request_id: request_id.to_string(),
@@ -107,7 +115,7 @@ async fn dropped_reply_retry_after_restart_returns_original_one_effect() {
     // first chunk streams, so a response whose stream is dropped
     // unread is exactly the lost-reply case.
     let resp = client
-        .learn(Request::new(VerbRequest {
+        .learn(authed(VerbRequest {
             session_id: session.into(),
             args_json: learn_args.to_string(),
             request_id: "g4-learn".into(),
@@ -250,7 +258,9 @@ async fn empty_request_id_keeps_todays_no_dedup_behavior() {
 mod flaky {
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
+
+    use tokio::sync::{mpsc, oneshot};
 
     use braind::grpc::pb::braind_server::Braind;
     use braind::grpc::{
@@ -270,6 +280,11 @@ mod flaky {
     pub struct Flaky {
         target: String,
         pub dropped: Arc<AtomicBool>,
+        /// Asked to stop listening before the dropped reply is
+        /// reported; answers once the port refuses connections.
+        pub go_dark: Option<mpsc::Sender<oneshot::Sender<()>>>,
+        /// The request_id of the dropped learn.
+        pub dropped_request_id: Arc<Mutex<String>>,
     }
 
     impl Flaky {
@@ -277,6 +292,8 @@ mod flaky {
             Flaky {
                 target,
                 dropped: Arc::new(AtomicBool::new(false)),
+                go_dark: None,
+                dropped_request_id: Arc::default(),
             }
         }
 
@@ -289,7 +306,7 @@ mod flaky {
             let mut client = connect(&self.target)
                 .await
                 .map_err(|e| Status::unavailable(e.to_string()))?;
-            let req = || Request::new(inner.clone());
+            let req = || super::authed(inner.clone());
             let resp = match verb {
                 "attach" => client.attach(req()).await,
                 "bus" => client.bus(req()).await,
@@ -307,6 +324,12 @@ mod flaky {
             }?;
             let (bytes, terminal) = collect(resp.into_inner()).await?;
             if verb == "learn" && !self.dropped.swap(true, Ordering::SeqCst) {
+                *self.dropped_request_id.lock().unwrap() = inner.request_id.clone();
+                if let Some(go_dark) = &self.go_dark {
+                    let (dark, is_dark) = oneshot::channel();
+                    go_dark.send(dark).await.unwrap();
+                    is_dark.await.unwrap();
+                }
                 // Completed against the daemon, dropped on the wire.
                 let dropped: Vec<Result<ReplyChunk, Status>> =
                     vec![Err(Status::unavailable("flaky fixture: stream dropped"))];
@@ -456,7 +479,9 @@ async fn shim_retries_dropped_stream_same_request_id_one_effect() {
             .unwrap();
     });
 
-    let mut client = ShimClient::new(format!("http://{flaky_addr}"), ShimLabels::default());
+    let mut client = ShimClient::new(format!("http://{flaky_addr}"), ShimLabels::default())
+        .with_token(Some(TOKEN.into()))
+        .unwrap();
     let lines = [
         json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": { "name": "attach",
@@ -511,5 +536,129 @@ async fn shim_retries_dropped_stream_same_request_id_one_effect() {
     assert!(
         dup.contains(&learned_ref),
         "exactly one record, the one replayed to the shim: {dup}"
+    );
+}
+
+/// Serve `flaky` on a port it gives up when it drops the first learn
+/// reply, taking the port back after `reopen_after` (never, if `None`).
+async fn serve_going_dark(
+    mut flaky: flaky::Flaky,
+    reopen_after: Option<std::time::Duration>,
+) -> std::net::SocketAddr {
+    let (go_dark, mut dark_requests) = tokio::sync::mpsc::channel(1);
+    flaky.go_dark = Some(go_dark);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (accepted, incoming) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move {
+        let mut listener = listener;
+        let dark: tokio::sync::oneshot::Sender<()> = loop {
+            tokio::select! {
+                conn = listener.accept() => {
+                    let _ = accepted.send(conn.map(|(stream, _)| stream)).await;
+                }
+                Some(dark) = dark_requests.recv() => break dark,
+            }
+        };
+        drop(listener);
+        dark.send(()).unwrap();
+        let Some(after) = reopen_after else {
+            // The server keeps its open connections; nothing new gets in.
+            return std::future::pending::<()>().await;
+        };
+        tokio::time::sleep(after).await;
+        listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        loop {
+            let conn = listener.accept().await;
+            let _ = accepted.send(conn.map(|(stream, _)| stream)).await;
+        }
+    });
+    tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(braind::grpc::pb::braind_server::BraindServer::new(flaky))
+            .serve_with_incoming(tokio_stream::wrappers::ReceiverStream::new(incoming))
+            .await
+            .unwrap();
+    });
+    addr
+}
+
+/// Drive an attach and then one learn through `client`; both replies.
+async fn attach_then_learn(client: &mut braind::shim::ShimClient, title: &str) -> Vec<Value> {
+    let lines = [
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "attach",
+                            "arguments": { "brains": ["notes"], "create": true,
+                                           "write": "notes" } } })
+        .to_string(),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "learn",
+                            "arguments": { "title": title, "kind": "fact",
+                                           "body": "committed before the reply was lost" } } })
+        .to_string(),
+    ];
+    let input = lines.join("\n") + "\n";
+    let mut out = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        braind::shim::shim(client, input.as_bytes(), &mut out),
+    )
+    .await
+    .expect("shim must not hang")
+    .unwrap();
+    String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// The daemon commits the learn, the reply is lost and the port stays
+/// closed for a while (a restart): the retry outlasts the gap and the
+/// stored receipt answers it.
+#[tokio::test]
+async fn shim_retry_outlasts_a_restart_and_replays_the_receipt() {
+    use braind::shim::{ShimClient, ShimLabels};
+
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path());
+    let (daemon_addr, _server) = serve(state.clone()).await;
+    let flaky = flaky::Flaky::new(format!("http://{daemon_addr}"));
+    let addr = serve_going_dark(flaky, Some(std::time::Duration::from_secs(1))).await;
+    let mut client = ShimClient::new(format!("http://{addr}"), ShimLabels::default())
+        .with_token(Some(TOKEN.into()))
+        .unwrap();
+
+    let replies = attach_then_learn(&mut client, "survives a restart").await;
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies[1]["result"]["isError"], false, "{}", replies[1]);
+}
+
+/// The port never comes back: the shim must not claim the daemon was
+/// never reached, since the learn may have (here, has) been applied.
+#[tokio::test]
+async fn shim_reports_an_unresolved_write_as_outcome_unknown() {
+    use braind::shim::{ShimClient, ShimLabels};
+
+    let home = tempfile::tempdir().unwrap();
+    let state = open_state(home.path());
+    let (daemon_addr, _server) = serve(state.clone()).await;
+    let flaky = flaky::Flaky::new(format!("http://{daemon_addr}"));
+    let request_id = flaky.dropped_request_id.clone();
+    let addr = serve_going_dark(flaky, None).await;
+    let mut client = ShimClient::new(format!("http://{addr}"), ShimLabels::default())
+        .with_token(Some(TOKEN.into()))
+        .unwrap()
+        .with_retry_budget(std::time::Duration::from_secs(1));
+
+    let replies = attach_then_learn(&mut client, "never confirmed").await;
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    let message = replies[1]["error"]["message"].as_str().unwrap_or_default();
+    let request_id = request_id.lock().unwrap().clone();
+    assert!(!request_id.is_empty(), "the learn was never dropped");
+    assert!(
+        message.contains("outcome unknown") && message.contains(&request_id),
+        "expected an unknown outcome naming {request_id}: {}",
+        replies[1]
     );
 }

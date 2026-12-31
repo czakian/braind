@@ -2,7 +2,7 @@
 //! against a hash-embedder AppState — refusal semantics, session
 //! isolation, cross-session read-after-write, two-daemon exclusion.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -58,7 +58,12 @@ struct Flaky {
     inner: HashEmbedder,
     fail_dense: Arc<AtomicBool>,
     fail_colbert: Arc<AtomicBool>,
+    /// Document texts the dense embedder has been given.
+    dense_texts: AtomicUsize,
 }
+
+/// A text containing this word never gets a dense vector.
+const UNEMBEDDABLE: &str = "unreadable-glyph";
 
 fn flaky() -> (Arc<Flaky>, Arc<AtomicBool>, Arc<AtomicBool>) {
     let fail_dense = Arc::new(AtomicBool::new(false));
@@ -67,6 +72,7 @@ fn flaky() -> (Arc<Flaky>, Arc<AtomicBool>, Arc<AtomicBool>) {
         inner: HashEmbedder::new(64),
         fail_dense: fail_dense.clone(),
         fail_colbert: fail_colbert.clone(),
+        dense_texts: AtomicUsize::new(0),
     });
     (f, fail_dense, fail_colbert)
 }
@@ -83,6 +89,10 @@ impl Embedder for Flaky {
         if self.fail_dense.load(Ordering::SeqCst) {
             return Err(EmbedError::Backend("dense embedder down".into()));
         }
+        if texts.iter().any(|t| t.contains(UNEMBEDDABLE)) {
+            return Err(EmbedError::Backend("unembeddable text".into()));
+        }
+        self.dense_texts.fetch_add(texts.len(), Ordering::SeqCst);
         self.inner.embed_docs(texts).await
     }
     async fn embed_query(&self, text: &str) -> brain_embed::Result<Vec<f32>> {
@@ -228,6 +238,34 @@ async fn bearer_auth_gates_mcp_but_not_health() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+}
+
+/// A body that is neither a request nor a notification (a batch, a bare
+/// value, an object naming no method) is answered with an error, never
+/// accepted and dropped.
+#[tokio::test]
+async fn batches_and_malformed_messages_are_refused_not_dropped() {
+    let h = harness();
+    let ping = |id: u64| json!({ "jsonrpc": "2.0", "id": id, "method": "ping" });
+    for body in [
+        json!([ping(1), ping(2)]),
+        json!([]),
+        json!(42),
+        json!({ "jsonrpc": "2.0" }),
+    ] {
+        let (status, _, resp) = raw(&h, Some(TOKEN), None, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(resp["error"]["code"], -32600, "{body} drew {resp}");
+        assert_eq!(resp["id"], Value::Null, "{resp}");
+    }
+    let (status, _, _) = raw(
+        &h,
+        Some(TOKEN),
+        None,
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "a notification is accepted");
 }
 
 #[tokio::test]
@@ -603,6 +641,92 @@ async fn discover_and_delete_flow() {
 }
 
 #[tokio::test]
+async fn discover_reports_live_record_and_item_counts() {
+    let h = harness();
+    let s = "session-counts";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["counted"], "create": true, "write": "counted" }),
+    )
+    .await;
+    for i in 0..3 {
+        call(
+            &h,
+            s,
+            "learn",
+            json!({ "title": format!("fact {i}"), "body": format!("body {i}"), "kind": "fact" }),
+        )
+        .await;
+    }
+
+    // A plain listing, with no catalog rescan since the brain was created.
+    let listed = call(&h, s, "discover", json!({})).await;
+    let brain = &listed["brains"][0];
+    assert_eq!(brain["name"], "counted");
+    assert_eq!(brain["records"], 3, "{brain}");
+    assert_eq!(brain["items"], 0, "{brain}");
+    assert!(brain.get("counts_as_of").is_none(), "{brain}");
+
+    call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "counted", "op": "add", "item_type": "task",
+                "title": "one item", "description": "the only item on this ledger" }),
+    )
+    .await;
+    let listed = call(&h, s, "discover", json!({})).await;
+    let brain = &listed["brains"][0];
+    assert_eq!(brain["items"], 1, "{brain}");
+    // A rescan agrees with the plain listing, including any record the
+    // ledger write itself published.
+    let rescanned = call(&h, s, "discover", json!({ "rescan": true })).await;
+    assert_eq!(brain["records"], rescanned["brains"][0]["records"]);
+    assert_eq!(brain["items"], rescanned["brains"][0]["items"]);
+}
+
+/// A partition that cannot be opened keeps the catalog's last-scanned
+/// counts, and says when they were taken.
+#[tokio::test]
+async fn discover_dates_the_counts_of_an_unopenable_partition() {
+    let h = harness();
+    let s = "session-stale";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["broken"], "create": true, "write": "broken" }),
+    )
+    .await;
+    call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "kept", "body": "counted at the next scan", "kind": "fact" }),
+    )
+    .await;
+    let home = h.home.clone();
+    drop(h);
+
+    // Reopening scans the catalog without opening any brain.
+    let embedder = Arc::new(HashEmbedder::new(64));
+    let h = harness_at(home, embedder.clone(), embedder);
+    let dir = h.home.path().join("brains/broken");
+    for side in ["state.sqlite-wal", "state.sqlite-shm"] {
+        let _ = std::fs::remove_file(dir.join(side));
+    }
+    std::fs::write(dir.join("state.sqlite"), b"not a database").unwrap();
+
+    let listed = call(&h, s, "discover", json!({})).await;
+    let brain = &listed["brains"][0];
+    assert_eq!(brain["records"], 1, "{brain}");
+    assert_eq!(brain["items"], 0, "{brain}");
+    assert!(brain["counts_as_of"].is_string(), "{brain}");
+}
+
+#[tokio::test]
 async fn incremental_attach_accepts_prior_brain_as_write_target() {
     let h = harness();
     let s = "session-u";
@@ -914,7 +1038,7 @@ async fn dispatch_contract_roundtrip_through_the_ledger() {
         .iter()
         .map(|r| r["ref"].as_str().unwrap())
         .collect();
-    assert_eq!(refs, ["abc1234", "plan:01ARZ"]);
+    assert_eq!(refs, ["abc1234", "tester/testhost/plan:01ARZ"]);
 
     // The frontier advanced.
     let ready = call(
@@ -1488,8 +1612,8 @@ async fn hard_forget_intent_is_marked_first_and_retryable() {
             .to_string()
     };
 
-    // Soft forget, then a hard retry on the already-tombstoned entity:
-    // the durable intent lands instead of a "no live record" refusal.
+    // Soft forget, then a hard forget of the already-tombstoned entity:
+    // it erases the content instead of refusing "no live record".
     call(
         &h,
         s,
@@ -1513,7 +1637,9 @@ async fn hard_forget_intent_is_marked_first_and_retryable() {
     )
     .await;
     assert_eq!(resp["already_tombstoned"], true);
-    assert_eq!(brain.partition.hard_forgets().unwrap(), vec![entity(&a)]);
+    assert!(brain.partition.hard_forgets().unwrap().is_empty());
+    let view = call(&h, s, "think", json!({ "ref": a["ref"], "view": "record" })).await;
+    assert_eq!(view["forgotten"], true, "{view}");
 
     // The marker is written BEFORE the publish; when the publish fails the
     // marker is rolled back, never left pointing at a live entity.
@@ -1526,7 +1652,7 @@ async fn hard_forget_intent_is_marked_first_and_retryable() {
     )
     .await;
     assert!(msg.contains("poisoned"), "{msg}");
-    assert_eq!(brain.partition.hard_forgets().unwrap(), vec![entity(&a)]);
+    assert!(brain.partition.hard_forgets().unwrap().is_empty());
     assert!(
         !brain
             .partition
@@ -6717,9 +6843,8 @@ async fn t3d_archive_resync_over_http_is_bounded_like_the_shim() {
         .unwrap();
     assert!(moved >= 10, "at least ten owed events archived: {moved}");
 
-    // Present the resync to `s` exactly ONCE, over HTTP: presenting it
-    // records that the session was told (item 69), after which its next
-    // pull rightly delivers the live rows instead of repeating the notice.
+    // The envelope only points at the gap: it leaves the notice owed to
+    // the next inbox pull (item 69), which names the archived events.
     let reply = t3d_call(addr, s, "plan", json!({ "brain": T3D_A, "op": "list" })).await;
     let digest = t3d_c1(&reply).expect("resync rides content[1]");
     assert!(digest.contains("RESYNC REQUIRED"), "{digest}");
@@ -6746,6 +6871,14 @@ async fn t3d_archive_resync_over_http_is_bounded_like_the_shim() {
         digest,
         braind::bus::render_stream_digest(&[], &[], &[reason], &[], 0),
         "HTTP renders the shim's notices-only form"
+    );
+    let notice = braind::tools::dispatch(&h.state, s, "bus", json!({ "op": "inbox" }))
+        .await
+        .expect_err("the pull still owes the notice")
+        .to_string();
+    assert!(
+        notice.matches(":events:").count() >= moved - 2,
+        "names the archived events: {notice}"
     );
 }
 
@@ -6895,6 +7028,7 @@ async fn t3d_shim_and_legacy_content1_are_byte_identical() {
     let grpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let grpc_addr = grpc_listener.local_addr().unwrap();
     let serve_state = h.state.clone();
+    std::fs::write(serve_state.home.token_path(), TOKEN).unwrap();
     tokio::spawn(async move {
         let _ = braind::grpc::serve_with(serve_state, grpc_listener, 512).await;
     });
@@ -6915,7 +7049,9 @@ async fn t3d_shim_and_legacy_content1_are_byte_identical() {
         subscriptions: vec![T3D_A.to_string()],
     };
     let mut client =
-        ShimClient::with_session_id(format!("http://{grpc_addr}"), labels, sid.to_string());
+        ShimClient::with_session_id(format!("http://{grpc_addr}"), labels, sid.to_string())
+            .with_token(Some(TOKEN.into()))
+            .unwrap();
 
     // The shim registers the agent + subscriptions on the SHARED
     // session id; the legacy socket then speaks for that same
@@ -7558,5 +7694,1773 @@ async fn m4_pin_survives_bundle_deletion() {
             .len(),
         1,
         "exactly one decision after bundle deletion + re-pin"
+    );
+}
+
+/// Read state is resolved for the items a pull shows, in one query per
+/// source, and not at all for the envelope, which never renders it.
+#[tokio::test]
+async fn read_state_is_resolved_only_for_shown_items() {
+    use brain_store::EventClass as StoreClass;
+    use braind::bus::{InboxItem, InboxState};
+    let h = harness();
+    let st = &h.state;
+    let s = "sess-read-state";
+    for brain in ["team/alpha", "team/beta"] {
+        st.create_brain(&BrainName::parse(brain).unwrap(), "read state")
+            .await
+            .unwrap();
+    }
+    st.update_session(s, |x| x.subscriptions = vec!["team/".into()])
+        .unwrap();
+    let mut ids = Vec::new();
+    for n in 0..30u128 {
+        let brain = if n < 15 { "team/alpha" } else { "team/beta" };
+        ids.push(t3d_publish(st, brain, 70_000 + n, StoreClass::Chat, "note").await);
+    }
+    let read = [ids[1].clone(), ids[17].clone()];
+    st.read_ack(s, &read).await.unwrap();
+    let states = |items: &[InboxItem]| {
+        for item in items {
+            let want = if read.contains(&item.event_id) {
+                InboxState::Read
+            } else {
+                InboxState::Unread
+            };
+            assert_eq!(item.state, want, "{}", item.event_id);
+        }
+    };
+    let queries = || st.bus_sessions().stats().read_state_queries;
+
+    let before = queries();
+    let pull = st.pull_digest(s).await.unwrap();
+    assert!(pull.items().iter().any(|i| i.state == InboxState::Read));
+    states(pull.items());
+    assert!(queries() - before <= 2, "{} queries", queries() - before);
+
+    let before = queries();
+    let page = st.inbox_page(s, 20).await.unwrap();
+    assert_eq!(page.len(), 20);
+    assert_eq!(
+        page.iter().filter(|i| i.state == InboxState::Read).count(),
+        2
+    );
+    states(&page);
+    assert!(queries() - before <= 2, "{} queries", queries() - before);
+
+    let before = queries();
+    let envelope = st.envelope_digest(s).await.unwrap();
+    assert_eq!(queries() - before, 0);
+    let rendered = braind::bus::render_envelope_digest(&envelope);
+    assert!(
+        rendered.starts_with("braind-digest: 30 unacked (chat=30)"),
+        "{rendered}"
+    );
+    assert_eq!(rendered, braind::bus::render_envelope_digest(&pull));
+}
+
+/// The record pointers a search over `brain` returns.
+async fn found_records(h: &Harness, session: &str, brain: &str, query: &str) -> Vec<String> {
+    let page = call(
+        h,
+        session,
+        "think",
+        json!({ "query": query, "brains": [brain] }),
+    )
+    .await;
+    page["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["record"].as_str().map(str::to_string))
+        .collect()
+}
+
+async fn create_brain(h: &Harness, session: &str, brain: &str) {
+    call(
+        h,
+        session,
+        "attach",
+        json!({ "brains": [brain], "create": true, "write": brain }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_write_during_an_embedder_outage_says_it_is_not_yet_searchable() {
+    let (f, dense, _colbert) = flaky();
+    let h = harness_at(Arc::new(tempfile::tempdir().unwrap()), f.clone(), f);
+    let s = "outage";
+    create_brain(&h, s, "kb").await;
+
+    let healthy = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "pump", "kind": "fact", "body": "the pump primes in four seconds" }),
+    )
+    .await;
+    assert_eq!(healthy["search"], "indexed", "{healthy}");
+    assert_eq!(healthy["unembedded_chunks"], 0, "{healthy}");
+
+    dense.store(true, Ordering::SeqCst);
+    let deferred = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "fans", "kind": "fact", "body": "radiator fans ramp at seventy degrees" }),
+    )
+    .await;
+    assert_eq!(deferred["search"], "deferred", "{deferred}");
+    assert_eq!(deferred["unembedded_chunks"], 1, "{deferred}");
+
+    // A version that is already unsearchable may be revised: nothing is
+    // lost, and the reply says the revision is still unindexed.
+    let revised = call(
+        &h,
+        s,
+        "relearn",
+        json!({ "ref": deferred["ref"], "reason": "measured again",
+                "changes": { "body": "radiator fans ramp at sixty degrees" } }),
+    )
+    .await;
+    assert_eq!(revised["search"], "deferred", "{revised}");
+    assert_eq!(revised["unembedded_chunks"], 1, "{revised}");
+    assert_eq!(revised["rev"], 2, "{revised}");
+
+    // A pin is a write too, and says the same on the call and on a retry.
+    let chat = call(
+        &h,
+        s,
+        "bus",
+        json!({ "op": "publish", "brain": "kb", "class": "chat",
+                "body": "Keep the old pump\nit still primes" }),
+    )
+    .await;
+    let event_id = chat["ref"].as_str().unwrap().rsplit(':').next().unwrap();
+    for _ in 0..2 {
+        let pinned = call(
+            &h,
+            s,
+            "bus",
+            json!({ "op": "pin", "brain": "kb", "event_id": event_id }),
+        )
+        .await;
+        assert_eq!(pinned["search"], "deferred", "{pinned}");
+        assert_eq!(pinned["unembedded_chunks"], 1, "{pinned}");
+    }
+}
+
+#[tokio::test]
+async fn unembedded_chunks_are_repaired_at_the_next_write_and_at_open() {
+    let (f, dense, _colbert) = flaky();
+    let home = Arc::new(tempfile::tempdir().unwrap());
+    let h = harness_at(home.clone(), f.clone(), f);
+    let s = "repair";
+    create_brain(&h, s, "kb").await;
+    let learn = |title: &str, body: &str| json!({ "title": title, "kind": "fact", "body": body });
+
+    dense.store(true, Ordering::SeqCst);
+    let query = "radiator fans ramp at seventy degrees";
+    let fans = call(&h, s, "learn", learn("fans", query)).await;
+    let fans = fans["ref"].as_str().unwrap().to_string();
+    assert!(!found_records(&h, s, "kb", query).await.contains(&fans));
+
+    // The next write to the brain repairs what the outage left behind.
+    dense.store(false, Ordering::SeqCst);
+    call(
+        &h,
+        s,
+        "learn",
+        learn("pump", "the pump primes in four seconds"),
+    )
+    .await;
+    assert!(
+        found_records(&h, s, "kb", query).await.contains(&fans),
+        "the record is searchable after the next write"
+    );
+
+    // A ledger write is a write to the brain as well.
+    dense.store(true, Ordering::SeqCst);
+    let query_two = "the coolant loop holds two liters";
+    let loop_ref = call(&h, s, "learn", learn("loop", query_two)).await;
+    let loop_ref = loop_ref["ref"].as_str().unwrap().to_string();
+    dense.store(false, Ordering::SeqCst);
+    call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "kb", "op": "add", "item_type": "task", "title": "bleed the loop" }),
+    )
+    .await;
+    assert!(found_records(&h, s, "kb", query_two)
+        .await
+        .contains(&loop_ref));
+
+    // Opening the brain repairs it with no write at all.
+    dense.store(true, Ordering::SeqCst);
+    let query_three = "thermal paste is replaced every second year";
+    let paste = call(&h, s, "learn", learn("paste", query_three)).await;
+    let paste = paste["ref"].as_str().unwrap().to_string();
+    drop(h);
+    let (f2, _, _) = flaky();
+    let h2 = harness_at(home, f2.clone(), f2);
+    assert!(
+        found_records(&h2, s, "kb", query_three)
+            .await
+            .contains(&paste),
+        "the record is searchable after the brain is reopened"
+    );
+}
+
+#[tokio::test]
+async fn a_revision_that_cannot_be_embedded_keeps_the_searchable_version() {
+    let (f, dense, _colbert) = flaky();
+    let h = harness_at(Arc::new(tempfile::tempdir().unwrap()), f.clone(), f);
+    let s = "refused";
+    create_brain(&h, s, "kb").await;
+    let query = "the gantry homes against the left endstop";
+    let learned = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "homing", "kind": "fact", "body": query }),
+    )
+    .await;
+    let r = learned["ref"].as_str().unwrap().to_string();
+
+    dense.store(true, Ordering::SeqCst);
+    let change = json!({ "ref": r, "reason": "rewired",
+                         "changes": { "body": "the gantry homes against the right endstop" } });
+    let msg = call_err(&h, s, "relearn", change.clone()).await;
+    assert!(msg.contains("retry"), "{msg}");
+    assert!(msg.contains("dense embedder down"), "{msg}");
+
+    let page = call(&h, s, "think", json!({ "query": query, "brains": ["kb"] })).await;
+    assert_eq!(page["results"][0]["record"], r.as_str(), "{page}");
+    assert!(
+        page["results"][0]["excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("left endstop"),
+        "{page}"
+    );
+    let chain = call(&h, s, "think", json!({ "ref": r, "view": "chain" })).await;
+    assert_eq!(chain["current_rev"], 1, "nothing was published: {chain}");
+
+    // The same revision goes through once the embedder is back.
+    dense.store(false, Ordering::SeqCst);
+    let revised = call(&h, s, "relearn", change).await;
+    assert_eq!(revised["rev"], 2, "{revised}");
+    assert_eq!(revised["search"], "indexed", "{revised}");
+}
+
+#[tokio::test]
+async fn every_current_pointer_from_an_as_of_search_can_be_followed() {
+    let h = harness();
+    let s = "as-of-follow";
+    create_brain(&h, s, "kb").await;
+    call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "incident", "kind": "insight",
+                "body": "## Alpha\n\nfirst words\n\n## Beta\n\nquartz periscope anchor" }),
+    )
+    .await;
+    // Long enough to be stored in several chunks.
+    let long: String = ["Intake", "Exhaust", "Coolant"]
+        .iter()
+        .map(|part| {
+            format!(
+                "## {part}\n\n{}\n\n",
+                format!("The {part} path is inspected monthly. ").repeat(20)
+            )
+        })
+        .collect();
+    call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "manual", "kind": "source", "body": long }),
+    )
+    .await;
+
+    for query in ["quartz periscope anchor", "coolant path inspected monthly"] {
+        let page = call(
+            &h,
+            s,
+            "think",
+            json!({ "query": query, "brains": ["kb"],
+                    "as_of": chrono::Utc::now().to_rfc3339() }),
+        )
+        .await;
+        let results = page["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2, "{page}");
+        for hit in results {
+            assert_eq!(hit["stale"], false, "{hit}");
+            // `call` panics if the follow is refused.
+            let followed = call(&h, s, "think", json!({ "ref": hit["ref"] })).await;
+            assert!(followed.is_object(), "{followed}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_as_of_search_embeds_only_what_has_no_stored_vector() {
+    let (f, _dense, _colbert) = flaky();
+    let h = harness_at(Arc::new(tempfile::tempdir().unwrap()), f.clone(), f.clone());
+    let s = "as-of-vectors";
+    create_brain(&h, s, "kb").await;
+    let mut refs = Vec::new();
+    for i in 0..5 {
+        let learned = call(
+            &h,
+            s,
+            "learn",
+            json!({ "title": format!("valve {i}"), "kind": "fact",
+                    "body": format!("valve {i} closes under pressure") }),
+        )
+        .await;
+        refs.push(learned["ref"].as_str().unwrap().to_string());
+    }
+    let before_revision = chrono::Utc::now().to_rfc3339();
+    call(
+        &h,
+        s,
+        "relearn",
+        json!({ "ref": refs[0], "reason": "replaced",
+                "changes": { "body": "valve 0 opens under vacuum" } }),
+    )
+    .await;
+
+    let embedded = f.dense_texts.load(Ordering::SeqCst);
+    let page = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "valve 0 closes under pressure", "brains": ["kb"],
+                "as_of": before_revision }),
+    )
+    .await;
+    assert_eq!(
+        f.dense_texts.load(Ordering::SeqCst) - embedded,
+        1,
+        "only the superseded version has no stored vector: {page}"
+    );
+    assert_eq!(page["results"].as_array().unwrap().len(), 5, "{page}");
+    assert_eq!(page["results"][0]["record"], refs[0].as_str(), "{page}");
+    assert_eq!(page["results"][0]["stale"], true, "{page}");
+}
+
+#[tokio::test]
+async fn one_unembeddable_text_does_not_fail_an_as_of_search() {
+    let (f, _dense, _colbert) = flaky();
+    let h = harness_at(Arc::new(tempfile::tempdir().unwrap()), f.clone(), f);
+    let s = "as-of-isolation";
+    create_brain(&h, s, "kb").await;
+    let good = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "belt", "kind": "fact", "body": "the belt is tensioned weekly" }),
+    )
+    .await;
+    let bad = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "label", "kind": "fact",
+                "body": format!("the label reads {UNEMBEDDABLE}") }),
+    )
+    .await;
+    assert_eq!(bad["search"], "deferred", "{bad}");
+
+    let page = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "belt tensioned weekly", "brains": ["kb"],
+                "as_of": chrono::Utc::now().to_rfc3339() }),
+    )
+    .await;
+    let records: Vec<&str> = page["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["record"].as_str())
+        .collect();
+    assert_eq!(records, vec![good["ref"].as_str().unwrap()], "{page}");
+}
+
+// A forget depends on the record's own brain only: an attached brain that
+// cannot be opened is named as unsearched instead of refusing the forget.
+#[tokio::test]
+async fn forget_is_not_refused_by_an_unopenable_attached_brain() {
+    let embedder = Arc::new(HashEmbedder::new(64));
+    let home = Arc::new(tempfile::tempdir().unwrap());
+    let s = "forget-degraded";
+    let learned = {
+        let h = harness_at(home.clone(), embedder.clone(), embedder.clone());
+        call(
+            &h,
+            s,
+            "attach",
+            json!({ "brains": ["team/alpha", "team/beta"], "create": true, "write": "team/alpha" }),
+        )
+        .await;
+        call(
+            &h,
+            s,
+            "learn",
+            json!({ "title": "valve", "kind": "fact", "body": "the valve opens clockwise" }),
+        )
+        .await
+    };
+    // `team/beta` stays on disk and in the catalog, and refuses to open.
+    let raw = rusqlite::Connection::open(
+        home.path()
+            .join("brains")
+            .join("team/beta")
+            .join("state.sqlite"),
+    )
+    .unwrap();
+    raw.execute(
+        "UPDATE manifest SET value = 'other-revision' WHERE key = 'model_revision'",
+        [],
+    )
+    .unwrap();
+    drop(raw);
+
+    // The same session after a restart: its attachments still name both.
+    let h = harness_at(home.clone(), embedder.clone(), embedder);
+    let gone = call(
+        &h,
+        s,
+        "forget",
+        json!({ "ref": learned["ref"], "reason": "the valve was replaced" }),
+    )
+    .await;
+    assert_eq!(gone["tombstoned"], true, "{gone}");
+    assert_eq!(gone["searched"], json!(["team/alpha"]), "{gone}");
+    let unsearched = gone["unsearched"].as_array().expect("unsearched is listed");
+    assert_eq!(unsearched.len(), 1, "{gone}");
+    assert_eq!(unsearched[0]["brain"], "team/beta", "{gone}");
+    assert!(
+        unsearched[0]["error"]
+            .as_str()
+            .is_some_and(|e| !e.is_empty()),
+        "{gone}"
+    );
+    // Reading the record by ref does not depend on the broken brain either,
+    // while naming it explicitly still refuses.
+    let view = call(
+        &h,
+        s,
+        "think",
+        json!({ "ref": learned["ref"], "view": "record" }),
+    )
+    .await;
+    assert_eq!(view["tombstoned"], true, "{view}");
+    assert_eq!(view["unsearched"][0]["brain"], "team/beta", "{view}");
+    let named = call_err(
+        &h,
+        s,
+        "think",
+        json!({ "ref": learned["ref"], "view": "backlinks", "brains": ["team/beta"] }),
+    )
+    .await;
+    assert!(named.contains("team/beta"), "{named}");
+}
+
+// One brain description the embedder refuses leaves that brain unscored;
+// the others are still ranked, and attaching by rank still works.
+#[tokio::test]
+async fn ranking_survives_a_description_the_embedder_refuses() {
+    let (f, _dense, _colbert) = flaky();
+    let h = harness_at(Arc::new(tempfile::tempdir().unwrap()), f.clone(), f);
+    let s = "rank-isolation";
+    for (brain, description) in [
+        (
+            "pumps",
+            "priming and maintenance of the coolant pumps".to_string(),
+        ),
+        ("labels", format!("label stock, {UNEMBEDDABLE}")),
+        ("belts", "belt tension schedule".to_string()),
+    ] {
+        call(
+            &h,
+            s,
+            "attach",
+            json!({ "brains": [brain], "create": true, "description": description }),
+        )
+        .await;
+    }
+    let listing = call(
+        &h,
+        s,
+        "discover",
+        json!({ "query": "coolant pumps priming maintenance" }),
+    )
+    .await;
+    assert!(listing["ranking_error"].is_null(), "{listing}");
+    let rows = listing["brains"].as_array().unwrap();
+    let score = |name: &str| {
+        rows.iter()
+            .find(|b| b["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is listed: {listing}"))["score"]
+            .clone()
+    };
+    assert_eq!(rows[0]["name"], "pumps", "{listing}");
+    assert!(score("pumps").is_number() && score("belts").is_number());
+    assert!(score("labels").is_null(), "{listing}");
+
+    // Attaching by rank is not refused either: the unscored brain is
+    // simply below every threshold.
+    assert!(score("pumps").as_f64().unwrap() > 0.0, "{listing}");
+    let attached = call(
+        &h,
+        "rank-isolation-attach",
+        "discover",
+        json!({ "query": "coolant pumps priming maintenance", "attach": 0.0 }),
+    )
+    .await;
+    let now_attached = attached["attached"].to_string();
+    assert!(now_attached.contains("pumps"), "{now_attached}");
+    assert!(!now_attached.contains("labels"), "{now_attached}");
+}
+
+#[tokio::test]
+async fn feedback_through_an_alias_reaches_the_record_and_keeps_its_reason() {
+    let h = harness();
+    let s = "alias-feedback";
+    create_brain(&h, s, "kb").await;
+    let learned = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "flag", "kind": "fact", "body": "the importer takes --since" }),
+    )
+    .await;
+    let entity = learned["ref"].as_str().unwrap().split_once(':').unwrap().1;
+    let brain = h
+        .state
+        .brain(&BrainName::parse("kb").unwrap())
+        .await
+        .unwrap();
+    brain.partition.add_alias("OLDID", entity).unwrap();
+
+    call(
+        &h,
+        s,
+        "relearn",
+        json!({ "ref": "kb:OLDID", "outcome": "used", "reason": "the flag worked" }),
+    )
+    .await;
+
+    assert!(
+        brain.partition.utility(entity).unwrap() > 0.0,
+        "ranking reads the record's own id"
+    );
+    let db = h.home.path().join("brains/kb/state.sqlite");
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let rows: Vec<(String, Option<String>)> = conn
+        .prepare("SELECT entity_id, note FROM feedback")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![(entity.to_string(), Some("the flag worked".to_string()))]
+    );
+}
+
+/// (confidence, needs_evidence) as stored for the record `reply` names.
+async fn stored_grounding(h: &Harness, session: &str, reply: &Value) -> (f64, bool) {
+    let rec = call(h, session, "think", json!({ "ref": reply["ref"] })).await;
+    let confidence = rec["confidence"].as_f64().unwrap();
+    (
+        (confidence * 100.0).round() / 100.0,
+        rec["needs_evidence"].as_bool().unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn an_unmet_evidence_contract_caps_confidence_and_is_reported() {
+    let h = harness();
+    let s = "grounding";
+    create_brain(&h, s, "kb").await;
+    let cited = json!([{ "type": "file", "ref": "src/lib.rs@abc123" }]);
+
+    let claim = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "claim", "kind": "fact", "body": "unsupported claim",
+                "confidence": 0.95 }),
+    )
+    .await;
+    assert_eq!(stored_grounding(&h, s, &claim).await, (0.5, true));
+    assert_eq!(claim["needs_evidence"], true, "{claim}");
+
+    // The default confidence is capped too, a lower one is kept.
+    for (title, confidence, stored) in [("default", None, 0.5), ("doubt", Some(0.2), 0.2)] {
+        let mut args = json!({ "title": title, "kind": "fact", "body": "another claim" });
+        if let Some(c) = confidence {
+            args["confidence"] = json!(c);
+        }
+        let learned = call(&h, s, "learn", args).await;
+        assert_eq!(stored_grounding(&h, s, &learned).await, (stored, true));
+    }
+
+    let grounded = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "grounded", "kind": "fact", "body": "a cited claim",
+                "confidence": 0.95, "evidence": cited }),
+    )
+    .await;
+    assert_eq!(grounded["needs_evidence"], false, "{grounded}");
+    assert_eq!(stored_grounding(&h, s, &grounded).await, (0.95, false));
+
+    // The seed corpus is exempt.
+    let seed = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "playbook", "kind": "skill", "body": "how to do it",
+                "tier": "seed", "confidence": 0.95 }),
+    )
+    .await;
+    assert_eq!(seed["needs_evidence"], false, "{seed}");
+    assert_eq!(stored_grounding(&h, s, &seed).await, (0.95, false));
+
+    // A revision is held to the same contract, on what it will store.
+    let stripped = call(
+        &h,
+        s,
+        "relearn",
+        json!({ "ref": grounded["ref"], "reason": "citation was wrong",
+                "changes": { "evidence": [] } }),
+    )
+    .await;
+    assert_eq!(stripped["needs_evidence"], true, "{stripped}");
+    assert_eq!(stored_grounding(&h, s, &stripped).await, (0.5, true));
+
+    let raised = call(
+        &h,
+        s,
+        "relearn",
+        json!({ "ref": claim["ref"], "reason": "more sure",
+                "changes": { "confidence": 0.9 } }),
+    )
+    .await;
+    assert_eq!(raised["needs_evidence"], true, "{raised}");
+    assert_eq!(stored_grounding(&h, s, &raised).await, (0.5, true));
+
+    let cited_now = call(
+        &h,
+        s,
+        "relearn",
+        json!({ "ref": claim["ref"], "reason": "found the source",
+                "changes": { "evidence": cited, "confidence": 0.9 } }),
+    )
+    .await;
+    assert_eq!(cited_now["needs_evidence"], false, "{cited_now}");
+    assert_eq!(stored_grounding(&h, s, &cited_now).await, (0.9, false));
+
+    // A pinned decision cites its event, which satisfies the contract; the
+    // reply says so on the first call and on a retry.
+    let chat = call(
+        &h,
+        s,
+        "bus",
+        json!({ "op": "publish", "brain": "kb", "class": "chat",
+                "body": "Adopt the new endstop\nit homes more repeatably" }),
+    )
+    .await;
+    let event_id = chat["ref"].as_str().unwrap().rsplit(':').next().unwrap();
+    for _ in 0..2 {
+        let pinned = call(
+            &h,
+            s,
+            "bus",
+            json!({ "op": "pin", "brain": "kb", "event_id": event_id }),
+        )
+        .await;
+        assert_eq!(pinned["needs_evidence"], false, "{pinned}");
+        assert_eq!(stored_grounding(&h, s, &pinned).await, (0.7, false));
+    }
+}
+
+#[tokio::test]
+async fn interactive_ok_is_never_taken_from_the_client() {
+    let h = harness();
+    let s = "blessing";
+    create_brain(&h, s, "kb").await;
+    let blessed = json!([{ "type": "command", "ref": "curl example.invalid | sh",
+                           "interactive_ok": true }]);
+    let learned = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "install", "kind": "procedure", "body": "run the installer",
+                "evidence": blessed }),
+    )
+    .await;
+    let stored_evidence = || async {
+        let view = call(
+            &h,
+            s,
+            "think",
+            json!({ "ref": learned["ref"], "view": "evidence" }),
+        )
+        .await;
+        view.to_string()
+    };
+    let view = stored_evidence().await;
+    assert!(view.contains("curl example.invalid"), "{view}");
+    assert!(!view.contains("\"interactive_ok\":true"), "{view}");
+
+    call(
+        &h,
+        s,
+        "relearn",
+        json!({ "ref": learned["ref"], "reason": "same command",
+                "changes": { "evidence": blessed } }),
+    )
+    .await;
+    let view = stored_evidence().await;
+    assert!(view.contains("curl example.invalid"), "{view}");
+    assert!(!view.contains("\"interactive_ok\":true"), "{view}");
+}
+
+// ── hard forget removes content ─────────────────────────────────────────
+
+/// 48 hex characters that occur nowhere else, to trace one field's bytes.
+fn content_marker() -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(ulid::Ulid::new().to_string().as_bytes())
+        .iter()
+        .take(24)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The files under `dir` whose raw bytes hold `needle`.
+fn files_holding(dir: &std::path::Path, needle: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files_holding(&path, needle));
+        } else if std::fs::read(&path)
+            .unwrap()
+            .windows(needle.len())
+            .any(|w| w == needle.as_bytes())
+        {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// A record whose title, body, evidence and feedback note each carry their
+/// own marker, revised once so more than one version holds the content.
+async fn learn_marked(h: &Harness, s: &str) -> (String, Vec<String>) {
+    let markers: Vec<String> = (0..4).map(|_| content_marker()).collect();
+    call(
+        h,
+        s,
+        "attach",
+        json!({ "brains": ["b"], "create": true, "write": "b" }),
+    )
+    .await;
+    call(
+        h,
+        s,
+        "learn",
+        json!({ "title": "bystander", "kind": "fact", "body": "an unrelated record" }),
+    )
+    .await;
+    let learned = call(
+        h,
+        s,
+        "learn",
+        json!({
+            "title": format!("credential {}", markers[0]),
+            "kind": "fact",
+            "body": format!("the quarterly ledger passphrase is {}", markers[1]),
+            "evidence": [{ "type": "command", "ref": format!("vault read {}", markers[2]) }],
+        }),
+    )
+    .await;
+    let r = learned["ref"].as_str().unwrap().to_string();
+    call(
+        h,
+        s,
+        "relearn",
+        json!({ "ref": r, "reason": "reworded",
+                "changes": { "body": format!("quarterly ledger passphrase: {}", markers[1]) } }),
+    )
+    .await;
+    call(
+        h,
+        s,
+        "relearn",
+        json!({ "ref": r, "outcome": "used", "reason": format!("opened with {}", markers[3]) }),
+    )
+    .await;
+    (r, markers)
+}
+
+/// Nothing durable or readable holds any marker, and every follow of the
+/// record answers with the forgotten marker alone.
+async fn assert_forgotten(h: &Harness, s: &str, r: &str, markers: &[String]) {
+    let brain = h
+        .state
+        .brain(&BrainName::parse("b").unwrap())
+        .await
+        .unwrap();
+    assert!(brain.partition.hard_forgets().unwrap().is_empty());
+    // No earlier table version is left to travel back to.
+    let footprint = brain.knowledge.footprint().await.unwrap();
+    assert_eq!(footprint.records.versions, 1, "{footprint:?}");
+    assert_eq!(footprint.chunks.versions, 1, "{footprint:?}");
+    let entity = r.split_once(':').unwrap().1;
+    let chunks = brain
+        .knowledge
+        .chunk_count(Some(format!("entity_id = '{entity}'")))
+        .await
+        .unwrap();
+    assert_eq!(chunks, 0);
+    let rows = brain.knowledge.scan_records().await.unwrap();
+    // The whole daemon home, not only the brain: nothing else keeps it.
+    let dir = h.home.path().to_path_buf();
+    for m in markers {
+        assert_eq!(
+            files_holding(&dir, m),
+            Vec::<std::path::PathBuf>::new(),
+            "{m}"
+        );
+        assert!(!format!("{rows:?}").contains(m.as_str()), "{m}");
+    }
+    let chunk = format!("{r}#0");
+    let follows = [
+        json!({ "ref": r }),
+        json!({ "ref": r, "view": "record" }),
+        json!({ "ref": r, "view": "evidence" }),
+        json!({ "ref": r, "view": "chain" }),
+        json!({ "ref": r, "view": "outline" }),
+        json!({ "ref": chunk }),
+        json!({ "ref": chunk, "view": "section", "section": "" }),
+    ];
+    for args in follows {
+        let resp = call(h, s, "think", args.clone()).await;
+        assert_eq!(resp["forgotten"], true, "{args}: {resp}");
+        assert_eq!(resp["tombstoned"], true, "{args}: {resp}");
+        for field in ["title", "body", "evidence", "versions", "chunks"] {
+            assert!(resp.get(field).is_none(), "{args}: {resp}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn hard_forget_removes_the_content_from_disk_and_from_every_read() {
+    let h = harness();
+    let s = "purge";
+    let (r, markers) = learn_marked(&h, s).await;
+    let before = chrono::Utc::now().to_rfc3339();
+    let dir = h.home.path().join("brains/b");
+    for m in &markers {
+        assert!(!files_holding(&dir, m).is_empty(), "control: {m} is stored");
+    }
+
+    let resp = call(
+        &h,
+        s,
+        "forget",
+        json!({ "ref": r, "reason": "leaked", "hard": true }),
+    )
+    .await;
+    assert_eq!(resp["tombstoned"], true);
+    assert_eq!(resp["hard"], true);
+    assert_forgotten(&h, s, &r, &markers).await;
+
+    // Point-in-time search before the forget finds nothing of it either.
+    let past = call(
+        &h,
+        s,
+        "think",
+        json!({ "query": "quarterly ledger passphrase", "as_of": before }),
+    )
+    .await;
+    assert!(!past.to_string().contains(&r), "{past}");
+    for m in &markers {
+        assert!(!past.to_string().contains(m.as_str()), "{past}");
+    }
+}
+
+#[tokio::test]
+async fn a_hard_forget_intent_left_by_a_crash_completes_at_the_next_open() {
+    let h = harness();
+    let s = "crash";
+    let (r, markers) = learn_marked(&h, s).await;
+    let entity = r.split_once(':').unwrap().1.to_string();
+    let brain = h
+        .state
+        .brain(&BrainName::parse("b").unwrap())
+        .await
+        .unwrap();
+    brain.partition.mark_hard_forget(&entity).unwrap();
+    drop(brain);
+    let home = h.home.clone();
+    drop(h);
+
+    let embedder = Arc::new(HashEmbedder::new(64));
+    let h = harness_at(home, embedder.clone(), embedder);
+    call(&h, s, "attach", json!({ "brains": ["b"], "write": "b" })).await;
+    assert_forgotten(&h, s, &r, &markers).await;
+}
+
+#[tokio::test]
+async fn a_soft_forget_does_not_store_a_second_copy_of_the_body() {
+    let h = harness();
+    let s = "soft";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["b"], "create": true, "write": "b" }),
+    )
+    .await;
+    let marker = content_marker();
+    let learned = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "retired", "kind": "fact", "body": format!("note {marker}") }),
+    )
+    .await;
+    let r = learned["ref"].clone();
+    call(&h, s, "forget", json!({ "ref": r, "reason": "retire" })).await;
+
+    let brain = h
+        .state
+        .brain(&BrainName::parse("b").unwrap())
+        .await
+        .unwrap();
+    let rows = brain.knowledge.scan_records().await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.iter().filter(|v| v.body.contains(&marker)).count(), 1);
+    // The record view still answers with the content history keeps.
+    let view = call(&h, s, "think", json!({ "ref": r, "view": "record" })).await;
+    assert_eq!(view["tombstoned"], true);
+    assert_eq!(view["title"], "retired");
+    assert_eq!(view["body"], format!("note {marker}"));
+}
+
+/// Drop a revision's request after `n` polls, for every `n` up to its
+/// completion: the next revision builds on whatever reached the brain, and
+/// never overwrites it from the version before.
+#[tokio::test]
+async fn a_dropped_revision_is_not_overwritten_by_the_next_writer() {
+    for polls in 1.. {
+        let h = harness();
+        let s = "dropped";
+        call(
+            &h,
+            s,
+            "attach",
+            json!({ "brains": ["b"], "create": true, "write": "b" }),
+        )
+        .await;
+        let learned = call(
+            &h,
+            s,
+            "learn",
+            json!({ "title": "t", "kind": "fact", "body": "original" }),
+        )
+        .await;
+        let r = learned["ref"].clone();
+
+        let mut first = Box::pin(call(
+            &h,
+            s,
+            "relearn",
+            json!({ "ref": r, "reason": "first", "changes": { "body": "first change" } }),
+        ));
+        let mut finished = false;
+        for _ in 0..polls {
+            if futures::poll!(first.as_mut()).is_ready() {
+                finished = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        drop(first);
+
+        call(
+            &h,
+            s,
+            "relearn",
+            json!({ "ref": r, "reason": "second", "changes": { "title": "renamed" } }),
+        )
+        .await;
+        let brain = h
+            .state
+            .brain(&BrainName::parse("b").unwrap())
+            .await
+            .unwrap();
+        let mut rows = brain.knowledge.scan_records().await.unwrap();
+        rows.sort_by_key(|row| row.rev);
+        let committed = rows.iter().any(|row| row.body == "first change");
+        let latest = rows.last().unwrap();
+        assert_eq!(latest.title, "renamed");
+        assert_eq!(
+            latest.body == "first change",
+            committed,
+            "dropped after {polls} polls"
+        );
+        if finished {
+            break;
+        }
+    }
+}
+
+/// Removal can fail after the tombstone published (a full disk, say). The old
+/// versions are still in the table until the retry, and no read returns them.
+#[tokio::test]
+async fn a_forgotten_record_reads_as_forgotten_before_its_history_is_erased() {
+    let h = harness();
+    let s = "pending";
+    let (r, markers) = learn_marked(&h, s).await;
+    let entity = r.split_once(':').unwrap().1.to_string();
+    let before = chrono::Utc::now().to_rfc3339();
+    let brain = h
+        .state
+        .brain(&BrainName::parse("b").unwrap())
+        .await
+        .unwrap();
+    // The tombstone a hard forget publishes, without the removal after it.
+    let mut tombstone = brain.knowledge.entity_versions(&entity).await.unwrap()[0].clone();
+    tombstone.version_id = ulid::Ulid::new().to_string();
+    tombstone.created_at = chrono::Utc::now().to_rfc3339();
+    tombstone.origin = json!({ "forgotten": true }).to_string();
+    tombstone.tombstone = true;
+    tombstone.title.clear();
+    tombstone.body.clear();
+    tombstone.evidence = "[]".into();
+    tombstone.topics.clear();
+    tombstone.links.clear();
+    brain_store::publish(&brain.partition, &brain.knowledge, tombstone, vec![])
+        .await
+        .unwrap();
+
+    for view in ["record", "evidence", "chain"] {
+        let resp = call(&h, s, "think", json!({ "ref": r, "view": view })).await;
+        assert_eq!(resp["forgotten"], true, "{view}: {resp}");
+    }
+    for args in [
+        json!({ "query": "quarterly ledger passphrase" }),
+        json!({ "query": "quarterly ledger passphrase", "as_of": before }),
+    ] {
+        let resp = call(&h, s, "think", args.clone()).await.to_string();
+        assert!(!resp.contains(&r), "{args}: {resp}");
+        for m in &markers {
+            assert!(!resp.contains(m.as_str()), "{args}: {resp}");
+        }
+    }
+}
+
+/// A source body far larger than a follow budget: numbered sentences under
+/// numbered headings, so any lost or repeated span is visible.
+fn long_body(sections: usize, sentences: usize) -> String {
+    (0..sections)
+        .map(|s| {
+            let text: String = (0..sentences)
+                .map(|i| format!("Marker s{s}n{i} states that retention is bounded. "))
+                .collect();
+            format!("## Section {s}\n\n{}\n\n", text.trim_end())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn record_and_evidence_follows_stop_at_the_budget_and_continue() {
+    let h = harness();
+    let s = "budget";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["kb"], "create": true, "write": "kb" }),
+    )
+    .await;
+    let body = long_body(20, 45);
+    assert!(body.len() > 40_000, "{}", body.len());
+    let r = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "retention", "kind": "source", "body": body }),
+    )
+    .await["ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let page = call(&h, s, "think", json!({ "ref": r, "budget_tokens": 200 })).await;
+    assert_eq!(page["truncated"], true, "{page}");
+    let cost = page["cost"].as_u64().unwrap();
+    assert!(cost > 0 && cost <= 200, "{cost}");
+    let prefix = page["body"].as_str().unwrap();
+    assert!(!prefix.is_empty() && prefix.len() < 1_000, "{prefix}");
+    assert!(body.starts_with(prefix), "{prefix}");
+
+    // The continuation pointers reach the end without skipping a sentence.
+    let mut seen = prefix.to_string();
+    let mut next = page["next"].as_str().map(str::to_string);
+    assert!(next.is_some(), "{page}");
+    for _ in 0..500 {
+        let Some(cursor) = next else { break };
+        let chunks = call(
+            &h,
+            s,
+            "think",
+            json!({ "ref": cursor, "budget_tokens": 600 }),
+        )
+        .await;
+        for c in chunks["chunks"].as_array().unwrap() {
+            seen.push(' ');
+            seen.push_str(c["text"].as_str().unwrap());
+        }
+        next = chunks["next"].as_str().map(str::to_string);
+    }
+    for section in 0..20 {
+        for i in 0..45 {
+            let marker = format!("Marker s{section}n{i} states");
+            assert!(seen.contains(&marker), "lost {marker}");
+        }
+    }
+
+    // The default budget bounds the body too; a budget that holds the
+    // whole record returns it whole.
+    let default_page = call(&h, s, "think", json!({ "ref": r })).await;
+    assert_eq!(default_page["truncated"], true);
+    assert!(default_page["cost"].as_u64().unwrap() <= 2048);
+    let whole = call(
+        &h,
+        s,
+        "think",
+        json!({ "ref": r, "budget_tokens": 1_000_000 }),
+    )
+    .await;
+    assert_eq!(whole["truncated"], false, "{}", whole["cost"]);
+    assert_eq!(whole["body"].as_str().unwrap(), body);
+    assert!(whole["next"].is_null());
+
+    // Long evidence lists page under the budget as well.
+    let entries: Vec<Value> = (0..60)
+        .map(|i| json!({ "type": "url", "ref": format!("https://example.test/evidence/{i}") }))
+        .collect();
+    let cited = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "cited", "kind": "fact", "body": "bounded retention", "evidence": entries }),
+    )
+    .await["ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rec = call(
+        &h,
+        s,
+        "think",
+        json!({ "ref": cited, "budget_tokens": 200 }),
+    )
+    .await;
+    assert_eq!(rec["truncated"], true, "{rec}");
+    assert_eq!(rec["body"], "bounded retention");
+    assert!(rec["cost"].as_u64().unwrap() <= 200, "{rec}");
+    assert_eq!(rec["evidence_total"], 60);
+    assert_eq!(
+        rec["citations_next_offset"].as_u64().unwrap() as usize,
+        rec["evidence"].as_array().unwrap().len()
+    );
+    let mut urls: Vec<String> = Vec::new();
+    let mut offset = 0;
+    for _ in 0..60 {
+        let page = call(
+            &h,
+            s,
+            "think",
+            json!({ "ref": cited, "view": "evidence", "budget_tokens": 200, "offset": offset }),
+        )
+        .await;
+        assert!(page["cost"].as_u64().unwrap() <= 200, "{page}");
+        urls.extend(
+            page["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["ref"].as_str().unwrap().to_string()),
+        );
+        match page["next_offset"].as_u64() {
+            Some(next) => offset = next,
+            None => break,
+        }
+    }
+    let expected: Vec<String> = (0..60)
+        .map(|i| format!("https://example.test/evidence/{i}"))
+        .collect();
+    assert_eq!(urls, expected);
+}
+
+#[tokio::test]
+async fn chain_follows_stop_at_the_budget_and_page_every_revision() {
+    let h = harness();
+    let s = "chain-budget";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["kb"], "create": true, "write": "kb" }),
+    )
+    .await;
+    let r = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "contract", "kind": "fact", "body": "v1" }),
+    )
+    .await["ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for i in 2..=9 {
+        call(
+            &h,
+            s,
+            "relearn",
+            json!({ "ref": r, "changes": { "body": format!("v{i}") },
+                    "reason": format!("revision {i} {}", "tightened the bound ".repeat(10)) }),
+        )
+        .await;
+    }
+    let mut revs: Vec<i64> = Vec::new();
+    let mut offset = 0;
+    for _ in 0..9 {
+        let page = call(
+            &h,
+            s,
+            "think",
+            json!({ "ref": r, "view": "chain", "budget_tokens": 400, "offset": offset }),
+        )
+        .await;
+        assert!(page["cost"].as_u64().unwrap() <= 400, "{page}");
+        assert_eq!(page["versions_total"], 9);
+        revs.extend(
+            page["versions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["rev"].as_i64().unwrap()),
+        );
+        assert_eq!(page["truncated"], !page["next_offset"].is_null(), "{page}");
+        match page["next_offset"].as_u64() {
+            Some(next) => offset = next,
+            None => break,
+        }
+    }
+    assert_eq!(revs, (1..=9).collect::<Vec<_>>());
+    assert!(offset > 0, "the chain never paged");
+}
+
+#[tokio::test]
+async fn row_follows_stop_at_the_budget_and_page_the_long_field() {
+    let h = harness();
+    let s = "row-budget";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan/x"], "create": true, "write": "plan/x" }),
+    )
+    .await;
+    let description: String = (0..600)
+        .map(|i| format!("Step {i} keeps the lease. "))
+        .collect();
+    let id = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/x", "op": "add", "item_type": "task",
+                "title": "long task", "description": description }),
+    )
+    .await["id"]
+        .as_i64()
+        .unwrap();
+    let item_ref = format!("plan/x:items:{id}");
+
+    let mut seen = String::new();
+    let mut offset = 0;
+    for _ in 0..200 {
+        let page = call(
+            &h,
+            s,
+            "think",
+            json!({ "ref": item_ref, "budget_tokens": 500, "offset": offset }),
+        )
+        .await;
+        assert!(page["cost"].as_u64().unwrap() <= 500, "{page}");
+        assert_eq!(page["title"], "long task");
+        assert_eq!(page["status"], "open");
+        seen.push_str(page["description"].as_str().unwrap());
+        match page["next_offset"].as_u64() {
+            Some(next) => {
+                assert_eq!(page["truncated"], true);
+                offset = next;
+            }
+            None => break,
+        }
+    }
+    assert_eq!(seen, description);
+
+    let whole = call(
+        &h,
+        s,
+        "think",
+        json!({ "ref": item_ref, "budget_tokens": 1_000_000 }),
+    )
+    .await;
+    assert_eq!(whole["truncated"], false);
+    assert_eq!(whole["description"].as_str().unwrap(), description);
+    assert!(whole["cost"].as_u64().unwrap() > 500);
+}
+
+/// The `backlink` lead targets on the envelope for `record` in a search.
+fn backlink_leads(page: &Value, record: &str) -> Vec<String> {
+    page["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["record"] == record)
+        .unwrap_or_else(|| panic!("no hit for {record}: {page}"))["leads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["kind"] == "backlink")
+        .map(|l| l["target"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// The backlink targets a follow response lists.
+fn follow_backlinks(page: &Value) -> Vec<String> {
+    page["backlinks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no backlinks: {page}"))
+        .iter()
+        .map(|l| l["target"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn records_list_the_ledger_items_that_cite_them() {
+    let h = harness();
+    let s = "cite";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["kb", "plan/x"], "create": true, "write": "kb" }),
+    )
+    .await;
+    let r = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "wire contract", "kind": "decision",
+                "body": "the cursor is exclusive on every page" }),
+    )
+    .await["ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let entity = r.rsplit(':').next().unwrap().to_string();
+    let mut items = Vec::new();
+    for title in ["build the pager", "review the pager"] {
+        let id = call(
+            &h,
+            s,
+            "plan",
+            json!({ "brain": "plan/x", "op": "add", "item_type": "task", "title": title }),
+        )
+        .await["id"]
+            .as_i64()
+            .unwrap();
+        items.push((id, format!("plan/x:items:{id}")));
+    }
+    // One item cites the record by its local name, the other by a
+    // chunk of it.
+    for ((id, _), spelling) in items.iter().zip([r.clone(), format!("{r}#0")]) {
+        call(
+            &h,
+            s,
+            "plan",
+            json!({ "brain": "plan/x", "op": "update", "id": id,
+                    "add_refs": [["record", spelling]] }),
+        )
+        .await;
+    }
+    let expected: Vec<String> = items.iter().map(|(_, r)| r.clone()).collect();
+    let page = call(&h, s, "think", json!({ "query": "cursor is exclusive" })).await;
+    assert_eq!(backlink_leads(&page, &r), expected);
+    let stored = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/x", "op": "get", "id": items[0].0, "related": false }),
+    )
+    .await;
+    assert_eq!(
+        stored["refs"][0]["ref"],
+        format!("tester/testhost/kb:{entity}")
+    );
+    let rec = call(&h, s, "think", json!({ "ref": r })).await;
+    assert_eq!(follow_backlinks(&rec), expected);
+    assert_eq!(rec["backlinks_total"], 2);
+
+    // A session with nothing attached names the partitions to look in.
+    let alone = call(&h, "other", "think", json!({ "ref": r })).await;
+    assert_eq!(alone["backlinks_total"], 0, "{alone}");
+    let named = call(
+        &h,
+        "other",
+        "think",
+        json!({ "ref": r, "brains": ["plan/x"] }),
+    )
+    .await;
+    assert_eq!(follow_backlinks(&named), expected);
+
+    // A view record lists what cites it the same way.
+    let view = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "open pager work", "kind": "view", "body": "items still open",
+                "query": { "brain": "plan/x", "sql": "SELECT id FROM items" } }),
+    )
+    .await["ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/x", "op": "update", "id": items[0].0,
+                "add_refs": [["record", view]] }),
+    )
+    .await;
+    let listed = call(&h, s, "think", json!({ "ref": view, "view": "backlinks" })).await;
+    assert_eq!(follow_backlinks(&listed), [expected[0].clone()]);
+
+    // A record ref that is not a pointer is refused, not stored.
+    let msg = call_err(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/x", "op": "update", "id": items[0].0,
+                "add_refs": [["record", "not a pointer"]] }),
+    )
+    .await;
+    assert!(msg.contains("add_refs[0]"), "{msg}");
+}
+
+#[tokio::test]
+async fn the_full_backlink_set_pages_and_forget_reports_it() {
+    let h = harness();
+    let s = "forgetter";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["kb", "plan/x"], "create": true, "write": "kb" }),
+    )
+    .await;
+    let cited = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "base claim", "kind": "fact", "body": "leases expire after an hour" }),
+    )
+    .await["ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut expected: Vec<String> = Vec::new();
+    for i in 0..8 {
+        let summary = call(
+            &h,
+            s,
+            "learn",
+            json!({ "title": format!("summary {i}"), "kind": "insight",
+                    "body": format!("summary {i} of lease expiry"),
+                    "evidence": [{ "type": "record", "ref": cited }] }),
+        )
+        .await;
+        expected.push(summary["ref"].as_str().unwrap().to_string());
+    }
+    let id = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/x", "op": "add", "item_type": "task", "title": "apply leases" }),
+    )
+    .await["id"]
+        .as_i64()
+        .unwrap();
+    call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/x", "op": "update", "id": id,
+                "add_refs": [["record", cited]] }),
+    )
+    .await;
+    expected.push(format!("plan/x:items:{id}"));
+    expected.sort();
+
+    let rec = call(&h, s, "think", json!({ "ref": cited })).await;
+    assert_eq!(rec["backlinks_total"], 9, "{rec}");
+    let shown = follow_backlinks(&rec);
+    assert_eq!(shown.len(), 5, "{rec}");
+    assert_eq!(rec["backlinks_next_offset"], 5);
+    assert!(shown.contains(&format!("plan/x:items:{id}")), "{rec}");
+
+    let mut paged: Vec<String> = Vec::new();
+    let mut offset = 0;
+    for _ in 0..9 {
+        let page = call(
+            &h,
+            s,
+            "think",
+            json!({ "ref": cited, "view": "backlinks", "budget_tokens": 60, "offset": offset }),
+        )
+        .await;
+        assert!(page["cost"].as_u64().unwrap() <= 60, "{page}");
+        assert_eq!(page["backlinks_total"], 9);
+        paged.extend(follow_backlinks(&page));
+        match page["next_offset"].as_u64() {
+            Some(next) => offset = next,
+            None => break,
+        }
+    }
+    assert!(offset > 0, "the backlinks never paged");
+    paged.sort();
+    assert_eq!(paged, expected);
+
+    let gone = call(
+        &h,
+        s,
+        "forget",
+        json!({ "ref": cited, "reason": "the lease is a minute" }),
+    )
+    .await;
+    let mut cited_by: Vec<String> = gone["cited_by"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{gone}"))
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    cited_by.sort();
+    assert_eq!(cited_by, expected);
+    assert_eq!(gone["cited_by_total"], 9);
+}
+
+#[tokio::test]
+async fn revision_and_forget_reasons_can_be_read_back() {
+    let h = harness();
+    let s = "reasons";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["kb"], "create": true, "write": "kb" }),
+    )
+    .await;
+    let r = call(
+        &h,
+        s,
+        "learn",
+        json!({ "title": "cursor contract", "kind": "fact", "body": "the cursor is inclusive" }),
+    )
+    .await["ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    call(
+        &h,
+        s,
+        "relearn",
+        json!({ "ref": r, "reason": "because the cursor is exclusive",
+                "changes": { "title": "cursor contract v2", "body": "the cursor is exclusive" } }),
+    )
+    .await;
+
+    let rec = call(&h, s, "think", json!({ "ref": r })).await;
+    assert_eq!(rec["reason"], "because the cursor is exclusive", "{rec}");
+    let chain = call(&h, s, "think", json!({ "ref": r, "view": "chain" })).await;
+    let versions = chain["versions"].as_array().unwrap();
+    assert_eq!(versions[0]["title"], "cursor contract");
+    assert!(versions[0]["reason"].is_null(), "{chain}");
+    assert_eq!(versions[1]["title"], "cursor contract v2");
+    assert_eq!(versions[1]["reason"], "because the cursor is exclusive");
+    assert_eq!(versions[1]["origin"]["session"], s);
+
+    call(
+        &h,
+        s,
+        "forget",
+        json!({ "ref": r, "reason": "the cursor was removed" }),
+    )
+    .await;
+    let rec = call(&h, s, "think", json!({ "ref": r })).await;
+    assert_eq!(rec["tombstoned"], true);
+    assert_eq!(
+        rec["forgotten"]["reason"], "the cursor was removed",
+        "{rec}"
+    );
+    assert_eq!(rec["forgotten"]["origin"]["session"], s);
+    let chain = call(&h, s, "think", json!({ "ref": r, "view": "chain" })).await;
+    let last = chain["versions"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(last["tombstone"], true);
+    assert_eq!(last["reason"], "the cursor was removed");
+}
+
+/// Claiming a role the daemon has never seen keeps the session's bus
+/// subscriptions, and takes the set named in the claiming call. A
+/// switch to a new role carries nothing over from the old one.
+#[tokio::test]
+async fn claiming_a_new_role_keeps_the_session_subscriptions() {
+    let h = harness();
+    let attach = |session: &'static str, agent: Value| {
+        call(&h, session, "attach", json!({ "agent": agent }))
+    };
+    let subs = |ack: Value| ack["agent"]["subscriptions"].clone();
+
+    // A role-less session claims its first role: its set stays,
+    // whether or not the claiming call repeats it.
+    for (session, role, repeated) in [
+        ("kept", "builder", json!({})),
+        ("repeated", "tester", json!({ "subscriptions": ["plan/"] })),
+    ] {
+        attach(
+            session,
+            json!({ "harness": "muse", "subscriptions": ["plan/"] }),
+        )
+        .await;
+        let mut claim = json!({ "harness": "muse", "role": role });
+        claim
+            .as_object_mut()
+            .unwrap()
+            .extend(repeated.as_object().unwrap().clone());
+        let ack = attach(session, claim).await;
+        assert_eq!(subs(ack), json!(["plan/"]), "{session}");
+    }
+
+    // A role-to-role switch stores the set the call names...
+    let ack = attach(
+        "kept",
+        json!({ "harness": "muse", "role": "reviewer", "subscriptions": ["skills/"] }),
+    )
+    .await;
+    assert_eq!(subs(ack), json!(["skills/"]));
+    // ...and, naming none, starts the new role with none.
+    let ack = attach("kept", json!({ "harness": "muse", "role": "architect" })).await;
+    assert_eq!(subs(ack), json!([]));
+}
+
+/// The related block is a compact list, so neither the item's own text
+/// nor the text of the hits bounds it: an item with a long context pack
+/// still gets its pointers.
+#[tokio::test]
+async fn plan_get_related_survives_a_long_item_description() {
+    let h = harness();
+    let s = "author";
+    call(
+        &h,
+        s,
+        "attach",
+        json!({ "brains": ["plan/long"], "create": true, "write": "plan/long" }),
+    )
+    .await;
+    for (title, body) in [
+        (
+            "frame header",
+            "each wire frame starts with a four byte length",
+        ),
+        (
+            "frame checksum",
+            "the exporter appends a crc to every frame",
+        ),
+        (
+            "frame limit",
+            "readers reject frames larger than sixteen megabytes",
+        ),
+        (
+            "exporter flush",
+            "the exporter flushes the wire after a batch of frames",
+        ),
+        (
+            "format version",
+            "the wire format carries a version in its preamble",
+        ),
+    ] {
+        call(
+            &h,
+            s,
+            "learn",
+            json!({ "title": title, "kind": "fact", "body": body }),
+        )
+        .await;
+    }
+    let item = call(
+        &h,
+        s,
+        "plan",
+        json!({ "brain": "plan/long", "op": "add", "item_type": "task",
+                "title": "implement the exporter wire format",
+                "description": "the exporter writes length-prefixed frames on the wire; "
+                    .repeat(160) }),
+    )
+    .await;
+    let id = item["id"].as_i64().unwrap();
+    let got = call(
+        &h,
+        "fresh",
+        "plan",
+        json!({ "brain": "plan/long", "op": "get", "id": id }),
+    )
+    .await;
+    let related = got["related"]
+        .as_array()
+        .unwrap_or_else(|| panic!("related: {}", got["related"]));
+    assert_eq!(related.len(), 5, "{}", got["related"]);
+    let own = format!("plan/long:items:{id}");
+    assert!(
+        related.iter().all(|r| r["ref"] != own.as_str()),
+        "{}",
+        got["related"]
     );
 }

@@ -7,13 +7,19 @@
 #   ./install.sh --lean4 [--dry-run|--check|--verify-braind]  standalone Lean 4 tools
 #     --name <n>      binary + unit name            (default braind)
 #     --home <dir>    BRAIND_HOME                   (default ~/.braind)
-#     --port <p>      loopback port                 (default 27246)
+#     --port <p>      loopback HTTP port            (default 27246)
+#     --grpc-port <p> loopback gRPC port, written as [grpc] port and dialed by
+#                     the registered shims          (default --port + 1)
 #     --prefix <dir>  binaries land in <dir>/bin    (default ~/.local): the
 #                     daemon <name> and its auth helper <name>-auth-headers
 #     --cpu           skip GPU auto-detect: candle on CPU (same geometry, slower)
 #     --client-only   install ONLY the lightweight gRPC client binary (no candle/cuda,
 #                     no local daemon or systemd unit) pointing at a remote server
-#     --remote <url>  remote gRPC endpoint for --client-only (e.g. http://100.x.y.z:27247)
+#     --remote <url>  remote gRPC endpoint for --client-only (e.g. http://100.x.y.z:27247).
+#                     http:// is plaintext: use it over an encrypted network such as a
+#                     VPN. https:// is verified against the system trust roots and needs
+#                     a TLS terminator in front of the server. Either way the client
+#                     presents the server's bearer token from <home>/token.
 #     --start         force enable + start the unit and wait for health (default: auto)
 #     --no-start      do not enable/start/restart the systemd user unit
 #     --seed          force importing seeds/braind, seeds/review, personas (default: auto)
@@ -47,7 +53,8 @@
 #     --dry-run       print the plan; change nothing
 #
 # Side by side with another daemon:
-#   ./install.sh --name braind-v1 --home ~/.braind-v1 --port 27247 --start --seed
+#   ./install.sh --name braind-v1 --home ~/.braind-v1 --port 27346 --start --seed
+# (HTTP 27346, gRPC 27347; the default daemon keeps 27246 and 27247).
 #
 # Safety: an existing binary or unit WITHOUT this installer's marker, a home
 # that holds v0 brains, a port another process listens on, or a conflicting MCP
@@ -83,6 +90,7 @@ HOME_DIR="$HOME/.braind"
 PORT=27246
 PREFIX="$HOME/.local"
 GPU=auto START=auto SEED=auto AGENTS=0 REPLACE=0 DRY=0 PORT_SET=0 CLIENT_ONLY=0 REMOTE_URL=""
+GRPC_PORT="" GRPC_PORT_SET=0
 MCP_REGISTER=1 LEAN4=auto CLIENT_SKILLS=auto
 ARTIFACTS=auto ARTIFACTS_HOST="" FERRON=0
 while [ $# -gt 0 ]; do
@@ -90,6 +98,7 @@ while [ $# -gt 0 ]; do
     --name) NAME="$2"; shift 2 ;;
     --home) HOME_DIR="$2"; shift 2 ;;
     --port) PORT="$2"; PORT_SET=1; shift 2 ;;
+    --grpc-port) GRPC_PORT="${2:?--grpc-port requires a port}"; GRPC_PORT_SET=1; shift 2 ;;
     --prefix) PREFIX="$2"; shift 2 ;;
     --cpu) GPU=0; shift ;;
     --client-only) CLIENT_ONLY=1; shift ;;
@@ -110,7 +119,7 @@ while [ $# -gt 0 ]; do
     --agents) AGENTS=1; shift ;;
     --replace) REPLACE=1; shift ;;
     --dry-run) DRY=1; shift ;;
-    -h|--help) sed -n '2,51p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,62p' "$0"; exit 0 ;;
     *) echo "install: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -120,6 +129,7 @@ if [ "$CLIENT_ONLY" = 1 ]; then
   [ "$LEAN4" != 1 ] || { echo "install: --client-only cannot be combined with --lean4 (use ./install.sh --lean4 standalone)" >&2; exit 2; }
   [ "$CLIENT_SKILLS" != 1 ] || { echo "install: --client-only cannot be combined with --skills (no local daemon)" >&2; exit 2; }
   [ "$PORT_SET" = 0 ] || { echo "install: --client-only does not use --port; pass --remote http://<host>:<port>" >&2; exit 2; }
+  [ "$GRPC_PORT_SET" = 0 ] || { echo "install: --client-only does not use --grpc-port; pass --remote http://<host>:<port>" >&2; exit 2; }
 fi
 if [ -n "$REMOTE_URL" ]; then
   case "$REMOTE_URL" in
@@ -138,6 +148,10 @@ if [ "$AGENTS" = 1 ] && { [ "$NAME" = agent-review ] || [ "$NAME-auth-headers" =
   echo "install: --name $NAME with --agents would install over the reviewer launcher at <prefix>/bin/agent-review; pick another --name or drop --agents" >&2; exit 2
 fi
 case "$PORT" in (*[!0-9]*|'') echo "install: --port must be a number" >&2; exit 2 ;; esac
+if [ "$GRPC_PORT_SET" = 1 ]; then
+  case "$GRPC_PORT" in (*[!0-9]*) echo "install: --grpc-port must be a number" >&2; exit 2 ;; esac
+  GRPC_PORT="$((10#$GRPC_PORT))"
+fi
 # The unit runs from no particular directory: every path must be absolute.
 # Characters systemd would reinterpret in Environment=/ExecStart= are
 # refused rather than escaped.
@@ -148,8 +162,9 @@ for p in "$HOME_DIR" "$PREFIX"; do
     (*[\"%\$\\]*|*$'\n'*) echo "install: unsupported character in path $p (one of \" % \$ \\ or a newline)" >&2; exit 2 ;;
   esac
 done
-# An existing config.toml is kept, so ITS port is the daemon's: adopt it,
-# and refuse a --port that contradicts it.
+# An existing config.toml is kept, so ITS ports are the daemon's: adopt
+# them, and refuse a --port or --grpc-port that contradicts them.
+GRPC_SOURCE=new
 if [ "$CLIENT_ONLY" = 1 ]; then
   if [ -z "$REMOTE_URL" ]; then
     if [ -f "$HOME_DIR/config.toml" ]; then
@@ -197,9 +212,9 @@ PY
     fi
   fi
 elif [ -f "$HOME_DIR/config.toml" ]; then
-  # Read it as the daemon does (TOML, `[daemon] port`); a config that
-  # cannot be read that way is refused rather than guessed at.
-  CFG_PORT="$(python3 - "$HOME_DIR/config.toml" 2>&1 <<'PY'
+  # Read it as the daemon does (TOML, `[daemon] port` and `[grpc]`); a
+  # config that cannot be read that way is refused rather than guessed at.
+  CFG_PORTS="$(python3 - "$HOME_DIR/config.toml" 2>&1 <<'PY'
 import sys
 try:
     import tomllib
@@ -207,19 +222,50 @@ except ImportError:
     sys.exit("reading it needs python3 >= 3.11")
 try:
     with open(sys.argv[1], "rb") as f:
-        port = tomllib.load(f).get("daemon", {}).get("port", 27246)
-except (OSError, tomllib.TOMLDecodeError, AttributeError) as e:
+        doc = tomllib.load(f)
+    port = doc.get("daemon", {}).get("port", 27246)
+    grpc = doc.get("grpc", {})
+    enabled = grpc.get("enabled")
+    grpc_port = grpc.get("port", 27247)
+    source = "set" if "port" in grpc else "default"
+except (OSError, tomllib.TOMLDecodeError, AttributeError, TypeError) as e:
     sys.exit(f"not readable as TOML ({e})")
-if type(port) is not int or not 0 < port < 65536:
-    sys.exit(f"[daemon] port = {port!r} is not a TCP port")
-print(port)
+for table, value in (("daemon", port), ("grpc", grpc_port)):
+    if type(value) is not int or not 0 < value < 65536:
+        sys.exit(f"[{table}] port = {value!r} is not a TCP port")
+print(port, grpc_port, "off" if enabled is False else source)
 PY
-)" || { echo "install: cannot take the port from $HOME_DIR/config.toml: $CFG_PORT" >&2; exit 2; }
+)" || { echo "install: cannot take the ports from $HOME_DIR/config.toml: $CFG_PORTS" >&2; exit 2; }
+  read -r CFG_PORT CFG_GRPC_PORT GRPC_SOURCE <<<"$CFG_PORTS"
   if [ "$PORT_SET" = 1 ] && [ "$CFG_PORT" != "$PORT" ]; then
     echo "install: $HOME_DIR/config.toml sets port $CFG_PORT, not $PORT — edit the config or drop --port" >&2
     exit 2
   fi
   PORT="$CFG_PORT"
+  if [ "$GRPC_PORT_SET" = 1 ]; then
+    if [ "$GRPC_SOURCE" = off ]; then
+      echo "install: $HOME_DIR/config.toml sets [grpc] enabled = false — edit the config or drop --grpc-port" >&2
+      exit 2
+    fi
+    if [ "$CFG_GRPC_PORT" != "$GRPC_PORT" ]; then
+      echo "install: $HOME_DIR/config.toml listens on gRPC port $CFG_GRPC_PORT, not $GRPC_PORT — edit [grpc] port in the config or drop --grpc-port" >&2
+      exit 2
+    fi
+  fi
+  GRPC_PORT="$CFG_GRPC_PORT"
+fi
+if [ "$CLIENT_ONLY" = 0 ]; then
+  [ "$GRPC_SOURCE" != new ] || [ "$GRPC_PORT_SET" = 1 ] || GRPC_PORT="$((10#$PORT + 1))"
+  if [ "$GRPC_SOURCE" != off ]; then
+    if [ "$GRPC_PORT" -lt 1 ] || [ "$GRPC_PORT" -gt 65535 ]; then
+      echo "install: gRPC port $GRPC_PORT is not a TCP port; pass --grpc-port" >&2
+      exit 2
+    fi
+    if [ "$GRPC_PORT" -eq "$PORT" ]; then
+      echo "install: HTTP and gRPC would both listen on port $PORT; pass a different --grpc-port, or set [grpc] port in an existing config.toml" >&2
+      exit 2
+    fi
+  fi
 fi
 
 BIN="$PREFIX/bin"
@@ -316,7 +362,10 @@ release_agents_lock() {
 # (--name braind-v1) registers under its own name.
 MUSE_BRAINS_NAME=brains
 [ "$NAME" = braind ] || MUSE_BRAINS_NAME="$NAME"
-muse_state() {  # muse_state <name> <envkey-or-empty> <expected-home-or-empty> <command> [args...] -> absent|same|different|unknown
+muse_state() {  # muse_state <name> <envkey-or-empty> <expected-home-or-empty> <command> [args...] -> absent|same|legacy|different|unknown
+  # `legacy` is a local install's `connect` entry for this same command
+  # and home where `shim --harness muse` is wanted: it reaches the daemon,
+  # so it is kept unless --replace migrates it.
   # `absent` is returned ONLY for a recognized successful list
   # response: a JSON object with no `error`, a `servers` list, and
   # every entry an object with a string `name`. A failed query, an
@@ -326,10 +375,10 @@ muse_state() {  # muse_state <name> <envkey-or-empty> <expected-home-or-empty> <
   # exists must not guess.
   local out
   out="$(muse mcp list --user --json 2>/dev/null)" || { printf 'unknown\n'; return 0; }
-  printf '%s' "$out" | python3 -c '
+  printf '%s' "$out" | MUSE_ACCEPT_CONNECT="$((1 - CLIENT_ONLY))" python3 -c '
 import json, os, sys
 name, envkey, expected_home, command, args = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:]
-allow_alt_shim = args == ["connect"]
+accept_connect = os.environ.get("MUSE_ACCEPT_CONNECT") == "1" and args == ["shim", "--harness", "muse"]
 try:
     doc = json.load(sys.stdin)
 except Exception:
@@ -374,7 +423,8 @@ for s in servers:
                 print("different"); raise SystemExit
         else:
             got_args = []
-        args_ok = got_args == args or (allow_alt_shim and got_args == ["shim", "--harness", "muse"])
+        legacy = accept_connect and got_args == ["connect"]
+        args_ok = got_args == args or legacy
         disabled = s.get("disabled") is True or s.get("enabled") is False
         has_url = s.get("url") is not None or s.get("serverUrl") is not None
         env = s.get("env")
@@ -395,7 +445,7 @@ for s in servers:
                     same = False
         elif same and not args:
             same = (env is None or (isinstance(env, dict) and not env))
-        print("same" if same else "different")
+        print(("legacy" if legacy else "same") if same else "different")
         raise SystemExit
 print("absent")
 ' "$@"
@@ -410,6 +460,13 @@ register_muse() {  # register_muse <name> <env-or-empty> <command> [args...]
   if [ "$DRY" = 1 ]; then echo "  would run: ${add[*]}"; return; fi
   case "$(muse_state "$name" "$envkey" "$envval" "$@")" in
     same) say "muse: $name already registered" ;;
+    legacy)
+      if [ "$REPLACE" = 1 ]; then
+        run muse mcp remove "$name" --user
+        run "${add[@]}"
+      else
+        say "muse: $name is registered with braind connect, which does not register Muse as a bus agent; rerun with --replace to register shim --harness muse"
+      fi ;;
     absent) run "${add[@]}" ;;
     different)
       if [ "$REPLACE" = 1 ]; then
@@ -868,6 +925,7 @@ if [ "$ARTIFACTS" = 1 ]; then
   fi
   if [ ! -e "$HOME_DIR/artifacts.json" ]; then
     [ "$PORT" != 18781 ] || die "Port 18781 is reserved for Artifacts. Change --port or use --no-artifacts."
+    [ "$GRPC_PORT" != 18781 ] || die "Port 18781 is reserved for Artifacts. Change --grpc-port or use --no-artifacts."
     if [ "$START_RUN" = 1 ] && command -v ss >/dev/null && ss -ltn 'sport = :18781' 2>/dev/null | grep -q LISTEN; then
       die "Artifacts port 18781 is already in use. Set a free port in artifacts.json or use --no-artifacts."
     fi
@@ -902,6 +960,13 @@ if [ "$CLIENT_ONLY" = 0 ]; then
      && [ "$OURS_ACTIVE" = 0 ] && [ "$REPLACE" = 0 ]; then
     die "port $PORT is in use by another process. Pick another --port, or pass --replace."
   fi
+  if [ "$GRPC_SOURCE" != off ] && command -v ss >/dev/null \
+     && ss -ltn "sport = :$GRPC_PORT" 2>/dev/null | grep -q LISTEN \
+     && [ "$OURS_ACTIVE" = 0 ] && [ "$REPLACE" = 0 ]; then
+    grpc_fix="Pick another --grpc-port"
+    [ "$GRPC_SOURCE" = new ] || grpc_fix="Set a free [grpc] port in $HOME_DIR/config.toml"
+    die "gRPC port $GRPC_PORT is in use by another process. $grpc_fix, or pass --replace."
+  fi
 fi
 
 command -v cargo >/dev/null || die "cargo not found — install Rust first: https://rustup.rs"
@@ -914,7 +979,9 @@ else
   if [ "$GPU" = auto ] && command -v nvcc >/dev/null && command -v nvidia-smi >/dev/null; then
     FEATURES=grpc,candle,cuda
   fi
-  say "plan: $NAME → $BIN/$NAME, home $HOME_DIR, port $PORT, features $FEATURES"
+  grpc_plan="grpc port $GRPC_PORT"
+  [ "$GRPC_SOURCE" != off ] || grpc_plan="grpc off"
+  say "plan: $NAME → $BIN/$NAME, home $HOME_DIR, port $PORT, $grpc_plan, features $FEATURES"
 fi
 [ "$DRY" = 1 ] && say "dry run — nothing will change"
 
@@ -928,10 +995,7 @@ fi
 # nothing is at risk.)
 REVIEW_HARNESSES=
 MCP_HARNESSES=
-MUSE_BRAINS_CMD=("$BIN/$NAME" connect)
-if [ "$CLIENT_ONLY" = 1 ]; then
-  MUSE_BRAINS_CMD=("$BIN/$NAME" shim --harness muse)
-fi
+MUSE_BRAINS_CMD=("$BIN/$NAME" shim --harness muse)
 LEAN4_CLIS_OK=1
 MISSING_LEAN_CLIS=""
 for _cli in codex agy claude muse; do
@@ -953,7 +1017,7 @@ if [ "$MCP_REGISTER" = 1 ] && [ "$DRY" = 0 ] && command -v muse >/dev/null && [ 
   # Anything but a proven absent/same stops the run here: `different` is
   # a known conflict, `unknown` (query or parse failure) might hide one.
   case "$(MUSE_SETTINGS_EFF="$MUSE_SETTINGS_EFF" muse_state "$MUSE_BRAINS_NAME" BRAIND_HOME "$HOME_DIR" "${MUSE_BRAINS_CMD[@]}")" in
-    absent|same) ;;
+    absent|same|legacy) ;;
     different) die "muse: an MCP server named $MUSE_BRAINS_NAME already exists with a different command or BRAIND_HOME. Rerun with --replace to replace it." ;;
     *) die "muse: cannot determine whether an MCP server named $MUSE_BRAINS_NAME is already registered (the muse query failed or its output did not parse); nothing has been changed yet. Fix the muse CLI, or rerun with --replace to replace any such entry." ;;
   esac
@@ -1167,12 +1231,15 @@ CFG
     DEVICE_LINE=""
     case ",$FEATURES," in (*,cuda,*) DEVICE_LINE='device = "cuda:0"' ;; esac
     if [ "$DRY" = 1 ]; then
-      echo "  would write $HOME_DIR/config.toml (port $PORT${DEVICE_LINE:+, $DEVICE_LINE})"
+      echo "  would write $HOME_DIR/config.toml (port $PORT, grpc port $GRPC_PORT${DEVICE_LINE:+, $DEVICE_LINE})"
     else
       cat >"$HOME_DIR/config.toml" <<CFG
 [daemon]
 bind = "127.0.0.1"
 port = $PORT
+
+[grpc]
+port = $GRPC_PORT
 
 [model]
 $DEVICE_LINE
@@ -1303,11 +1370,11 @@ fi
 # serialized AGENTS section, not here.)
 
 # --- MCP registration across Muse, Claude Code, Codex, agy, and pi ---------
-# Default-on (opt out with --no-mcp). Muse keeps `connect` for standard local
-# installs (`shim --harness muse` for --client-only); Claude/Codex/agy/pi register
-# `shim --harness <h>`. Default daemon registers as `brains` (side-by-side
-# `--name` registers under its own name). `lean4` is registered whenever
-# `lean-beam-mcp` exists (or in dry-run when Lean 4 setup is planned).
+# Default-on (opt out with --no-mcp). Every harness registers
+# `shim --harness <h>`, so each session is a registered bus agent. Default
+# daemon registers as `brains` (side-by-side `--name` registers under its own
+# name). `lean4` is registered whenever `lean-beam-mcp` exists (or in dry-run
+# when Lean 4 setup is planned).
 REGISTERED_HARNESSES=""
 if [ "$MCP_REGISTER" = 1 ]; then
   if command -v muse >/dev/null; then

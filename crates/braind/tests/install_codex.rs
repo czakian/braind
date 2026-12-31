@@ -996,6 +996,36 @@ fn stage2_legacy_v2_without_settled_refuses_whole() {
 }
 
 #[test]
+fn stage2_the_unsettled_legacy_record_recovery_leaves_one_registration() {
+    let s = Scratch::new();
+    s.put_hooks(&legacy_hooks(DESC_7E4F223));
+    s.put_state(serde_json::json!({
+        "version": 2, "created_hooks_json": true,
+        "installed": [{ "command": legacy_cmd() }]
+    }));
+    let refused = text(&s.hooks_install(&[]));
+    assert!(
+        refused.contains(&format!("entries that run `{}`", legacy_cmd())),
+        "{refused}"
+    );
+
+    // Exactly what the message asks for.
+    let mut doc = s.hooks_value();
+    for groups in doc["hooks"].as_object_mut().unwrap().values_mut() {
+        groups.as_array_mut().unwrap().retain(|g| {
+            g["hooks"]
+                .as_array()
+                .is_none_or(|h| h.iter().all(|e| e["command"] != legacy_cmd()))
+        });
+    }
+    s.put_hooks_value(&doc);
+    fs::rename(s.state(), s.state().with_extension("aside")).unwrap();
+
+    ok(&s.hooks_install(&[]));
+    assert_eq!(session_start_commands(&s.hooks_value()), [m()]);
+}
+
+#[test]
 fn stage2_symlinked_or_invalid_hooks_json_is_refused() {
     let s = Scratch::new();
     fs::create_dir_all(s.home()).unwrap();
@@ -1239,11 +1269,16 @@ mod recorded {
 
     const TOKEN: &str = "recorded-test-token";
 
+    /// Runs once, after the daemon has applied the next `state put` and
+    /// before the installer sees the reply.
+    type AfterPut = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
     pub(super) struct TestDaemon {
         _dir: tempfile::TempDir,
         braind_home: PathBuf,
         state: Arc<AppState>,
         refuse_puts: Arc<AtomicBool>,
+        after_put: AfterPut,
         shutdown: Option<tokio::sync::oneshot::Sender<()>>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
@@ -1277,11 +1312,14 @@ mod recorded {
             let refuse_puts = Arc::new(AtomicBool::new(false));
             let inner_router = braind::mcp::router(state.clone(), TOKEN.to_string());
             let flag = refuse_puts.clone();
+            let after_put = AfterPut::default();
+            let hook = after_put.clone();
             let app = axum::Router::new().route(
                 "/mcp",
                 axum::routing::post(move |req: Request<Body>| {
                     let inner = inner_router.clone();
                     let flag = flag.clone();
+                    let hook = hook.clone();
                     async move {
                         let (parts, body) = req.into_parts();
                         let bytes = body.collect().await.unwrap().to_bytes();
@@ -1310,8 +1348,18 @@ mod recorded {
                                 }
                             }
                         }
+                        let is_put = serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| {
+                            v.pointer("/params/arguments/op").and_then(|x| x.as_str())
+                                == Some("put")
+                        });
                         let rebuilt = Request::from_parts(parts, Body::from(bytes));
-                        inner.oneshot(rebuilt).await.unwrap().into_response()
+                        let reply = inner.oneshot(rebuilt).await.unwrap().into_response();
+                        if is_put {
+                            if let Some(run) = hook.lock().unwrap().take() {
+                                run();
+                            }
+                        }
+                        reply
                     }
                 }),
             );
@@ -1350,9 +1398,16 @@ mod recorded {
                 braind_home,
                 state,
                 refuse_puts,
+                after_put,
                 shutdown: Some(shut_tx),
                 thread: Some(thread),
             }
+        }
+
+        /// Edit the target between the installer's journal write and its
+        /// first file write, as another program could.
+        pub(super) fn once_journalled(&self, edit: impl FnOnce() + Send + 'static) {
+            *self.after_put.lock().unwrap() = Some(Box::new(edit));
         }
 
         fn cmd(&self, codex_home: &Path, fake_home: &Path) -> Command {
@@ -2349,7 +2404,7 @@ mod recorded {
         let o1 = d.codex(&h1, &fh1, &["--hooks"]);
         assert!(!o1.status.success());
         assert!(
-            text(&o1).contains("clients/codex/install.sh --uninstall-hooks"),
+            text(&o1).contains("aside, then rerun") && !text(&o1).contains("install.sh"),
             "{}",
             text(&o1)
         );
@@ -2384,7 +2439,7 @@ mod recorded {
         let o2 = d.codex(&h2, &fh2, &["--hooks"]);
         assert!(!o2.status.success());
         assert!(
-            text(&o2).contains("clients/codex/install.sh --uninstall-hooks"),
+            text(&o2).contains("aside, then rerun") && !text(&o2).contains("install.sh"),
             "{}",
             text(&o2)
         );
@@ -2757,6 +2812,7 @@ mod stage3 {
       }
     ]
   }
+
 }
 "#;
         fs::write(h1.join("hooks.json"), foreign_raw).unwrap();
@@ -3595,5 +3651,116 @@ mod stage3 {
         ok(&d.ops_init(&fake_home, &[]));
         ok(&d.codex(&codex_home, &fake_home, &[]));
         assert!(codex_home.join("agents/braind-agent.toml").is_file());
+    }
+
+    fn group(command: &str) -> Value {
+        json!({ "hooks": [{ "type": "command", "command": command }] })
+    }
+
+    /// Append a group under `event`, creating hooks.json when absent.
+    fn append_group(home: &Path, event: &str, command: &str) {
+        let path = home.join("hooks.json");
+        fs::create_dir_all(home).unwrap();
+        let mut doc: Value = fs::read(&path)
+            .map(|b| serde_json::from_slice(&b).unwrap())
+            .unwrap_or_else(|_| json!({ "hooks": {} }));
+        if doc["hooks"][event].is_null() {
+            doc["hooks"][event] = json!([]);
+        }
+        doc["hooks"][event]
+            .as_array_mut()
+            .unwrap()
+            .push(group(command));
+        fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_hooks_json_edit_after_planning_is_refused_and_the_rerun_keeps_it() {
+        let d = TestDaemon::start();
+        let s = Scratch::new();
+        let (h, fh) = (s.home(), s.root.join("fh"));
+        ok(&d.ops_init(&fh, &[]));
+        append_group(&h, "Stop", "echo mine");
+
+        let edit_home = h.clone();
+        d.once_journalled(move || append_group(&edit_home, "Stop", "echo added-meanwhile"));
+        let o = d.codex(&h, &fh, &["--hooks"]);
+        assert!(!o.status.success(), "{}", text(&o));
+        assert!(
+            text(&o).contains("hooks.json changed") && text(&o).contains("rerun"),
+            "{}",
+            text(&o)
+        );
+        let doc = read_json(&h.join("hooks.json"));
+        assert_eq!(
+            doc["hooks"]["Stop"],
+            json!([group("echo mine"), group("echo added-meanwhile")])
+        );
+        assert!(doc["hooks"]["SessionStart"].is_null(), "{doc}");
+        assert!(!h.join(STATE).exists());
+        // The refused stage is off the journal; the files that did land stay
+        // on it, so they can still be reverted.
+        let (_, row) = target_rows(&d, &h).remove(0);
+        assert_eq!(row["status"], "done");
+        assert!(!row["parts"].as_str().unwrap().contains("hooks.json"));
+
+        ok(&d.codex(&h, &fh, &["--hooks"]));
+        let doc = read_json(&h.join("hooks.json"));
+        assert_eq!(doc["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        assert_eq!(doc["hooks"]["SessionStart"], json!([group(&m())]));
+    }
+
+    #[test]
+    fn a_hooks_json_created_after_planning_is_refused_and_left_alone() {
+        let d = TestDaemon::start();
+        let s = Scratch::new();
+        let (h, fh) = (s.home(), s.root.join("fh"));
+        ok(&d.ops_init(&fh, &[]));
+        ok(&d.codex(&h, &fh, &[]));
+
+        let edit_home = h.clone();
+        d.once_journalled(move || append_group(&edit_home, "SessionStart", "echo mine"));
+        let o = d.codex(&h, &fh, &["--hooks"]);
+        assert!(!o.status.success(), "{}", text(&o));
+        assert_eq!(
+            read_json(&h.join("hooks.json")),
+            json!({ "hooks": { "SessionStart": [group("echo mine")] } })
+        );
+        let (_, row) = target_rows(&d, &h).remove(0);
+        assert_eq!(
+            (&row["status"], &row["abandoned"]),
+            (&json!("done"), &json!(true))
+        );
+
+        ok(&d.codex(&h, &fh, &["--hooks"]));
+        assert_eq!(
+            read_json(&h.join("hooks.json"))["hooks"]["SessionStart"],
+            json!([group("echo mine"), group(&m())])
+        );
+    }
+
+    #[test]
+    fn a_hooks_json_edit_during_uninstall_removes_nothing() {
+        let d = TestDaemon::start();
+        let s = Scratch::new();
+        let (h, fh) = (s.home(), s.root.join("fh"));
+        ok(&d.ops_init(&fh, &[]));
+        ok(&d.codex(&h, &fh, &["--hooks"]));
+
+        let edit_home = h.clone();
+        d.once_journalled(move || append_group(&edit_home, "Stop", "echo mine"));
+        let o = d.codex(&h, &fh, &["--uninstall"]);
+        assert!(!o.status.success(), "{}", text(&o));
+        let doc = read_json(&h.join("hooks.json"));
+        assert_eq!(doc["hooks"]["SessionStart"], json!([group(&m())]));
+        assert_eq!(doc["hooks"]["Stop"], json!([group("echo mine")]));
+        assert!(h.join(MANIFEST).exists() && h.join(STATE).exists());
+
+        ok(&d.codex(&h, &fh, &["--uninstall"]));
+        assert_eq!(
+            read_json(&h.join("hooks.json"))["hooks"]["Stop"],
+            json!([group("echo mine")])
+        );
+        assert!(!h.join(MANIFEST).exists() && !h.join(STATE).exists());
     }
 }

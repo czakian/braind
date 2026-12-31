@@ -1,6 +1,13 @@
 //! brain-evals: scored retrieval eval harness (PLAN 2.10).
 //!
 //! Run from workspace root: `cargo run -p brain-evals [-- --gate <f64>]`
+//!
+//! Each run writes its result file under `evals/results/`, or to the path
+//! named by `--out`.
+//!
+//! `--ablate`, `--candle-ab` and `--candle-exact-probe` replace the default
+//! run. In them `--gate` applies to the arm that ships; a flag a mode cannot
+//! honour is refused, never ignored.
 
 mod ablation;
 mod corpus;
@@ -11,20 +18,23 @@ mod suites;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use brain_embed::codec::colbert_to_f16_bytes;
 use brain_embed::hash_embed::HashEmbedder;
 use brain_embed::{Embedder, LateInteractionEncoder};
 use brain_search::AttachedBrain;
 use serde::Serialize;
 
-use crate::eval::{agg, run_query_sparse, AggMetrics, QueryResult, QuerySpec};
+use crate::eval::{
+    agg, run_query_agent_view, run_query_sparse, AggMetrics, QueryResult, QuerySpec,
+};
 
 #[derive(Serialize)]
 struct Output {
     timestamp: String,
     aggregate: AggOutput,
     per_query: Vec<QueryResult>,
+    agent_view_per_query: Vec<QueryResult>,
     navigation: suites::NavReport,
     routing: suites::RouteReport,
     temporal: suites::TemporalReport,
@@ -36,7 +46,10 @@ struct Output {
 
 #[derive(Serialize)]
 struct AggOutput {
+    /// Ranking at depth k: the gated figures.
     hash: AggMetrics,
+    /// The same queries under the default page budget.
+    agent_view: AggMetrics,
 }
 
 /// Walk up from cwd to find the workspace root (contains skills/ and evals/).
@@ -64,22 +77,21 @@ fn load_queries(path: &Path) -> Vec<QuerySpec> {
 
 fn print_table(results: &[QueryResult], agg: &AggMetrics) {
     println!(
-        "\n{:<8} {:>8} {:>8} {:>8} {:>8}",
-        "id", "R@5", "R@10", "MRR", "nDCG@10"
+        "\n{:<8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>9}",
+        "id", "R@5", "R@10", "MRR", "nDCG@10", "returned", "truncated"
     );
-    println!("{}", "-".repeat(46));
+    println!("{}", "-".repeat(65));
     for r in results {
         println!(
-            "{:<8} {:>8.3} {:>8.3} {:>8.3} {:>8.3}",
-            r.id, r.recall_5, r.recall_10, r.mrr, r.ndcg_10,
+            "{:<8} {:>8.3} {:>8.3} {:>8.3} {:>8.3} {:>8} {:>9}",
+            r.id, r.recall_5, r.recall_10, r.mrr, r.ndcg_10, r.returned, r.truncated,
         );
     }
-    println!("{}", "-".repeat(46));
+    println!("{}", "-".repeat(65));
     println!(
         "{:<8} {:>8.3} {:>8.3} {:>8.3} {:>8.3}",
         "AGGREGATE", agg.recall_5, agg.recall_10, agg.mrr, agg.ndcg_10,
     );
-    println!();
 }
 
 #[tokio::main]
@@ -97,6 +109,7 @@ async fn main() {
     let mut candle_ab = false;
     let mut candle_exact_probe = false;
     let mut candle_exact = false;
+    let mut out_path: Option<PathBuf> = None;
     let mut args_iter = std::env::args().skip(1);
     // A malformed or missing gate value must not silently disable the
     // gate — that would pass CI on a typo.
@@ -127,6 +140,12 @@ async fn main() {
                 ))
             }
             "--live-decide" => live_decide = true,
+            "--out" => {
+                out_path = Some(args_iter.next().map(PathBuf::from).unwrap_or_else(|| {
+                    eprintln!("brain-evals: --out requires a value (result file path)");
+                    std::process::exit(2);
+                }))
+            }
             // Load the frozen snapshot under crates/brain-evals/fixtures instead
             // of the live corpus, so the retrieval-code gate is stable across
             // prompt edits (§1f).
@@ -148,27 +167,53 @@ async fn main() {
         }
     }
 
+    let modes = [
+        ("--ablate", ablate),
+        ("--candle-ab", candle_ab),
+        ("--candle-exact-probe", candle_exact_probe),
+    ];
+    let mode_names: Vec<&str> = modes.iter().filter(|m| m.1).map(|m| m.0).collect();
+    let special_mode = !mode_names.is_empty();
     if candle_exact && !candle_ab {
-        eprintln!("brain-evals: --candle-exact requires --candle-ab");
-        std::process::exit(2);
+        refuse("--candle-exact requires --candle-ab");
     }
     if fixtures && live_decide {
-        eprintln!(
-            "brain-evals: --fixtures cannot be combined with --live-decide (fixture mode is strictly offline)"
+        refuse(
+            "--fixtures cannot be combined with --live-decide (fixture mode is strictly offline)",
         );
-        std::process::exit(2);
     }
-    if (decide_gate.is_some() || live_decide) && (ablate || candle_ab || candle_exact_probe) {
-        eprintln!(
-            "brain-evals: --decide-gate and --live-decide cannot be combined with --ablate, --candle-ab, or --candle-exact-probe"
-        );
-        std::process::exit(2);
+    if (decide_gate.is_some() || live_decide) && special_mode {
+        refuse("--decide-gate and --live-decide cannot be combined with --ablate, --candle-ab, or --candle-exact-probe");
+    }
+    if (nav_gate.is_some() || route_gate.is_some()) && special_mode {
+        refuse("--nav-gate and --route-gate cannot be combined with --ablate, --candle-ab, or --candle-exact-probe: those modes run neither suite");
+    }
+    if sparse && special_mode {
+        refuse("--sparse cannot be combined with --ablate, --candle-ab, or --candle-exact-probe: their arms set the lexical leg");
+    }
+    if mode_names.len() > 1 {
+        refuse(&format!(
+            "{} are separate modes; pass one",
+            mode_names.join(" and ")
+        ));
+    }
+    if (candle || candle_ab || candle_exact_probe) && !cfg!(feature = "candle-perf") {
+        refuse("--candle, --candle-ab and --candle-exact-probe run the production encoders, which this binary was built without; rebuild with --features candle-perf");
+    }
+    if candle && !ablate {
+        refuse("--candle requires --ablate");
+    }
+    if (candle_exact || candle_exact_probe) && !fixtures {
+        refuse("--candle-exact and --candle-exact-probe require --fixtures");
+    }
+    if candle_exact_probe && out_path.is_some() {
+        refuse("--candle-exact-probe writes no result file; --out does not apply");
     }
     let root = find_root();
     println!("workspace root: {}", root.display());
 
     // The corpus + queries come from the frozen fixtures when --fixtures is set;
-    // results still write under the live evals/results (gitignored).
+    // results still write under the live evals/results unless --out names a path.
     let corpus_root = if fixtures {
         root.join("crates/brain-evals/fixtures")
     } else {
@@ -201,90 +246,92 @@ async fn main() {
     }
 
     if ablate {
-        // M7 ablation mode: identical fixtures, arms differ only in blend.
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let (partition, knowledge, results, embedder_desc, fname) = if candle {
-            #[cfg(feature = "candle-perf")]
-            {
-                let cache = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
-                    .join(".braind/models");
-                let models = brain_embed::candle_embed::load(&cache, None)
-                    .await
-                    .expect("candle load (weights under ~/.braind/models)");
-                let desc = format!(
-                    "candle: {} @ {} (dim {}) + ColBERT {} @ {}",
-                    models.embedder.id().model,
-                    models.embedder.id().revision,
-                    models.embedder.dim(),
-                    models.encoder.id().model,
-                    models.encoder.id().revision
-                );
-                let (p, k) = build_partition_enc(
-                    tmp.path(),
-                    entries,
-                    models.embedder.as_ref(),
-                    models.encoder.as_ref(),
-                )
-                .await;
-                let stores = [AttachedBrain {
-                    brain: brain_store::BrainName::parse("eval").unwrap(),
-                    canonical: brain_store::BrainName::parse("eval").unwrap(),
-                    partition: &p,
-                    knowledge: &k,
-                    window_floor: None,
-                }];
-                let r = ablation::run_arms(
-                    &stores,
-                    models.embedder.as_ref(),
-                    models.encoder.as_ref(),
-                    &queries,
-                    &title_to_stem,
-                    &ablation::shortlist(),
-                )
-                .await;
-                (p, k, r, desc, "ablation-candle.json")
-            }
-            #[cfg(not(feature = "candle-perf"))]
-            {
-                eprintln!("brain-evals: --ablate --candle needs --features candle-perf");
-                std::process::exit(2);
-            }
-        } else {
-            let (p, k) = build_partition(tmp.path(), entries, &embedder).await;
-            let stores = [AttachedBrain {
-                brain: brain_store::BrainName::parse("eval").unwrap(),
-                canonical: brain_store::BrainName::parse("eval").unwrap(),
-                partition: &p,
-                knowledge: &k,
-                window_floor: None,
-            }];
-            let mut arm_set = ablation::arms();
-            arm_set.extend(ablation::grid());
-            let r = ablation::run_arms(
-                &stores,
-                &embedder,
-                &embedder,
-                &queries,
-                &title_to_stem,
-                &arm_set,
+        // M7 ablation mode: identical fixtures, arms differ only in blend
+        // and in the corpus embed format.
+        let (embedder, encoder, embedder_desc, fname, arm_set): (
+            Arc<dyn Embedder>,
+            Arc<dyn LateInteractionEncoder>,
+            String,
+            &str,
+            Vec<ablation::Arm>,
+        ) = if candle {
+            let models = production_encoders().await;
+            let share = brain_embed::dense_rank_share(models.embedder.id());
+            (
+                models.embedder,
+                models.encoder,
+                models.desc,
+                "ablation-candle.json",
+                ablation::shortlist(share),
             )
-            .await;
-            (p, k, r, "HashEmbedder(dim=64)".to_string(), "ablation.json")
+        } else {
+            let hash = Arc::new(embedder);
+            let share = brain_embed::dense_rank_share(Embedder::id(hash.as_ref()));
+            let mut arm_set = ablation::arms(share);
+            arm_set.extend(ablation::tuning(share));
+            arm_set.extend(ablation::grid());
+            (
+                hash.clone(),
+                hash,
+                "HashEmbedder(dim=64)".to_string(),
+                "ablation.json",
+                arm_set,
+            )
         };
+        // Both embed formats are explicit, so the arms do not depend on
+        // BRAIND_EMBED_BREADCRUMB.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (partition, knowledge) = build_partition_enc_fmt(
+            tmp.path(),
+            entries,
+            embedder.as_ref(),
+            encoder.as_ref(),
+            Some(brain_embed::EMBED_TEXT_FORMAT_LEGACY),
+        )
+        .await;
+        let tmp_crumb = tempfile::tempdir().expect("tempdir");
+        let (crumb_partition, crumb_knowledge) = build_partition_enc_fmt(
+            tmp_crumb.path(),
+            corpus::load_corpus(&corpus_root).0,
+            embedder.as_ref(),
+            encoder.as_ref(),
+            Some(brain_embed::EMBED_TEXT_FORMAT),
+        )
+        .await;
+        let store = |partition, knowledge| AttachedBrain {
+            brain: brain_store::BrainName::parse("eval").unwrap(),
+            canonical: brain_store::BrainName::parse("eval").unwrap(),
+            partition,
+            knowledge,
+            window_floor: None,
+        };
+        let results = ablation::run_arms(
+            &[store(&partition, &knowledge)],
+            &[store(&crumb_partition, &crumb_knowledge)],
+            embedder.as_ref(),
+            encoder.as_ref(),
+            &queries,
+            &title_to_stem,
+            &arm_set,
+        )
+        .await;
         println!(
             "ablation ({embedder_desc}): {} records",
             knowledge.record_count().await.expect("count")
         );
         println!(
-            "{:<24} {:>6} {:>6} {:>8} {:>8} {:>8} {:>8}",
-            "arm", "top_k", "w_max", "R@5", "R@10", "MRR", "nDCG"
+            "{:<28} {:>5} {:>6} {:>7} {:>6} {:>6} {:>8} {:>8} {:>8} {:>8}",
+            "arm", "pool", "w_max", "w_dense", "sparse", "crumb", "R@5", "R@10", "MRR", "nDCG@10"
         );
         for r in &results {
             println!(
-                "{:<24} {:>6} {:>6.2} {:>8.3} {:>8.3} {:>8.3} {:>8.3}  worst_vs_full={}",
+                "{:<28} {:>5} {:>6.2} {:>7.2} {:>6} {:>6} {:>8.3} {:>8.3} {:>8.3} {:>8.3}  worst_vs_full={}",
                 r.arm,
                 r.top_k,
                 r.w_maxsim,
+                r.blend.w_dense,
+                r.sparse,
+                r.breadcrumb,
                 r.aggregate.recall_5,
                 r.aggregate.recall_10,
                 r.aggregate.mrr,
@@ -292,16 +339,15 @@ async fn main() {
                 r.worst_vs_full.join(",")
             );
         }
-        let out_dir = root.join("evals/results");
-        std::fs::create_dir_all(&out_dir).expect("create evals/results");
+        let shipped = results
+            .iter()
+            .find(|r| r.arm == "full-blend")
+            .map_or(f64::NAN, |r| r.aggregate.ndcg_10);
         let doc = serde_json::json!({"milestone":"M7","embedder":embedder_desc,"queries":queries.len(),"results":results});
-        std::fs::write(
-            out_dir.join(fname),
-            serde_json::to_string_pretty(&doc).unwrap(),
-        )
-        .expect("write ablation");
-        println!("ablation written to evals/results/{fname}");
-        let _ = partition;
+        write_report(&result_path(&root, out_path, fname), &doc);
+        if !gates_met(&[("nDCG@10", shipped, gate)]) {
+            std::process::exit(1);
+        }
         return;
     }
 
@@ -309,58 +355,188 @@ async fn main() {
         // M5 fixture-construction probe: DENSE arms only (no sparse leg
         // is run), used to measure dense headroom before the fixture is
         // frozen and any sparse threshold is re-registered.
-        #[cfg(not(feature = "candle-perf"))]
-        {
-            eprintln!("brain-evals: --candle-exact-probe needs --features candle-perf");
-            std::process::exit(2);
+        use sha2::Digest;
+        let models = production_encoders().await;
+        println!("exact-probe embedder: {}", models.desc);
+        let exact_path = corpus_root.join("evals/exact-queries.jsonl");
+        let exact_queries = load_queries(&exact_path);
+        if exact_queries.is_empty() {
+            eprintln!("brain-evals: no exact queries in {}", exact_path.display());
+            std::process::exit(1);
         }
-        #[cfg(feature = "candle-perf")]
-        {
-            if !fixtures {
-                eprintln!("brain-evals: --candle-exact-probe requires --fixtures");
-                std::process::exit(2);
+        let qbytes = std::fs::read(&exact_path).expect("read exact queries");
+        println!(
+            "exact-probe queries: {} sha256:{:x}",
+            exact_queries.len(),
+            sha2::Sha256::digest(&qbytes)
+        );
+        let tmp_p = tempfile::tempdir().expect("tempdir");
+        let (p, k) = build_partition_enc_fmt(
+            tmp_p.path(),
+            entries,
+            models.embedder.as_ref(),
+            models.encoder.as_ref(),
+            Some(brain_embed::EMBED_TEXT_FORMAT_LEGACY),
+        )
+        .await;
+        println!(
+            "exact-probe partition: {} records",
+            k.record_count().await.expect("count")
+        );
+        let stores = [AttachedBrain {
+            brain: brain_store::BrainName::parse("eval").unwrap(),
+            canonical: brain_store::BrainName::parse("eval").unwrap(),
+            partition: &p,
+            knowledge: &k,
+            window_floor: None,
+        }];
+        let mut shipped = f64::NAN;
+        for (aname, blend) in [
+            ("dense-only", brain_search::BlendConfig::dense_only()),
+            (
+                "full",
+                brain_search::BlendConfig::shipped(false, models.embedder.id()),
+            ),
+        ] {
+            let mut per = Vec::new();
+            for spec in &exact_queries {
+                per.push(
+                    crate::eval::run_query_cfg(
+                        &stores,
+                        models.embedder.as_ref(),
+                        models.encoder.as_ref(),
+                        spec,
+                        &title_to_stem,
+                        false,
+                        blend,
+                    )
+                    .await,
+                );
             }
-            if sparse {
-                eprintln!("brain-evals: --candle-exact-probe is dense-only; --sparse is refused");
-                std::process::exit(2);
+            let aggregate = agg(&per);
+            if aname == "full" {
+                shipped = aggregate.ndcg_10;
             }
-            use sha2::Digest;
-            let cache = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
-                .join(".braind/models");
-            let models = brain_embed::candle_embed::load(&cache, None)
-                .await
-                .expect("candle load (weights under ~/.braind/models)");
             println!(
-                "exact-probe embedder: candle: {} @ {} (dim {}) + ColBERT {} @ {}",
-                models.embedder.id().model,
-                models.embedder.id().revision,
-                models.embedder.dim(),
-                models.encoder.id().model,
-                models.encoder.id().revision
+                "exact-probe {aname} R@5={:.4} R@10={:.4} MRR={:.4} nDCG={:.4}",
+                aggregate.recall_5, aggregate.recall_10, aggregate.mrr, aggregate.ndcg_10
             );
+            for r in &per {
+                println!(
+                    "  {} R@5={:.3} R@10={:.3} MRR={:.3} nDCG={:.3} q={}",
+                    r.id, r.recall_5, r.recall_10, r.mrr, r.ndcg_10, r.query
+                );
+            }
+        }
+        if !gates_met(&[("nDCG@10", shipped, gate)]) {
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if candle_ab {
+        use brain_search::BlendConfig;
+        use sha2::Digest;
+        let models = production_encoders().await;
+        let desc = models.desc.clone();
+        println!("candle-ab embedder: {desc}");
+        let qbytes = std::fs::read(&queries_path).expect("read queries");
+        let qsha = format!("{:x}", sha2::Sha256::digest(&qbytes));
+        println!("queries: {} sha256:{qsha}", queries.len());
+        // Arms: (arm_name, embed_format, sparse, blend)
+        #[derive(Serialize)]
+        struct AbArm {
+            arm: String,
+            embed_format: i32,
+            sparse: bool,
+            aggregate: AggMetrics,
+            exact_slice: AggMetrics,
+            weak_slice: AggMetrics,
+            per_query: Vec<QueryResult>,
+        }
+        let slice = |per: &[QueryResult], ids: &[&str]| -> AggMetrics {
+            let sub: Vec<QueryResult> = per
+                .iter()
+                .filter(|r| ids.contains(&r.id.as_str()))
+                .cloned()
+                .collect();
+            if sub.is_empty() {
+                AggMetrics {
+                    recall_5: 0.0,
+                    recall_10: 0.0,
+                    mrr: 0.0,
+                    ndcg_10: 0.0,
+                }
+            } else {
+                agg(&sub)
+            }
+        };
+        let mut ab_results: Vec<AbArm> = Vec::new();
+        #[derive(Serialize)]
+        struct ExactArm {
+            arm: String,
+            embed_format: i32,
+            sparse: bool,
+            aggregate: AggMetrics,
+            per_query: Vec<QueryResult>,
+        }
+        // M5 non-ceiling exact fixture (frozen separately from the
+        // 36-query set; sparse threshold re-registered in
+        // M5-EVIDENCE before this run's sparse arms are judged).
+        // Exact arms run only under the explicit --candle-exact flag
+        // so an M4-only --candle-ab run cannot leak sparse results
+        // before the freeze/registration protocol completes.
+        let (exact_queries, exact_sha) = if candle_exact {
             let exact_path = corpus_root.join("evals/exact-queries.jsonl");
-            let exact_queries = load_queries(&exact_path);
-            if exact_queries.is_empty() {
+            let qs = load_queries(&exact_path);
+            if qs.is_empty() {
                 eprintln!("brain-evals: no exact queries in {}", exact_path.display());
                 std::process::exit(1);
             }
-            let qbytes = std::fs::read(&exact_path).expect("read exact queries");
-            println!(
-                "exact-probe queries: {} sha256:{:x}",
-                exact_queries.len(),
-                sha2::Sha256::digest(&qbytes)
-            );
-            let tmp_p = tempfile::tempdir().expect("tempdir");
+            let exact_qbytes = std::fs::read(&exact_path).expect("read exact queries");
+            let sha = format!("{:x}", sha2::Sha256::digest(&exact_qbytes));
+            println!("exact queries: {} sha256:{sha}", qs.len());
+            (qs, sha)
+        } else {
+            (Vec::new(), String::new())
+        };
+        let mut exact_results: Vec<ExactArm> = Vec::new();
+        // Sparse tie-breaker: sparse at a small weight, other full
+        // weights rescaled to keep the simplex sum at 1.0.
+        // The blend that ships for these encoders.
+        let dense_id = models.embedder.id().clone();
+        let shipped = |sparse: bool| BlendConfig::shipped(sparse, &dense_id);
+        let tiebreak = {
+            let mut c = shipped(true);
+            c.w_sparse = 0.03;
+            let scale =
+                0.97 / (c.w_maxsim + c.w_dense + c.w_confidence + c.w_recency + c.w_utility);
+            c.w_maxsim *= scale;
+            c.w_dense *= scale;
+            c.w_confidence *= scale;
+            c.w_recency *= scale;
+            c.w_utility *= scale;
+            c
+        };
+        for (fmt_label, fmt) in [
+            ("legacy", brain_embed::EMBED_TEXT_FORMAT_LEGACY),
+            ("breadcrumb", brain_embed::EMBED_TEXT_FORMAT),
+            ("breadcrumb-append", 3),
+            ("breadcrumb-conditional", 4),
+            ("breadcrumb-scoped", 5),
+        ] {
+            let (entries2, _m2) = corpus::load_corpus(&corpus_root);
+            let tmp2 = tempfile::tempdir().expect("tempdir");
             let (p, k) = build_partition_enc_fmt(
-                tmp_p.path(),
-                entries,
+                tmp2.path(),
+                entries2,
                 models.embedder.as_ref(),
                 models.encoder.as_ref(),
-                Some(brain_embed::EMBED_TEXT_FORMAT_LEGACY),
+                Some(fmt),
             )
             .await;
             println!(
-                "exact-probe partition: {} records",
+                "candle-ab {fmt_label} partition: {} records",
                 k.record_count().await.expect("count")
             );
             let stores = [AttachedBrain {
@@ -370,12 +546,23 @@ async fn main() {
                 knowledge: &k,
                 window_floor: None,
             }];
-            for (aname, blend) in [
-                ("dense-only", brain_search::BlendConfig::dense_only()),
-                ("full", brain_search::BlendConfig::full(false)),
-            ] {
+            let arm_defs: Vec<(String, bool, BlendConfig)> = if fmt_label == "legacy" {
+                vec![
+                    ("legacy-dense-only".into(), false, BlendConfig::dense_only()),
+                    ("legacy-full".into(), false, shipped(false)),
+                    ("legacy-full+sparse".into(), true, shipped(true)),
+                    ("legacy-full+sparse-tiebreak".into(), true, tiebreak),
+                ]
+            } else {
+                vec![
+                    (format!("{fmt_label}-full"), false, shipped(false)),
+                    (format!("{fmt_label}-full+sparse"), true, shipped(true)),
+                    (format!("{fmt_label}-full+sparse-tiebreak"), true, tiebreak),
+                ]
+            };
+            for (aname, sp, blend) in arm_defs {
                 let mut per = Vec::new();
-                for spec in &exact_queries {
+                for spec in &queries {
                     per.push(
                         crate::eval::run_query_cfg(
                             &stores,
@@ -383,189 +570,59 @@ async fn main() {
                             models.encoder.as_ref(),
                             spec,
                             &title_to_stem,
-                            false,
+                            sp,
                             blend,
                         )
                         .await,
                     );
                 }
                 let aggregate = agg(&per);
-                println!(
-                    "exact-probe {aname} R@5={:.4} R@10={:.4} MRR={:.4} nDCG={:.4}",
-                    aggregate.recall_5, aggregate.recall_10, aggregate.mrr, aggregate.ndcg_10
-                );
-                for r in &per {
-                    println!(
-                        "  {} R@5={:.3} R@10={:.3} MRR={:.3} nDCG={:.3} q={}",
-                        r.id, r.recall_5, r.recall_10, r.mrr, r.ndcg_10, r.query
-                    );
-                }
+                let exact_slice = slice(&per, &["q034", "q035", "q036"]);
+                let weak_slice = slice(&per, &["q001", "q006", "q031"]);
+                println!("{aname:<28} fmt={fmt} sparse={sp} R@5={:.4} R@10={:.4} MRR={:.4} nDCG={:.4} exactR@10={:.4} weakNDCG={:.4}", aggregate.recall_5, aggregate.recall_10, aggregate.mrr, aggregate.ndcg_10, exact_slice.recall_10, weak_slice.ndcg_10);
+                ab_results.push(AbArm {
+                    arm: aname,
+                    embed_format: fmt,
+                    sparse: sp,
+                    aggregate,
+                    exact_slice,
+                    weak_slice,
+                    per_query: per,
+                });
             }
-            return;
-        }
-    }
-
-    if candle_ab {
-        #[cfg(not(feature = "candle-perf"))]
-        {
-            eprintln!("brain-evals: --candle-ab needs --features candle-perf");
-            std::process::exit(2);
-        }
-        #[cfg(feature = "candle-perf")]
-        {
-            use brain_search::BlendConfig;
-            use sha2::Digest;
-            if candle_exact && !fixtures {
-                eprintln!("brain-evals: --candle-exact requires --fixtures");
-                std::process::exit(2);
-            }
-            let cache = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
-                .join(".braind/models");
-            let models = brain_embed::candle_embed::load(&cache, None)
-                .await
-                .expect("candle load (weights under ~/.braind/models)");
-            let desc = format!(
-                "candle: {} @ {} (dim {}) + ColBERT {} @ {}",
-                models.embedder.id().model,
-                models.embedder.id().revision,
-                models.embedder.dim(),
-                models.encoder.id().model,
-                models.encoder.id().revision
-            );
-            println!("candle-ab embedder: {desc}");
-            let qbytes = std::fs::read(&queries_path).expect("read queries");
-            let qsha = format!("{:x}", sha2::Sha256::digest(&qbytes));
-            println!("queries: {} sha256:{qsha}", queries.len());
-            // Arms: (arm_name, embed_format, sparse, blend)
-            #[derive(Serialize)]
-            struct AbArm {
-                arm: String,
-                embed_format: i32,
-                sparse: bool,
-                aggregate: AggMetrics,
-                exact_slice: AggMetrics,
-                weak_slice: AggMetrics,
-                per_query: Vec<QueryResult>,
-            }
-            let slice = |per: &[QueryResult], ids: &[&str]| -> AggMetrics {
-                let sub: Vec<QueryResult> = per
-                    .iter()
-                    .filter(|r| ids.contains(&r.id.as_str()))
-                    .map(|r| QueryResult {
-                        id: r.id.clone(),
-                        query: r.query.clone(),
-                        recall_5: r.recall_5,
-                        recall_10: r.recall_10,
-                        mrr: r.mrr,
-                        ndcg_10: r.ndcg_10,
-                    })
-                    .collect();
-                if sub.is_empty() {
-                    AggMetrics {
-                        recall_5: 0.0,
-                        recall_10: 0.0,
-                        mrr: 0.0,
-                        ndcg_10: 0.0,
-                    }
-                } else {
-                    agg(&sub)
-                }
-            };
-            let mut ab_results: Vec<AbArm> = Vec::new();
-            #[derive(Serialize)]
-            struct ExactArm {
-                arm: String,
-                embed_format: i32,
-                sparse: bool,
-                aggregate: AggMetrics,
-                per_query: Vec<QueryResult>,
-            }
-            // M5 non-ceiling exact fixture (frozen separately from the
-            // 36-query set; sparse threshold re-registered in
-            // M5-EVIDENCE before this run's sparse arms are judged).
-            // Exact arms run only under the explicit --candle-exact flag
-            // so an M4-only --candle-ab run cannot leak sparse results
-            // before the freeze/registration protocol completes.
-            let (exact_queries, exact_sha) = if candle_exact {
-                if !fixtures {
-                    eprintln!("brain-evals: --candle-exact requires --fixtures");
-                    std::process::exit(2);
-                }
-                let exact_path = corpus_root.join("evals/exact-queries.jsonl");
-                let qs = load_queries(&exact_path);
-                if qs.is_empty() {
-                    eprintln!("brain-evals: no exact queries in {}", exact_path.display());
-                    std::process::exit(1);
-                }
-                let exact_qbytes = std::fs::read(&exact_path).expect("read exact queries");
-                let sha = format!("{:x}", sha2::Sha256::digest(&exact_qbytes));
-                println!("exact queries: {} sha256:{sha}", qs.len());
-                (qs, sha)
-            } else {
-                (Vec::new(), String::new())
-            };
-            let mut exact_results: Vec<ExactArm> = Vec::new();
-            // Sparse tie-breaker: sparse at a small weight, other full
-            // weights rescaled to keep the simplex sum at 1.0.
-            let tiebreak = {
-                let mut c = BlendConfig::full(true);
-                c.w_sparse = 0.03;
-                let scale = 0.97 / (c.w_maxsim + c.w_confidence + c.w_recency + c.w_utility);
-                c.w_maxsim *= scale;
-                c.w_confidence *= scale;
-                c.w_recency *= scale;
-                c.w_utility *= scale;
-                c
-            };
-            for (fmt_label, fmt) in [
-                ("legacy", brain_embed::EMBED_TEXT_FORMAT_LEGACY),
-                ("breadcrumb", brain_embed::EMBED_TEXT_FORMAT),
-                ("breadcrumb-append", 3),
-                ("breadcrumb-conditional", 4),
-                ("breadcrumb-scoped", 5),
-            ] {
-                let (entries2, _m2) = corpus::load_corpus(&corpus_root);
-                let tmp2 = tempfile::tempdir().expect("tempdir");
-                let (p, k) = build_partition_enc_fmt(
-                    tmp2.path(),
-                    entries2,
-                    models.embedder.as_ref(),
-                    models.encoder.as_ref(),
-                    Some(fmt),
-                )
-                .await;
-                println!(
-                    "candle-ab {fmt_label} partition: {} records",
-                    k.record_count().await.expect("count")
-                );
-                let stores = [AttachedBrain {
-                    brain: brain_store::BrainName::parse("eval").unwrap(),
-                    canonical: brain_store::BrainName::parse("eval").unwrap(),
-                    partition: &p,
-                    knowledge: &k,
-                    window_floor: None,
-                }];
-                let arm_defs: Vec<(String, bool, BlendConfig)> = if fmt_label == "legacy" {
-                    vec![
-                        ("legacy-dense-only".into(), false, BlendConfig::dense_only()),
-                        ("legacy-full".into(), false, BlendConfig::full(false)),
-                        ("legacy-full+sparse".into(), true, BlendConfig::full(true)),
-                        ("legacy-full+sparse-tiebreak".into(), true, tiebreak),
-                    ]
-                } else {
-                    vec![
-                        (format!("{fmt_label}-full"), false, BlendConfig::full(false)),
-                        (
-                            format!("{fmt_label}-full+sparse"),
-                            true,
-                            BlendConfig::full(true),
-                        ),
-                        (format!("{fmt_label}-full+sparse-tiebreak"), true, tiebreak),
-                    ]
-                };
-                for (aname, sp, blend) in arm_defs {
+            // M5 exact fixture arms on the legacy and scoped
+            // partitions (the two embed formats under judgement).
+            if candle_exact && (fmt_label == "legacy" || fmt_label == "breadcrumb-scoped") {
+                let exact_defs: Vec<(String, bool, BlendConfig)> = vec![
+                    (
+                        format!("exact:{fmt_label}:dense-only"),
+                        false,
+                        BlendConfig::dense_only(),
+                    ),
+                    (format!("exact:{fmt_label}:full"), false, shipped(false)),
+                    (
+                        format!("exact:{fmt_label}:full+sparse"),
+                        true,
+                        shipped(true),
+                    ),
+                    (
+                        format!("exact:{fmt_label}:full+sparse-tiebreak"),
+                        true,
+                        tiebreak,
+                    ),
+                    // Attribution-clean sparse arm (M5 re-check):
+                    // dense+sparse with MaxSim and priors held at
+                    // zero, so its margin over dense-only is the
+                    // sparse leg alone, not ColBERT MaxSim.
+                    (
+                        format!("exact:{fmt_label}:dense+sparse"),
+                        true,
+                        BlendConfig::dense_sparse(),
+                    ),
+                ];
+                for (aname, sp, blend) in exact_defs {
                     let mut per = Vec::new();
-                    for spec in &queries {
+                    for spec in &exact_queries {
                         per.push(
                             crate::eval::run_query_cfg(
                                 &stores,
@@ -580,183 +637,116 @@ async fn main() {
                         );
                     }
                     let aggregate = agg(&per);
-                    let exact_slice = slice(&per, &["q034", "q035", "q036"]);
-                    let weak_slice = slice(&per, &["q001", "q006", "q031"]);
-                    println!("{aname:<28} fmt={fmt} sparse={sp} R@5={:.4} R@10={:.4} MRR={:.4} nDCG={:.4} exactR@10={:.4} weakNDCG={:.4}", aggregate.recall_5, aggregate.recall_10, aggregate.mrr, aggregate.ndcg_10, exact_slice.recall_10, weak_slice.ndcg_10);
-                    ab_results.push(AbArm {
+                    println!(
+                        "{aname:<42} R@5={:.4} R@10={:.4} MRR={:.4} nDCG={:.4}",
+                        aggregate.recall_5, aggregate.recall_10, aggregate.mrr, aggregate.ndcg_10
+                    );
+                    exact_results.push(ExactArm {
                         arm: aname,
                         embed_format: fmt,
                         sparse: sp,
                         aggregate,
-                        exact_slice,
-                        weak_slice,
                         per_query: per,
                     });
                 }
-                // M5 exact fixture arms on the legacy and scoped
-                // partitions (the two embed formats under judgement).
-                if candle_exact && (fmt_label == "legacy" || fmt_label == "breadcrumb-scoped") {
-                    let exact_defs: Vec<(String, bool, BlendConfig)> = vec![
-                        (
-                            format!("exact:{fmt_label}:dense-only"),
-                            false,
-                            BlendConfig::dense_only(),
-                        ),
-                        (
-                            format!("exact:{fmt_label}:full"),
-                            false,
-                            BlendConfig::full(false),
-                        ),
-                        (
-                            format!("exact:{fmt_label}:full+sparse"),
-                            true,
-                            BlendConfig::full(true),
-                        ),
-                        (
-                            format!("exact:{fmt_label}:full+sparse-tiebreak"),
-                            true,
-                            tiebreak,
-                        ),
-                        // Attribution-clean sparse arm (M5 re-check):
-                        // dense+sparse with MaxSim and priors held at
-                        // zero, so its margin over dense-only is the
-                        // sparse leg alone, not ColBERT MaxSim.
-                        (
-                            format!("exact:{fmt_label}:dense+sparse"),
-                            true,
-                            BlendConfig::dense_sparse(),
-                        ),
-                    ];
-                    for (aname, sp, blend) in exact_defs {
-                        let mut per = Vec::new();
-                        for spec in &exact_queries {
-                            per.push(
-                                crate::eval::run_query_cfg(
-                                    &stores,
-                                    models.embedder.as_ref(),
-                                    models.encoder.as_ref(),
-                                    spec,
-                                    &title_to_stem,
-                                    sp,
-                                    blend,
-                                )
-                                .await,
-                            );
-                        }
-                        let aggregate = agg(&per);
-                        println!(
-                            "{aname:<42} R@5={:.4} R@10={:.4} MRR={:.4} nDCG={:.4}",
-                            aggregate.recall_5,
-                            aggregate.recall_10,
-                            aggregate.mrr,
-                            aggregate.ndcg_10
-                        );
-                        exact_results.push(ExactArm {
-                            arm: aname,
-                            embed_format: fmt,
-                            sparse: sp,
-                            aggregate,
-                            per_query: per,
-                        });
-                    }
-                }
             }
-            // Per-query deltas vs legacy-full
-            let base: HashMap<String, f64> = ab_results
-                .iter()
-                .find(|r| r.arm == "legacy-full")
-                .map(|r| {
-                    r.per_query
-                        .iter()
-                        .map(|q| (q.id.clone(), q.ndcg_10))
-                        .collect()
-                })
-                .unwrap_or_default();
-            #[derive(Serialize)]
-            struct Delta {
-                arm: String,
-                deltas: Vec<(String, f64)>,
-            }
-            let mut deltas_out = Vec::new();
-            for r in &ab_results {
-                if r.arm == "legacy-full" {
-                    continue;
-                }
-                let mut d: Vec<(String, f64)> = r
-                    .per_query
-                    .iter()
-                    .filter_map(|q| base.get(&q.id).map(|b| (q.id.clone(), q.ndcg_10 - b)))
-                    .collect();
-                d.sort_by(|a, b| a.1.total_cmp(&b.1));
-                deltas_out.push(Delta {
-                    arm: r.arm.clone(),
-                    deltas: d,
-                });
-                let worst: Vec<String> = deltas_out
-                    .last()
-                    .unwrap()
-                    .deltas
-                    .iter()
-                    .take(5)
-                    .map(|(id, v)| format!("{id}:{v:+.3}"))
-                    .collect();
-                let best: Vec<String> = deltas_out
-                    .last()
-                    .unwrap()
-                    .deltas
-                    .iter()
-                    .rev()
-                    .take(3)
-                    .map(|(id, v)| format!("{id}:{v:+.3}"))
-                    .collect();
-                println!(
-                    "delta vs legacy-full {} worst=[{}] best=[{}]",
-                    r.arm,
-                    worst.join(","),
-                    best.join(",")
-                );
-            }
-            // Exact-fixture per-query deltas vs exact:legacy:full.
-            let exact_base: HashMap<String, f64> = exact_results
-                .iter()
-                .find(|r| r.arm == "exact:legacy:full")
-                .map(|r| {
-                    r.per_query
-                        .iter()
-                        .map(|q| (q.id.clone(), q.ndcg_10))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut exact_deltas_out = Vec::new();
-            for r in &exact_results {
-                if r.arm == "exact:legacy:full" {
-                    continue;
-                }
-                let mut d: Vec<(String, f64)> = r
-                    .per_query
-                    .iter()
-                    .filter_map(|q| exact_base.get(&q.id).map(|b| (q.id.clone(), q.ndcg_10 - b)))
-                    .collect();
-                d.sort_by(|a, b| a.1.total_cmp(&b.1));
-                exact_deltas_out.push(Delta {
-                    arm: r.arm.clone(),
-                    deltas: d,
-                });
-            }
-            let out_dir = root.join("evals/results");
-            std::fs::create_dir_all(&out_dir).expect("create evals/results");
-            let doc = serde_json::json!({"milestone":"M4M5-candle-ab","embedder":desc,"model_dense":models.embedder.id(),"model_colbert":models.encoder.id(),"queries":queries.len(),"queries_sha256":qsha,"exact_queries":exact_queries.len(),"exact_queries_sha256":exact_sha,"results":ab_results,"exact_results":exact_results,"deltas_vs_legacy_full":deltas_out,"exact_deltas_vs_exact_legacy_full":exact_deltas_out});
-            std::fs::write(
-                out_dir.join("candle-ab-m4m5.json"),
-                serde_json::to_string_pretty(&doc).unwrap(),
-            )
-            .expect("write candle-ab");
-            println!("candle-ab written to evals/results/candle-ab-m4m5.json");
-            return;
         }
+        // Per-query deltas vs legacy-full
+        let base: HashMap<String, f64> = ab_results
+            .iter()
+            .find(|r| r.arm == "legacy-full")
+            .map(|r| {
+                r.per_query
+                    .iter()
+                    .map(|q| (q.id.clone(), q.ndcg_10))
+                    .collect()
+            })
+            .unwrap_or_default();
+        #[derive(Serialize)]
+        struct Delta {
+            arm: String,
+            deltas: Vec<(String, f64)>,
+        }
+        let mut deltas_out = Vec::new();
+        for r in &ab_results {
+            if r.arm == "legacy-full" {
+                continue;
+            }
+            let mut d: Vec<(String, f64)> = r
+                .per_query
+                .iter()
+                .filter_map(|q| base.get(&q.id).map(|b| (q.id.clone(), q.ndcg_10 - b)))
+                .collect();
+            d.sort_by(|a, b| a.1.total_cmp(&b.1));
+            deltas_out.push(Delta {
+                arm: r.arm.clone(),
+                deltas: d,
+            });
+            let worst: Vec<String> = deltas_out
+                .last()
+                .unwrap()
+                .deltas
+                .iter()
+                .take(5)
+                .map(|(id, v)| format!("{id}:{v:+.3}"))
+                .collect();
+            let best: Vec<String> = deltas_out
+                .last()
+                .unwrap()
+                .deltas
+                .iter()
+                .rev()
+                .take(3)
+                .map(|(id, v)| format!("{id}:{v:+.3}"))
+                .collect();
+            println!(
+                "delta vs legacy-full {} worst=[{}] best=[{}]",
+                r.arm,
+                worst.join(","),
+                best.join(",")
+            );
+        }
+        // Exact-fixture per-query deltas vs exact:legacy:full.
+        let exact_base: HashMap<String, f64> = exact_results
+            .iter()
+            .find(|r| r.arm == "exact:legacy:full")
+            .map(|r| {
+                r.per_query
+                    .iter()
+                    .map(|q| (q.id.clone(), q.ndcg_10))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut exact_deltas_out = Vec::new();
+        for r in &exact_results {
+            if r.arm == "exact:legacy:full" {
+                continue;
+            }
+            let mut d: Vec<(String, f64)> = r
+                .per_query
+                .iter()
+                .filter_map(|q| exact_base.get(&q.id).map(|b| (q.id.clone(), q.ndcg_10 - b)))
+                .collect();
+            d.sort_by(|a, b| a.1.total_cmp(&b.1));
+            exact_deltas_out.push(Delta {
+                arm: r.arm.clone(),
+                deltas: d,
+            });
+        }
+        let doc = serde_json::json!({"milestone":"M4M5-candle-ab","embedder":desc,"model_dense":models.embedder.id(),"model_colbert":models.encoder.id(),"queries":queries.len(),"queries_sha256":qsha,"exact_queries":exact_queries.len(),"exact_queries_sha256":exact_sha,"results":ab_results,"exact_results":exact_results,"deltas_vs_legacy_full":deltas_out,"exact_deltas_vs_exact_legacy_full":exact_deltas_out});
+        write_report(&result_path(&root, out_path, "candle-ab-m4m5.json"), &doc);
+        let shipped = ab_results
+            .iter()
+            .find(|r| r.arm == "legacy-full")
+            .map_or(f64::NAN, |r| r.aggregate.ndcg_10);
+        if !gates_met(&[("nDCG@10", shipped, gate)]) {
+            std::process::exit(1);
+        }
+        return;
     }
 
     let mut results = Vec::with_capacity(queries.len());
+    let mut agent_view = Vec::with_capacity(queries.len());
     // Publish the corpus into a temp partition — the daemon's write path —
     // then run the query set through the daemon's think.
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -776,10 +766,22 @@ async fn main() {
     for spec in &queries {
         let r = run_query_sparse(&stores, &embedder, &embedder, spec, &title_to_stem, sparse).await;
         results.push(r);
+        let view =
+            run_query_agent_view(&stores, &embedder, &embedder, spec, &title_to_stem, sparse).await;
+        agent_view.push(view);
     }
 
     let hash_agg = agg(&results);
     print_table(&results, &hash_agg);
+    let view_agg = agg(&agent_view);
+    println!(
+        "agent view (default page budget): R@5 {:.3}  R@10 {:.3}  MRR {:.3}  nDCG@10 {:.3}  pages under 10 results: {}\n",
+        view_agg.recall_5,
+        view_agg.recall_10,
+        view_agg.mrr,
+        view_agg.ndcg_10,
+        agent_view.iter().filter(|r| r.returned < 10).count()
+    );
 
     // The daemon-level suites always run on their frozen fixtures: they
     // gate behaviour (navigation, routing), not the live prompt corpus.
@@ -917,13 +919,14 @@ async fn main() {
         decide.total_checks,
     );
 
-    // Write evals/results/latest.json.
-    let out_dir = root.join("evals/results");
-    std::fs::create_dir_all(&out_dir).expect("create evals/results");
     let out = Output {
         timestamp: chrono::Utc::now().to_rfc3339(),
-        aggregate: AggOutput { hash: hash_agg },
+        aggregate: AggOutput {
+            hash: hash_agg,
+            agent_view: view_agg,
+        },
         per_query: results,
+        agent_view_per_query: agent_view,
         navigation,
         routing,
         temporal,
@@ -932,54 +935,102 @@ async fn main() {
         public,
         decide,
     };
-    let json = serde_json::to_string_pretty(&out).expect("serialize");
-    std::fs::write(out_dir.join("latest.json"), &json).expect("write latest.json");
-    println!("results written to evals/results/latest.json");
+    write_report(&result_path(&root, out_path, "latest.json"), &out);
 
-    if let Some(floor) = gate {
-        let ndcg = out.aggregate.hash.ndcg_10;
-        // A plain `<` is false for NaN; NaN must fail the gate.
-        if ndcg.is_nan() || ndcg < floor {
-            eprintln!("GATE FAILED: nDCG@10 {ndcg:.4} < {floor:.4}");
-            std::process::exit(1);
-        }
-        println!("gate passed: nDCG@10 {ndcg:.4} >= {floor:.4}");
-    }
-    let mut failed = false;
-    for (name, value, floor) in [
+    let mut checks = vec![
+        ("nDCG@10", out.aggregate.hash.ndcg_10, gate),
         ("navigated", out.navigation.navigated, nav_gate),
         ("routed", out.routing.routed, route_gate),
         ("decide", out.decide.score, decide_gate),
-    ] {
+    ];
+    // M9 pre-registered acceptance: knowledge-update and abstention are
+    // deterministic behaviours — 1.0 on the frozen fixture, no jitter.
+    checks.extend(
+        [
+            ("knowledge_update", out.temporal.knowledge_update),
+            ("abstention", out.temporal.abstention),
+            ("temporal", out.temporal.temporal),
+            ("lifecycle", out.lifecycle.lifecycle),
+            ("portability", out.portability.portability),
+            ("public", out.public.accuracy),
+        ]
+        .map(|(name, value)| (name, value, Some(1.0))),
+    );
+    if !gates_met(&checks) {
+        std::process::exit(1);
+    }
+}
+
+/// Report a usage error and exit.
+fn refuse(message: &str) -> ! {
+    eprintln!("brain-evals: {message}");
+    std::process::exit(2);
+}
+
+/// Report every requested floor as `(name, value, floor)` and whether all of
+/// them were met.
+fn gates_met(checks: &[(&str, f64, Option<f64>)]) -> bool {
+    let mut met = true;
+    for &(name, value, floor) in checks {
         let Some(floor) = floor else { continue };
-        // NaN (an empty suite) must fail, so test the passing side.
+        // NaN (nothing was measured) must fail, so test the passing side.
         if value >= floor {
             println!("gate passed: {name} {value:.4} >= {floor:.4}");
         } else {
             eprintln!("GATE FAILED: {name} {value:.4} < {floor:.4}");
-            failed = true;
+            met = false;
         }
     }
-    // M9 pre-registered acceptance: knowledge-update and abstention are
-    // deterministic behaviours — 1.0 on the frozen fixture, no jitter.
-    for (name, value) in [
-        ("knowledge_update", out.temporal.knowledge_update),
-        ("abstention", out.temporal.abstention),
-        ("temporal", out.temporal.temporal),
-        ("lifecycle", out.lifecycle.lifecycle),
-        ("portability", out.portability.portability),
-        ("public", out.public.accuracy),
-    ] {
-        if value >= 1.0 {
-            println!("gate passed: {name} {value:.4} >= 1.0000");
-        } else {
-            eprintln!("GATE FAILED: {name} {value:.4} < 1.0000");
-            failed = true;
-        }
+    met
+}
+
+/// The production encoders, loaded from the local model cache.
+struct ProductionEncoders {
+    embedder: Arc<dyn Embedder>,
+    encoder: Arc<dyn LateInteractionEncoder>,
+    desc: String,
+}
+
+#[cfg(feature = "candle-perf")]
+async fn production_encoders() -> ProductionEncoders {
+    let cache = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
+        .join(".braind/models");
+    let models = brain_embed::candle_embed::load(&cache, None)
+        .await
+        .expect("candle load (weights under ~/.braind/models)");
+    let desc = format!(
+        "candle: {} @ {} (dim {}) + ColBERT {} @ {}",
+        models.embedder.id().model,
+        models.embedder.id().revision,
+        models.embedder.dim(),
+        models.encoder.id().model,
+        models.encoder.id().revision
+    );
+    ProductionEncoders {
+        embedder: models.embedder,
+        encoder: models.encoder,
+        desc,
     }
-    if failed {
-        std::process::exit(1);
+}
+
+#[cfg(not(feature = "candle-perf"))]
+async fn production_encoders() -> ProductionEncoders {
+    unreachable!("modes that load the production encoders are refused without candle-perf")
+}
+
+/// Where this run's result file goes: `--out`, else `evals/results/<name>`.
+fn result_path(root: &Path, out: Option<PathBuf>, name: &str) -> PathBuf {
+    out.unwrap_or_else(|| root.join("evals/results").join(name))
+}
+
+fn write_report(path: &Path, report: &impl Serialize) {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)
+            .unwrap_or_else(|e| panic!("cannot create {}: {e}", dir.display()));
     }
+    let json = serde_json::to_string_pretty(report).expect("serialize");
+    std::fs::write(path, json).unwrap_or_else(|e| panic!("cannot write {}: {e}", path.display()));
+    println!("results written to {}", path.display());
 }
 
 /// Breadcrumb segments shared by >= 2 distinct records (by record
@@ -1032,8 +1083,7 @@ async fn build_partition_enc_fmt(
     encoder: &(dyn LateInteractionEncoder + Send + Sync),
     embed_format: Option<i32>,
 ) -> (brain_store::Partition, brain_store::Knowledge) {
-    use brain_core::chunk::{chunk, est_tokens, Chunk, ContentType, DEFAULT_MAX_TOKENS};
-    use brain_core::record::Kind;
+    use brain_core::chunk::{chunk_body, Chunk};
     use brain_store::knowledge::now_ts;
     use brain_store::{BrainName, ChunkRow, HostOrigin, Knowledge, Manifest, Partition, RecordRow};
 
@@ -1053,22 +1103,12 @@ async fn build_partition_enc_fmt(
         .await
         .expect("open knowledge");
 
-    // Pre-chunk every record so pseudo-format 5 can compute, corpus-wide,
-    // which breadcrumb segments are shared by >= 2 distinct records.
+    // Pre-chunk every record, as a brain chunks it, so pseudo-format 5 can
+    // compute, corpus-wide, which breadcrumb segments are shared by >= 2
+    // distinct records.
     let chunked: Vec<Vec<Chunk>> = entries
         .iter()
-        .map(|entry| {
-            let r = &entry.record;
-            if r.kind == Kind::Source || est_tokens(&r.body) > DEFAULT_MAX_TOKENS {
-                chunk(&r.body, ContentType::Markdown, DEFAULT_MAX_TOKENS)
-            } else {
-                vec![Chunk {
-                    index: 0,
-                    breadcrumb: String::new(),
-                    text: r.body.clone(),
-                }]
-            }
-        })
+        .map(|entry| chunk_body(&entry.record.body, entry.record.kind))
         .collect();
     let shared_segments: std::collections::HashSet<String> = if embed_format == Some(5) {
         let shared = shared_breadcrumb_segments(&chunked);
@@ -1109,8 +1149,15 @@ async fn build_partition_enc_fmt(
                 None => brain_embed::embed_text_current(&r.title, &c.breadcrumb, &c.text),
             })
             .collect();
-        let dense = embedder.embed_docs(&texts).await.expect("embed");
-        let mats = encoder.encode_docs(&texts).await.expect("encode");
+        // The production write path, so that the corpus is stored exactly
+        // as a brain would store it. A chunk it could not embed would leave
+        // the measured corpus short: that fails the run instead.
+        let embedded = brain_embed::write::embed_texts(embedder, encoder, &texts).await;
+        for (c, e) in pieces.iter().zip(&embedded) {
+            if let Some(error) = e.dense_error.as_ref().or(e.colbert_error.as_ref()) {
+                panic!("corpus record {:?} chunk {}: {error}", r.title, c.index);
+            }
+        }
 
         let entity_id = r.id.to_string();
         let version_id = ulid::Ulid::new().to_string();
@@ -1159,17 +1206,16 @@ async fn build_partition_enc_fmt(
         };
         let chunks: Vec<ChunkRow> = pieces
             .into_iter()
-            .zip(dense)
-            .zip(mats)
-            .map(|((c, d), m)| ChunkRow {
+            .zip(embedded)
+            .map(|(c, e)| ChunkRow {
                 version_id: version_id.clone(),
                 entity_id: entity_id.clone(),
                 chunk_index: c.index as i32,
                 breadcrumb: c.breadcrumb,
                 text: c.text,
-                dense: Some(d),
-                colbert: Some(colbert_to_f16_bytes(&m)),
-                colbert_tokens: m.tokens() as i32,
+                dense: e.dense,
+                colbert: e.colbert,
+                colbert_tokens: e.colbert_tokens,
                 created_at: now_ts(),
                 tier: tier.clone(),
                 kind: kind.clone(),

@@ -1490,8 +1490,9 @@ mod claude {
         e
     }
 
-    /// Whether a pseudo-terminal can be opened here; otherwise the pty
-    /// cases announce, loudly, that they did not run.
+    /// Whether a pseudo-terminal can be opened here. A pty case that cannot
+    /// run fails, so it is never reported as passed without having run;
+    /// `BRAIND_ALLOW_MISSING_TEST_TOOLS=1` accepts the gap and skips it instead.
     fn pty_available() -> bool {
         let ok = Command::new("script")
             .args(["-q", "-e", "-c", "true", "/dev/null"])
@@ -1502,9 +1503,12 @@ mod claude {
             .map(|s| s.success())
             .unwrap_or(false);
         if !ok {
-            eprintln!(
-                "\n!!!!!! SKIPPED (pty cases NOT RUN): util-linux `script` is absent or cannot open a pty !!!!!!\n"
+            let need = "util-linux `script` with a pty";
+            assert!(
+                std::env::var_os("BRAIND_ALLOW_MISSING_TEST_TOOLS").is_some(),
+                "this test needs {need}; set BRAIND_ALLOW_MISSING_TEST_TOOLS=1 to skip it"
             );
+            eprintln!("SKIPPED: needs {need}");
         }
         ok
     }

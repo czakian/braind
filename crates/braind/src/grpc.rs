@@ -2,10 +2,11 @@
 //! fourteen server-streaming verb RPCs driving [`crate::tools::dispatch`],
 //! the exact seam `mcp.rs` drives, so no verb handler changes. Dual-
 //! served beside `/mcp` in ONE `braind serve` process (see `main.rs`);
-//! one process remains the host's only writer. Feature-gated (`grpc`):
-//! a build without the feature is the pre-T1 daemon, and an old config
-//! with no `[grpc]` section dual-serves only in a grpc build (see
-//! [`crate::config::GrpcConfig`]).
+//! one process remains the host's only writer. Feature-gated (`grpc`,
+//! on by default): a build without the feature is the pre-T1 daemon,
+//! and an old config with no `[grpc]` section dual-serves only in a
+//! grpc build (see [`crate::config::GrpcConfig`]). The listener
+//! requires the home's bearer token on every RPC.
 //!
 //! Wire shape: every reply streams [`ReplyChunk`]s whose `data`
 //! concatenates (in `seq` order) to the complete `result_json` — the
@@ -22,6 +23,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use brain_store::{ReceiptClaim, StoreError};
 use serde_json::{json, Value};
@@ -259,9 +261,67 @@ pub const DEFAULT_FRAME_BUDGET_BYTES: usize = 256 * 1024;
 /// tonic default would refuse calls `/mcp` accepts.
 pub const MAX_MESSAGE_BYTES: usize = crate::config::GRPC_MESSAGE_CEILING_BYTES;
 
+/// Bounds that keep a silent peer (a sleeping laptop, a powered-off
+/// host, a dropped route) from holding a connection open, applied to
+/// client channels and to the daemon's listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Liveness {
+    /// Client: limit on the TCP connect, and on the TLS handshake.
+    pub connect_timeout: Duration,
+    /// Client: idle time before TCP keepalive probes start.
+    pub tcp_keepalive: Duration,
+    /// HTTP/2 PING cadence, idle connections included.
+    pub ping_interval: Duration,
+    /// How long a PING may go unanswered before the connection is dropped.
+    pub ping_timeout: Duration,
+}
+
+impl Default for Liveness {
+    fn default() -> Self {
+        Liveness {
+            connect_timeout: Duration::from_secs(10),
+            tcp_keepalive: Duration::from_secs(30),
+            ping_interval: Duration::from_secs(20),
+            ping_timeout: Duration::from_secs(20),
+        }
+    }
+}
+
+/// The channel configuration for `addr`; an `https` URL is dialled over
+/// TLS against the system trust roots.
+pub fn client_endpoint(
+    addr: &str,
+    liveness: Liveness,
+) -> Result<tonic::transport::Endpoint, tonic::transport::Error> {
+    let endpoint = tonic::transport::Endpoint::new(addr.to_string())?
+        .connect_timeout(liveness.connect_timeout)
+        .tcp_keepalive(Some(liveness.tcp_keepalive))
+        .http2_keep_alive_interval(liveness.ping_interval)
+        .keep_alive_timeout(liveness.ping_timeout)
+        .keep_alive_while_idle(true);
+    if endpoint.uri().scheme_str() != Some("https") {
+        return Ok(endpoint);
+    }
+    // `connect_timeout` covers TCP only; a peer that accepts and then
+    // never completes the handshake needs its own bound.
+    endpoint.tls_config(
+        tonic::transport::ClientTlsConfig::new()
+            .with_enabled_roots()
+            .timeout(liveness.connect_timeout),
+    )
+}
+
 /// Connect a native client (`http://127.0.0.1:<port>`).
 pub async fn connect(addr: &str) -> Result<Client, tonic::transport::Error> {
-    let client = Client::connect(addr.to_string()).await?;
+    connect_with(addr, Liveness::default()).await
+}
+
+/// [`connect`] with explicit liveness bounds.
+pub async fn connect_with(
+    addr: &str,
+    liveness: Liveness,
+) -> Result<Client, tonic::transport::Error> {
+    let client = Client::new(client_endpoint(addr, liveness)?.connect().await?);
     Ok(client
         .max_decoding_message_size(MAX_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_MESSAGE_BYTES))
@@ -506,11 +566,9 @@ pub async fn collect(
 }
 
 /// Serve the gRPC front-end on an already-bound listener until it fails
-/// or the task is dropped, with the default frame budget.
-pub async fn serve(
-    app: Arc<AppState>,
-    listener: tokio::net::TcpListener,
-) -> Result<(), tonic::transport::Error> {
+/// or the task is dropped, with the default frame budget and the home's
+/// bearer token.
+pub async fn serve(app: Arc<AppState>, listener: tokio::net::TcpListener) -> Result<(), String> {
     serve_with(app, listener, DEFAULT_FRAME_BUDGET_BYTES).await
 }
 
@@ -557,22 +615,41 @@ impl tonic::service::Interceptor for BearerAuth {
     }
 }
 
-/// Serve with an explicit reply frame budget (`[grpc] frame_budget_bytes`).
+/// Serve with an explicit reply frame budget (`[grpc] frame_budget_bytes`),
+/// requiring the bearer token in `<home>/token` (created if missing).
 pub async fn serve_with(
     app: Arc<AppState>,
     listener: tokio::net::TcpListener,
     frame_budget: usize,
-) -> Result<(), tonic::transport::Error> {
-    serve_with_auth(app, listener, frame_budget, None).await
+) -> Result<(), String> {
+    let token = crate::ensure_token(app.home.root())
+        .map_err(|e| format!("grpc serve: cannot create token: {e}"))?;
+    serve_with_auth(app, listener, frame_budget, token)
+        .await
+        .map_err(|e| format!("grpc serve: {e}"))
 }
 
-/// Serve with an explicit reply frame budget and optional mandatory bearer
-/// token authentication (required whenever `[grpc] allow_remote = true`).
+/// Serve with an explicit reply frame budget and bearer token. Every RPC,
+/// the `Session` stream included, must present the token, on loopback as
+/// on any other interface.
 pub async fn serve_with_auth(
     app: Arc<AppState>,
     listener: tokio::net::TcpListener,
     frame_budget: usize,
-    required_token: Option<String>,
+    token: String,
+) -> Result<(), tonic::transport::Error> {
+    serve_with_liveness(app, listener, frame_budget, token, Liveness::default()).await
+}
+
+/// [`serve_with_auth`] with explicit liveness bounds. A client that stops
+/// answering is disconnected, which ends its `Session` stream: its
+/// presence then lapses instead of being refreshed on its behalf.
+pub async fn serve_with_liveness(
+    app: Arc<AppState>,
+    listener: tokio::net::TcpListener,
+    frame_budget: usize,
+    token: String,
+    liveness: Liveness,
 ) -> Result<(), tonic::transport::Error> {
     let svc = pb::braind_server::BraindServer::new(BraindService {
         app,
@@ -581,23 +658,18 @@ pub async fn serve_with_auth(
     .max_decoding_message_size(MAX_MESSAGE_BYTES)
     .max_encoding_message_size(MAX_MESSAGE_BYTES);
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-    if let Some(token) = required_token {
-        let guarded = tonic::service::interceptor::InterceptedService::new(
-            svc,
-            BearerAuth {
-                expected: token.into(),
-            },
-        );
-        tonic::transport::Server::builder()
-            .add_service(guarded)
-            .serve_with_incoming(incoming)
-            .await
-    } else {
-        tonic::transport::Server::builder()
-            .add_service(svc)
-            .serve_with_incoming(incoming)
-            .await
-    }
+    let guarded = tonic::service::interceptor::InterceptedService::new(
+        svc,
+        BearerAuth {
+            expected: token.into(),
+        },
+    );
+    tonic::transport::Server::builder()
+        .http2_keepalive_interval(Some(liveness.ping_interval))
+        .http2_keepalive_timeout(Some(liveness.ping_timeout))
+        .add_service(guarded)
+        .serve_with_incoming(incoming)
+        .await
 }
 
 /// Bind `bind:port` (resolved addresses must be loopback, v1 policy)
@@ -611,9 +683,7 @@ pub async fn serve_addr(
 ) -> Result<(), String> {
     let addrs = validate_loopback(bind, port)?;
     let listener = bind_first(&addrs).await?;
-    serve_with(app, listener, frame_budget)
-        .await
-        .map_err(|e| format!("grpc serve: {e}"))
+    serve_with(app, listener, frame_budget).await
 }
 
 struct BraindService {
@@ -761,10 +831,10 @@ impl BraindService {
         // holds `result_json` only; the digest is envelope, never
         // result bytes). A session that can have no inbox — no
         // subscriptions and no registered agent — skips the scan and
-        // keeps the frozen empties. A digest FAILURE (today: an
-        // unusable stored cursor, i.e. a resync the Session stream
-        // surfaces loudly) never fails the verb: it logs, and the
-        // digest stays absent rather than wrong.
+        // keeps the frozen empties. A digest FAILURE never fails the
+        // verb, and never reads as an empty inbox: an unusable stored
+        // cursor renders the resync line, anything else the bounded
+        // unavailable notice.
         let session = self.app.session_snapshot(&req.session_id);
         let agent_id = session.agent_id.clone().unwrap_or_default();
         let digest = if session.subscriptions.is_empty() && session.agent_id.is_none() {
@@ -778,9 +848,9 @@ impl BraindService {
                 Err(e) => {
                     tracing::warn!(
                         session = %req.session_id, verb = name, error = %e,
-                        "terminal digest unavailable; envelope ships without it"
+                        "terminal digest unavailable"
                     );
-                    String::new()
+                    crate::bus::render_digest_unavailable(&e.to_string())
                 }
             }
         };

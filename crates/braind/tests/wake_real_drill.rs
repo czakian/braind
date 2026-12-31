@@ -29,6 +29,8 @@ fn test_config() -> Config {
     config
 }
 
+const TOKEN: &str = "wake-drill-token";
+
 async fn daemon(home: &std::path::Path) -> (Arc<AppState>, std::net::SocketAddr) {
     let e = Arc::new(HashEmbedder::new(64));
     let state = AppState::open(BraindHome::new(home), test_config(), e.clone(), e).unwrap();
@@ -39,6 +41,7 @@ async fn daemon(home: &std::path::Path) -> (Arc<AppState>, std::net::SocketAddr)
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let serve_state = state.clone();
+    std::fs::write(serve_state.home.token_path(), TOKEN).unwrap();
     tokio::spawn(async move {
         let _ = serve_with(serve_state, listener, 512).await;
     });
@@ -189,6 +192,8 @@ async fn stream_json_cell(harness: &str, n: u128) {
         labels(harness, "hs-real"),
         sid.clone(),
     )
+    .with_token(Some(TOKEN.into()))
+    .unwrap()
     .with_wake_mode(WakeMode::On)
     .with_supervised_program(prog)
     .with_wake_timeout(Duration::from_secs(30));
@@ -329,6 +334,8 @@ async fn real_codex_queue_wake() {
         labels("codex", &thread),
         sid.into(),
     )
+    .with_token(Some(TOKEN.into()))
+    .unwrap()
     .with_wake_mode(WakeMode::On)
     .with_codex_program(queue_prog)
     .with_wake_timeout(Duration::from_secs(120));
@@ -531,6 +538,8 @@ async fn real_muse_session_message_wake() {
         labels("muse", &target),
         sid.into(),
     )
+    .with_token(Some(TOKEN.into()))
+    .unwrap()
     .with_wake_mode(WakeMode::On)
     .with_wake_timeout(Duration::from_secs(30));
     client.start_eager_wake().await.unwrap();

@@ -338,6 +338,63 @@ async fn update_resolves_the_holder_exactly_and_carries_confidence() {
     );
 }
 
+/// `kind` and `tier` cannot change on revision, so `--update` refuses a
+/// seed that edits either one and leaves the record as it was.
+#[tokio::test]
+async fn update_refuses_a_changed_kind_or_tier() {
+    let seeds = tempfile::tempdir().unwrap();
+    let file = |kind: &str, tier: &str, body: &str| {
+        format!("---\ntitle: Framing\nkind: {kind}\ntier: {tier}\n---\n\n{body}\n")
+    };
+    write(
+        seeds.path(),
+        "f.md",
+        &file("fact", "learned", "Frames carry a length prefix."),
+    );
+    let home = tempfile::tempdir().unwrap();
+    let s = state(home.path());
+    let mut caller = InProcess {
+        state: &s,
+        session: "seed".into(),
+    };
+    let opts = ImportOptions {
+        brain: "facts".into(),
+        create: true,
+        update: true,
+        ..Default::default()
+    };
+    let seed = |dir: &Path| parse_seed(&dir.join("f.md"), dir).unwrap();
+    let first = import(&mut caller, &[seed(seeds.path())], &opts)
+        .await
+        .unwrap();
+    for (kind, tier, needle) in [
+        ("decision", "learned", "kind is immutable"),
+        ("fact", "seed", "tier is immutable"),
+    ] {
+        write(
+            seeds.path(),
+            "f.md",
+            &file(kind, tier, "Frames carry a checksum."),
+        );
+        let err = import(&mut caller, &[seed(seeds.path())], &opts)
+            .await
+            .expect_err("a changed kind or tier must refuse");
+        assert!(err.contains("f.md") && err.contains(needle), "{err}");
+    }
+    let rec = braind::tools::dispatch(
+        &s,
+        "seed",
+        "think",
+        json!({ "ref": first[0].refs[0], "view": "record" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rec["rev"], 1, "{rec}");
+    assert_eq!(rec["kind"], "fact");
+    assert_eq!(rec["tier"], "learned");
+    assert_eq!(rec["body"], "Frames carry a length prefix.");
+}
+
 #[cfg(feature = "grpc")]
 mod grpc_t5j {
     use super::*;
@@ -533,40 +590,123 @@ mod grpc_t5j {
             .current_dir(cwd)
             .env("BRAIND_HOME", home)
             .env_remove("BRAIND_CORPUS_TRANSPORT")
+            .env_remove("BRAIND_GRPC_URL")
             .output()
             .await
             .expect("spawn braind CLI")
+    }
+
+    /// A remote named on the command line, in the environment or in the
+    /// config is where an import goes, even though `[grpc] enabled =
+    /// false` (a listener setting) keeps the local daemon on HTTP. It
+    /// never lands in the local daemon instead.
+    #[tokio::test]
+    async fn cli_import_never_drops_a_remote_in_favour_of_the_local_daemon() {
+        let home = tempfile::tempdir().unwrap();
+        let daemon = spawn_http_only_daemon(home.path(), "remote-import-token").await;
+        let seeds = tempfile::tempdir().unwrap();
+        write(seeds.path(), "attach.md", SKILL);
+        let remote = format!("http://127.0.0.1:{}", closed_loopback_port().await);
+        let local_config = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+
+        for verb in ["corpus", "markdown"] {
+            let base = [
+                verb,
+                "import",
+                "attach.md",
+                "--brain",
+                "skills/x",
+                "--create",
+            ];
+            let cli = [&base[..], &["--remote", &remote]].concat();
+            let out = run_braind_cli(home.path(), seeds.path(), &cli).await;
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success(),
+                "{verb} --remote wrote locally: {out:?}"
+            );
+            assert!(
+                stderr.contains(&remote),
+                "{verb} dials the remote: {stderr}"
+            );
+
+            let http = [&cli[..], &["--transport", "http"]].concat();
+            let out = run_braind_cli(home.path(), seeds.path(), &http).await;
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{verb} --transport http: {out:?}");
+            assert!(
+                stderr.contains("--remote"),
+                "{verb} names the conflict: {stderr}"
+            );
+
+            let out = Command::new(env!("CARGO_BIN_EXE_braind"))
+                .args(base)
+                .current_dir(seeds.path())
+                .env("BRAIND_HOME", home.path())
+                .env_remove("BRAIND_CORPUS_TRANSPORT")
+                .env("BRAIND_GRPC_URL", &remote)
+                .output()
+                .await
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{verb} BRAIND_GRPC_URL: {out:?}");
+            assert!(
+                stderr.contains(&remote),
+                "{verb} dials the env remote: {stderr}"
+            );
+
+            std::fs::write(
+                home.path().join("config.toml"),
+                format!("{local_config}remote = \"{remote}\"\n"),
+            )
+            .unwrap();
+            let out = run_braind_cli(home.path(), seeds.path(), &base).await;
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{verb} [grpc] remote: {out:?}");
+            assert!(
+                stderr.contains(&remote),
+                "{verb} dials the config remote: {stderr}"
+            );
+            std::fs::write(home.path().join("config.toml"), &local_config).unwrap();
+        }
+        let name = brain_core::BrainName::parse("skills/x").unwrap();
+        assert!(
+            daemon.state.brain(&name).await.is_err(),
+            "nothing may be created on the local daemon"
+        );
     }
 
     #[test]
     fn corpus_transport_resolution_respects_config_feature_and_override() {
         let auto_cfg = Config::default();
         assert_eq!(
-            CorpusTransport::Auto.resolve(&auto_cfg, true),
+            CorpusTransport::Auto.resolve(&auto_cfg, true, None, None),
             Ok(ResolvedTransport::Grpc)
         );
         assert_eq!(
-            CorpusTransport::Auto.resolve(&auto_cfg, false),
+            CorpusTransport::Auto.resolve(&auto_cfg, false, None, None),
             Ok(ResolvedTransport::Http)
         );
         assert_eq!(
-            CorpusTransport::Http.resolve(&auto_cfg, true),
+            CorpusTransport::Http.resolve(&auto_cfg, true, None, None),
             Ok(ResolvedTransport::Http)
         );
         assert_eq!(
-            CorpusTransport::Grpc.resolve(&auto_cfg, true),
+            CorpusTransport::Grpc.resolve(&auto_cfg, true, None, None),
             Ok(ResolvedTransport::Grpc)
         );
-        assert!(CorpusTransport::Grpc.resolve(&auto_cfg, false).is_err());
+        assert!(CorpusTransport::Grpc
+            .resolve(&auto_cfg, false, None, None)
+            .is_err());
 
         let mut disabled = Config::default();
         disabled.grpc.enabled = Some(false);
         assert_eq!(
-            CorpusTransport::Auto.resolve(&disabled, true),
+            CorpusTransport::Auto.resolve(&disabled, true, None, None),
             Ok(ResolvedTransport::Http)
         );
         assert_eq!(
-            CorpusTransport::Grpc.resolve(&disabled, true),
+            CorpusTransport::Grpc.resolve(&disabled, true, None, None),
             Ok(ResolvedTransport::Grpc)
         );
     }
@@ -597,7 +737,7 @@ mod grpc_t5j {
             .map(|f| parse_seed(f, seeds.path()).unwrap())
             .collect();
 
-        let mut caller = GrpcCaller::for_config(&daemon.config).unwrap();
+        let mut caller = GrpcCaller::for_config(home.path(), &daemon.config).unwrap();
         let opts = ImportOptions {
             brain: "skills/braind".into(),
             create: true,

@@ -99,13 +99,16 @@ pub enum StoreError {
         in_last_ten_minutes: i64,
     },
 
-    /// A replay cursor sits before the live window (E4): events after
-    /// `your_seq` have moved to the archive, so replaying would silently
-    /// skip them. The caller must resync explicitly from `floor_seq`
-    /// (the highest archived seq) toward `head_seq`.
+    /// A replay cursor this log cannot be read from without skipping
+    /// events: it sits before the live window (E4, events after
+    /// `your_seq` have moved to the archive) or past the head (the log
+    /// lost its tail, so later events reuse seqs at or below
+    /// `your_seq`). The caller must resync explicitly from `floor_seq`
+    /// (the replay position) toward `head_seq`.
     #[error(
-        "resync required for source {source_brain}: cursor at seq {your_seq} precedes the live \
-         window (floor seq {floor_seq}, head seq {head_seq}); replay would skip archived events"
+        "resync required for source {source_brain}: cursor at seq {your_seq} cannot be \
+         replayed (floor seq {floor_seq}, head seq {head_seq}); it precedes archived events \
+         or is ahead of the log head"
     )]
     ResyncRequired {
         source_brain: String,
@@ -274,8 +277,10 @@ pub enum StoreError {
     },
 
     /// Claim guard (D2): an edit claim named a worktree another
-    /// in_progress item in this partition already holds.
-    #[error("worktree {worktree:?} is held by in-progress item {held_by} (claiming item {id})")]
+    /// live edit claim in this partition already holds.
+    #[error(
+        "worktree {worktree:?} is held by the edit claim on item {held_by} (refused for item {id})"
+    )]
     WorktreeHeld {
         id: i64,
         worktree: String,
@@ -288,8 +293,8 @@ pub enum StoreError {
     HopLimit { id: i64, hop_count: i64, max: i64 },
 
     /// Claim guard (D2): the agent already holds the configured max
-    /// in-progress claims in this partition. Loud, never queued.
-    #[error("slot limit for agent {agent:?}: holds {held} in-progress claim(s), max {max}")]
+    /// live claims in this partition. Loud, never queued.
+    #[error("slot limit for agent {agent:?}: holds {held} live claim(s), max {max}")]
     SlotLimit { agent: String, held: i64, max: i64 },
 
     /// Space/bundle kind is set once at creation (D1): a later,
@@ -350,4 +355,27 @@ pub enum StoreError {
 
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl StoreError {
+    /// Whether the same write may succeed later with nothing about the
+    /// request changed: the bus rate caps, a poisoned handle awaiting a
+    /// reopen, or a busy, full or failing store.
+    pub fn is_transient(&self) -> bool {
+        use rusqlite::ErrorCode as Code;
+        match self {
+            Self::BusRateLimited { .. } | Self::Poisoned(_) | Self::Io(_) => true,
+            Self::Sqlite(rusqlite::Error::SqliteFailure(failure, _)) => matches!(
+                failure.code,
+                Code::DatabaseBusy
+                    | Code::DatabaseLocked
+                    | Code::SystemIoFailure
+                    | Code::DiskFull
+                    | Code::CannotOpen
+                    | Code::OutOfMemory
+                    | Code::FileLockingProtocolFailed
+            ),
+            _ => false,
+        }
+    }
 }

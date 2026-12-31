@@ -2246,3 +2246,73 @@ submitted_theorem = "dec_adt_total"
         );
     }
 }
+
+/// A mutant that compiles and passes the kernel check but changes the audit
+/// index is rejected for the claims that differ. `expect_substring` is matched
+/// against that difference, so a name that only occurs elsewhere in the index
+/// does not satisfy it.
+#[test]
+fn index_mismatch_expectation_matches_only_the_changed_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = trusted_cfg(dir.path());
+    write_file(
+        &dir.path().join("lean-toolchain"),
+        "leanprover/lean4:v4.36.0\n",
+    );
+    write_file(
+        &dir.path().join("Proof.lean"),
+        concat!(
+            "abbrev p : Prop := 1 = 1\n",
+            "theorem first_claim : p := rfl\n",
+            "theorem second_claim : p := rfl\n",
+        ),
+    );
+    write_file(&dir.path().join("Audit.lean"), "import Proof\n");
+    let claim = |theorem: &str| {
+        json!({"theorem": theorem, "statement": "p", "axioms": [], "directSelectedDependencies": []})
+    };
+    write_file(
+        &dir.path().join("index.json"),
+        &json!({"lean": "4.36.0", "claims": [claim("first_claim"), claim("second_claim")]})
+            .to_string(),
+    );
+    let replay = |expected: &str| {
+        let mut manifest = String::from(
+            r#"schema = "brain-verify/manifest@2"
+name = "index-difference"
+copy_sources = ["Proof.lean", "Audit.lean"]
+proof_index_helper = true
+[[lean_modules]]
+name = "Proof"
+[audit]
+module = "Audit"
+expected_index = "index.json"
+"#,
+        );
+        for theorem in ["first_claim", "second_claim"] {
+            manifest.push_str(&format!(
+                "[[obligations]]\nid = \"{theorem}\"\nobligation_kind = \"lean_spec\"\nexpected_prop_module = \"Proof\"\nexpected_prop_name = \"p\"\nsubmitted_theorem = \"{theorem}\"\n"
+            ));
+        }
+        manifest.push_str(&format!(
+            "[[negatives]]\nname = \"restated\"\nfile = \"Proof.lean\"\nfind = \"theorem first_claim : p\"\nreplace = \"theorem first_claim : 1 = 1\"\nexpect_substring = {expected:?}\n"
+        ));
+        write_file(&dir.path().join("v.toml"), &manifest);
+        replay_manifest(
+            &dir.path().join("v.toml"),
+            dir.path(),
+            &ReplayOptions::default(),
+            &cfg,
+        )
+    };
+
+    for elsewhere in ["second_claim", "directSelectedDependencies"] {
+        let outcome = replay(elsewhere);
+        assert!(
+            matches!(outcome, Err(VerifyError::NegativeMismatch { .. })),
+            "{elsewhere:?} is not part of the difference: {outcome:?}"
+        );
+    }
+    let receipt = replay("first_claim").unwrap();
+    assert_eq!(receipt.negatives_passed, 1);
+}

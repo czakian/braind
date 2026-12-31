@@ -4,13 +4,14 @@
 //! the derived indexes, and resumes an interrupted swap.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use brain_core::BrainName;
 use brain_embed::hash_embed::HashEmbedder;
 use brain_store::BraindHome;
 use braind::config::Config;
-use braind::reembed::{index_at, reembed, REEMBED_NEW, REEMBED_OLD};
+use braind::reembed::{index_at, reembed, reembed_with, ReembedOptions, REEMBED_NEW, REEMBED_OLD};
 use braind::state::AppState;
 use serde_json::{json, Value};
 
@@ -612,4 +613,224 @@ async fn a_rebuild_whose_embeddings_fail_leaves_the_live_tables_alone() {
     )
     .await;
     assert_eq!(page["results"][0]["title"], "kept");
+}
+
+/// Document encoding fails; dense embedding works.
+struct NoMatrices(HashEmbedder);
+
+#[async_trait::async_trait]
+impl brain_embed::LateInteractionEncoder for NoMatrices {
+    fn id(&self) -> &brain_embed::ModelId {
+        brain_embed::LateInteractionEncoder::id(&self.0)
+    }
+    async fn encode_doc(&self, _: &str) -> brain_embed::Result<brain_embed::TokenMatrix> {
+        Err(brain_embed::EmbedError::Backend(
+            "matrix encoder down".into(),
+        ))
+    }
+    async fn encode_query(&self, text: &str) -> brain_embed::Result<brain_embed::TokenMatrix> {
+        self.0.encode_query(text).await
+    }
+}
+
+/// Counts the passes made over the dense document encoder.
+struct CountingDocs {
+    inner: HashEmbedder,
+    calls: AtomicUsize,
+    texts: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl brain_embed::Embedder for CountingDocs {
+    fn id(&self) -> &brain_embed::ModelId {
+        brain_embed::Embedder::id(&self.inner)
+    }
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+    async fn embed_docs(&self, texts: &[String]) -> brain_embed::Result<Vec<Vec<f32>>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.texts.fetch_add(texts.len(), Ordering::SeqCst);
+        self.inner.embed_docs(texts).await
+    }
+    async fn embed_query(&self, text: &str) -> brain_embed::Result<Vec<f32>> {
+        self.inner.embed_query(text).await
+    }
+}
+
+fn state_with(
+    home: &Path,
+    embedder: Arc<dyn brain_embed::Embedder>,
+    encoder: Arc<dyn brain_embed::LateInteractionEncoder>,
+) -> Arc<AppState> {
+    let mut config = Config::default();
+    config.origin.user = Some("tester".into());
+    config.origin.host = Some("testhost".into());
+    AppState::open(BraindHome::new(home), config, embedder, encoder).unwrap()
+}
+
+#[tokio::test]
+async fn a_rebuild_without_matrices_is_refused_unless_asked_for() {
+    let _serial = serial().await;
+    let home = tempfile::tempdir().unwrap();
+    let name = BrainName::parse("plan/m").unwrap();
+    {
+        let s = state(home.path(), 64);
+        call(
+            &s,
+            "attach",
+            json!({ "brains": ["plan/m"], "create": true, "write": "plan/m" }),
+        )
+        .await;
+        call(
+            &s,
+            "learn",
+            json!({ "title": "kept", "kind": "fact", "body": "this keeps its matrix" }),
+        )
+        .await;
+        call(
+            &s,
+            "plan",
+            json!({ "brain": "plan/m", "op": "add", "item_type": "task",
+                    "title": "calibrate the anemometer" }),
+        )
+        .await;
+    }
+    let broken = state_with(
+        home.path(),
+        Arc::new(HashEmbedder::new(64)),
+        Arc::new(NoMatrices(HashEmbedder::new(64))),
+    );
+    let err = reembed(&broken, &name).await.unwrap_err();
+    assert!(err.contains("ColBERT matrix"), "{err}");
+    assert!(err.contains("matrix encoder down"), "{err}");
+    let dir = home.path().join("brains/plan/m");
+    assert!(!dir.join(REEMBED_NEW).exists() && !dir.join(REEMBED_OLD).exists());
+    // The live tables still hold every matrix.
+    let matrices_missing = |s: Arc<AppState>| {
+        let name = name.clone();
+        async move {
+            let b = s.brain(&name).await.unwrap();
+            let none = Some("colbert IS NULL".to_string());
+            (
+                b.knowledge.chunk_count(none.clone()).await.unwrap(),
+                b.knowledge.state_index().count_rows(none).await.unwrap(),
+            )
+        }
+    };
+    assert_eq!(matrices_missing(state(home.path(), 64)).await, (0, 0));
+
+    let report = reembed_with(
+        &broken,
+        &name,
+        ReembedOptions {
+            allow_missing_matrices: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(report.chunks > 0, "{report:?}");
+    assert_eq!(report.chunks_without_matrix, report.chunks, "{report:?}");
+    assert_eq!(report.projections_without_matrix, report.projections);
+    assert_eq!(
+        matrices_missing(state(home.path(), 64)).await,
+        (report.chunks, report.projections)
+    );
+}
+
+#[tokio::test]
+async fn a_rebuild_encodes_and_commits_in_batches() {
+    let _serial = serial().await;
+    let home = tempfile::tempdir().unwrap();
+    let name = BrainName::parse("many").unwrap();
+    const RECORDS: usize = 150;
+    {
+        let s = state(home.path(), 64);
+        call(
+            &s,
+            "attach",
+            json!({ "brains": ["many"], "create": true, "write": "many" }),
+        )
+        .await;
+        for i in 0..RECORDS {
+            call(
+                &s,
+                "learn",
+                json!({ "title": format!("note {i}"), "kind": "fact",
+                        "body": format!("sensor {i} reports once a minute") }),
+            )
+            .await;
+        }
+    }
+    let docs = Arc::new(CountingDocs {
+        inner: HashEmbedder::new(64),
+        calls: AtomicUsize::new(0),
+        texts: AtomicUsize::new(0),
+    });
+    let s = state_with(home.path(), docs.clone(), Arc::new(HashEmbedder::new(64)));
+    let report = reembed(&s, &name).await.unwrap();
+    assert_eq!((report.embedded, report.chunks), (RECORDS, RECORDS));
+    assert_eq!(docs.texts.load(Ordering::SeqCst), RECORDS);
+    assert!(
+        docs.calls.load(Ordering::SeqCst) <= RECORDS.div_ceil(64),
+        "{} encoder passes for {RECORDS} records",
+        docs.calls.load(Ordering::SeqCst)
+    );
+    // The chunk table is one create plus one commit per batch of rows.
+    let b = s.brain(&name).await.unwrap();
+    let commits = b.knowledge.chunks().version().await.unwrap();
+    assert!(commits <= 3, "{commits} chunk table versions");
+}
+
+#[tokio::test]
+async fn a_rebuild_replaces_stored_chunks_with_the_current_chunking() {
+    let _serial = serial().await;
+    let home = tempfile::tempdir().unwrap();
+    let name = BrainName::parse("old").unwrap();
+    let body = "# Guide\n\n## Install\n\nInstall the widget with cargo.\n\n## Usage\n\nRun the widget daily.";
+    let (version, current) = {
+        let s = state(home.path(), 64);
+        call(
+            &s,
+            "attach",
+            json!({ "brains": ["old"], "create": true, "write": "old" }),
+        )
+        .await;
+        call(
+            &s,
+            "learn",
+            json!({ "title": "guide", "kind": "source", "body": body }),
+        )
+        .await;
+        let b = s.brain(&name).await.unwrap();
+        let (entity, version) = b.knowledge.find_by_title("guide").await.unwrap()[0].clone();
+        let current = b.knowledge.version_chunks(&version).await.unwrap();
+        assert!(current.len() > 1, "{current:?}");
+        // Store what a different chunker would have left: one rewritten chunk.
+        b.knowledge.delete_version_chunks(&version).await.unwrap();
+        b.knowledge
+            .append_chunks(&[brain_store::ChunkRow {
+                version_id: version.clone(),
+                entity_id: entity,
+                chunk_index: 0,
+                breadcrumb: String::new(),
+                text: "Guide Install Usage".into(),
+                dense: Some(vec![1.0; 64]),
+                colbert: None,
+                colbert_tokens: 0,
+                created_at: "2026-01-01T00:00:00.000000Z".into(),
+                tier: "learned".into(),
+                kind: "source".into(),
+                topics: vec![],
+                tags: vec![],
+                confidence: 0.7,
+            }])
+            .await
+            .unwrap();
+        (version, current)
+    };
+    let s = state(home.path(), 64);
+    reembed(&s, &name).await.unwrap();
+    let b = s.brain(&name).await.unwrap();
+    assert_eq!(b.knowledge.version_chunks(&version).await.unwrap(), current);
 }

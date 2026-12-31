@@ -1,5 +1,5 @@
 {
-  "description": "braind plugin hooks: SessionStart bus seam pointer and interactive Stop sweep via `braind hook ... --harness claude`.",
+  "description": "braind plugin hooks: SessionStart think/learn and bus seam pointers and interactive Stop sweep via `braind hook ... --harness claude`.",
   "hooks": {
     "SessionStart": [
       {

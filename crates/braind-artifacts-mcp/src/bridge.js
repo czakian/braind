@@ -42,8 +42,13 @@
     pin.textContent=n||"+";
     reposition();
   }
+  function sameTag(tag){
+    const hit=document.getElementsByTagName(tag);
+    if(hit.length)return hit;
+    return Array.prototype.filter.call(document.getElementsByTagName("*"),n=>n.localName===tag);
+  }
   function jump(a,n){
-    const el=document.getElementsByTagName(a.tag)[a.index];
+    const el=sameTag(a.tag)[a.index];
     if(!el)return post("unavailable");
     if(a.view && typeof window.__restoreViewerState==="function")window.__restoreViewerState(a.view);
     const focus=()=>{
@@ -68,13 +73,22 @@
     if(!b.w||!b.h)return post("unavailable");
     const x=(e.clientX-b.left)/b.w,y=(e.clientY-b.top)/b.h;
     if(x<0||x>1||y<0||y>1)return post("unavailable");
+    const list=sameTag(tag),idx=Array.prototype.indexOf.call(list,el);
+    if(idx<0||tag.length>64||!/^[A-Za-z0-9:_-]+$/.test(tag))return post("unavailable");
     let text=el.alt||el.getAttribute("aria-label")||el.innerText||el.textContent||"";
     text=text.trim().replace(/\s+/g," ");
-    const a={kind,tag,index:Array.prototype.indexOf.call(document.getElementsByTagName(tag),el),
+    const a={kind,tag,index:idx,
       x:cap(x),y:cap(y),width:b.width,height:b.height,quote:text.slice(0,600)};
-    if(el instanceof HTMLMediaElement){el.pause();a.seconds=el.currentTime}
-    if(kind==="canvas" && window.__viewerState){
-      try{const state=JSON.stringify(window.__viewerState);if(state.length<=3600)a.view=JSON.parse(state)}catch{}
+    if(el instanceof HTMLMediaElement){
+      el.pause();
+      const t=Number.isFinite(el.currentTime)&&el.currentTime>=0?el.currentTime:(kind==="video"?0:null);
+      if(t!==null)a.seconds=t;
+    }
+    if(kind==="canvas" && window.__viewerState && typeof window.__viewerState==="object" && !Array.isArray(window.__viewerState)){
+      try{
+        const state=JSON.stringify(window.__viewerState);
+        if(state && new TextEncoder().encode(state).length<=4096)a.view=JSON.parse(state);
+      }catch{}
     }
     mark(el,a);post("picked",{anchor:a});
   });

@@ -302,7 +302,29 @@ impl Bridge for ChunkBridge {
             exclude_kind: Some(VIEW_KIND.to_string()),
             ..spec.clone()
         };
-        let hits = brain.knowledge.scan_chunks(&spec).await?;
+        let raw_hits = brain.knowledge.scan_chunks_lexical(&spec).await?;
+        // Filter superseded and tombstoned versions BEFORE BM25 ranking and
+        // top-k truncation so dead revisions never crowd out live chunks.
+        let mut live_cache: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::new();
+        let mut hits = Vec::with_capacity(raw_hits.len());
+        for hit in raw_hits {
+            let current = match live_cache.get(&hit.entity_id) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let resolved = brain
+                        .partition
+                        .resolve(&hit.entity_id)?
+                        .filter(|s| !s.tombstoned)
+                        .map(|s| s.current_version_id);
+                    live_cache.insert(hit.entity_id.clone(), resolved.clone());
+                    resolved
+                }
+            };
+            if current.as_deref() == Some(hit.version_id.as_str()) {
+                hits.push(hit);
+            }
+        }
         // Sparse document = breadcrumb + chunk text (M4-consistent surface;
         // title is not stored on chunk rows).
         let docs: Vec<String> = hits
@@ -317,12 +339,15 @@ impl Bridge for ChunkBridge {
             .collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         scored.truncate(spec.k.max(1));
-        let mut out = Vec::new();
+        let keys: Vec<(String, i32)> = scored
+            .iter()
+            .filter(|(_, h)| h.colbert_tokens > 0)
+            .map(|(_, h)| (h.version_id.clone(), h.chunk_index))
+            .collect();
+        let mut matrices = brain.knowledge.fetch_chunk_colbert(&keys).await?;
+        let mut out = Vec::with_capacity(scored.len());
         for (score, mut hit) in scored {
-            match brain.partition.resolve(&hit.entity_id)? {
-                Some(s) if !s.tombstoned && s.current_version_id == hit.version_id => {}
-                _ => continue,
-            }
+            hit.colbert = matrices.remove(&(hit.version_id.clone(), hit.chunk_index));
             out.push(Found {
                 pointer: Pointer::chunk(
                     brain.brain.clone(),

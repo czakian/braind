@@ -435,20 +435,14 @@ impl ColbertInner {
     }
 
     fn encode_chunk(&self, texts: &[String], is_query: bool) -> Result<Vec<TokenMatrix>> {
-        let (ids, mask, ttype) = tokenize_batch(&self.tokenizer, texts, &self.device)
-            .map_err(|e| EmbedError::Backend(format!("colbert tokenize: {e}")))?;
-
-        // Insert marker token at position 1 (after [CLS]).
         let marker_id = if is_query {
             self.query_marker_id
         } else {
             self.doc_marker_id
         };
-        let (ids, mask, _ttype) = self.insert_marker(ids, mask, ttype, marker_id)?;
+        let (ids, mask, ttype_zeros, mask_rows) = self.tokenize_with_marker(texts, marker_id)?;
 
         // BERT forward: [batch, seq+1, 384]
-        let ttype_zeros = Tensor::zeros_like(&ids)
-            .map_err(|e| EmbedError::Backend(format!("ttype zeros: {e}")))?;
         let hidden = self
             .model
             .forward(&ids, &ttype_zeros, Some(&mask))
@@ -462,15 +456,11 @@ impl ColbertInner {
             .dim(1)
             .map_err(|e| EmbedError::Backend(format!("dim: {e}")))?;
 
-        let proj_rows: Vec<Vec<f32>> = projected
+        let mut proj_rows: Vec<Vec<f32>> = projected
             .to_dtype(DType::F32)
             .and_then(|t| t.reshape((batch * seq_len, COLBERT_DIM)))
             .and_then(|t| t.to_vec2())
             .map_err(|e| EmbedError::Backend(format!("colbert proj: {e}")))?;
-
-        let mask_rows: Vec<Vec<u32>> = mask
-            .to_vec2()
-            .map_err(|e| EmbedError::Backend(format!("mask: {e}")))?;
 
         let mut out = Vec::with_capacity(batch);
         for (i, mask_row) in mask_rows.iter().enumerate() {
@@ -483,9 +473,9 @@ impl ColbertInner {
                 if m == 0 {
                     continue; // padding token
                 }
-                let mut row = proj_rows[row_base + j].clone();
-                l2_normalize(&mut row);
-                token_data.extend(row);
+                let row = &mut proj_rows[row_base + j];
+                l2_normalize(row);
+                token_data.extend_from_slice(row);
             }
             out.push(TokenMatrix {
                 dim: COLBERT_DIM,
@@ -495,62 +485,54 @@ impl ColbertInner {
         Ok(out)
     }
 
-    /// Insert `marker_id` at position 1 (after [CLS]), ColBERT convention (§5.3).
-    /// The tokenizer truncates at 511, so seq+1 never exceeds BERT's 512 limit.
-    fn insert_marker(
+    /// Tokenize on CPU and insert `marker_id` at position 1 (after `[CLS]`,
+    /// ColBERT convention §5.3) before uploading once to `self.device`.
+    /// The tokenizer truncates at 511, so `seq + 1` never exceeds BERT's 512 limit.
+    fn tokenize_with_marker(
         &self,
-        ids: Tensor,
-        mask: Tensor,
-        _ttype: Tensor,
+        texts: &[String],
         marker_id: u32,
-    ) -> Result<(Tensor, Tensor, Tensor)> {
-        let (batch, seq) = ids
-            .dims2()
-            .map_err(|e| EmbedError::Backend(format!("dims2: {e}")))?;
-
+    ) -> Result<(Tensor, Tensor, Tensor, Vec<Vec<u32>>)> {
+        let encodings = self
+            .tokenizer
+            .encode_batch(texts.to_vec(), true)
+            .map_err(|e| EmbedError::Backend(format!("colbert tokenize: {e}")))?;
+        let batch = encodings.len();
+        let Some(first) = encodings.first() else {
+            return Err(EmbedError::Backend("colbert tokenize: empty batch".into()));
+        };
+        let seq = first.get_ids().len();
+        if seq == 0 {
+            return Err(EmbedError::Backend(
+                "colbert tokenize: empty sequence without [CLS]".into(),
+            ));
+        }
         let new_seq = seq + 1;
-
-        let ids_flat: Vec<u32> = ids
-            .to_vec2()
-            .map_err(|e| EmbedError::Backend(format!("ids to_vec2: {e}")))?
-            .into_iter()
-            .flatten()
-            .collect();
-        let mask_flat: Vec<u32> = mask
-            .to_vec2()
-            .map_err(|e| EmbedError::Backend(format!("mask to_vec2: {e}")))?
-            .into_iter()
-            .flatten()
-            .collect();
-
         let mut new_ids = vec![0u32; batch * new_seq];
         let mut new_mask = vec![0u32; batch * new_seq];
+        let mut mask_rows = Vec::with_capacity(batch);
 
-        for i in 0..batch {
-            let src = i * seq;
+        for (i, enc) in encodings.iter().enumerate() {
+            let enc_ids = enc.get_ids();
+            let enc_mask = enc.get_attention_mask();
             let dst = i * new_seq;
-            // [CLS]
-            new_ids[dst] = ids_flat[src];
-            new_mask[dst] = mask_flat[src];
-            // marker
+            new_ids[dst] = enc_ids[0];
+            new_mask[dst] = enc_mask[0];
             new_ids[dst + 1] = marker_id;
             new_mask[dst + 1] = 1;
-            // all original tokens after [CLS] — nothing is dropped; the
-            // tokenizer's 511 cap already reserved the marker's slot
-            let copy_len = seq - 1;
-            for j in 0..copy_len {
-                new_ids[dst + 2 + j] = ids_flat[src + 1 + j];
-                new_mask[dst + 2 + j] = mask_flat[src + 1 + j];
-            }
+            let copy_len = enc_ids.len().saturating_sub(1).min(seq - 1);
+            new_ids[dst + 2..dst + 2 + copy_len].copy_from_slice(&enc_ids[1..1 + copy_len]);
+            new_mask[dst + 2..dst + 2 + copy_len].copy_from_slice(&enc_mask[1..1 + copy_len]);
+            mask_rows.push(new_mask[dst..dst + new_seq].to_vec());
         }
 
         let ids = Tensor::from_vec(new_ids, (batch, new_seq), &self.device)
             .map_err(|e| EmbedError::Backend(format!("marker ids: {e}")))?;
         let mask = Tensor::from_vec(new_mask, (batch, new_seq), &self.device)
             .map_err(|e| EmbedError::Backend(format!("marker mask: {e}")))?;
-        let ttype = Tensor::zeros((batch, new_seq), DType::U32, &self.device)
-            .map_err(|e| EmbedError::Backend(format!("marker ttype: {e}")))?;
-        Ok((ids, mask, ttype))
+        let ttype_zeros = Tensor::zeros((batch, new_seq), DType::U32, &self.device)
+            .map_err(|e| EmbedError::Backend(format!("ttype zeros: {e}")))?;
+        Ok((ids, mask, ttype_zeros, mask_rows))
     }
 
     /// Linear projection: [B, S, 384] → [B, S, 96].

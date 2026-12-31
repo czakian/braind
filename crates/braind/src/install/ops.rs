@@ -513,21 +513,39 @@ impl OpsClient {
         if let Some(st) = status {
             filters.push(json!({ "field": "status", "op": "eq", "value": st }));
         }
-        let resp = self
-            .state(
-                json!({ "op": "list", "collection": COLLECTION, "where": filters, "limit": 500 }),
-            )
-            .await?;
-        let mut rows: Vec<OpRow> = resp["documents"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|d| {
-                d["key"]
-                    .as_str()
-                    .map(|k| OpRow::from_doc(k.into(), &d["body"]))
-            })
-            .collect::<Result<_, _>>()?;
+        let mut rows: Vec<OpRow> = Vec::new();
+        let mut after_key: Option<String> = None;
+        loop {
+            let mut page_filters = filters.clone();
+            if let Some(ref cursor) = after_key {
+                page_filters.push(json!({ "field": "id", "op": "gt", "value": cursor }));
+            }
+            let resp = self
+                .state(
+                    json!({ "op": "list", "collection": COLLECTION, "where": page_filters, "limit": 500 }),
+                )
+                .await?;
+            let page: Vec<OpRow> = resp["documents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|d| {
+                    d["key"]
+                        .as_str()
+                        .map(|k| OpRow::from_doc(k.into(), &d["body"]))
+                })
+                .collect::<Result<_, _>>()?;
+            let truncated = resp["truncated"].as_bool().unwrap_or(false);
+            let last = page.last().map(|r| r.id.clone());
+            rows.extend(page);
+            if !truncated {
+                break;
+            }
+            match last {
+                Some(k) if after_key.as_deref() != Some(k.as_str()) => after_key = Some(k),
+                _ => break,
+            }
+        }
         rows.sort_by(|a, b| b.id.cmp(&a.id));
         Ok(rows)
     }
@@ -973,7 +991,7 @@ async fn execute_parts(
     let managed = row.managed_sets();
     let orig_for_revert = if row.op == "revert" && pre.revert_hooks.is_none() {
         match (client, row.reverts.as_deref()) {
-            (Some(c), Some(rid)) => Some(c.get(rid).await?),
+            (Some(c), Some(rid)) => Some(c.get_for_target(rid, &row.target).await?),
             _ => None,
         }
     } else {

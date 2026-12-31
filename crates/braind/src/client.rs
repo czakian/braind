@@ -648,11 +648,11 @@ impl McpClient {
             .rpc("tools/call", json!({ "name": tool, "arguments": args }))
             .await?;
         let text = result["content"][0]["text"].as_str().unwrap_or("{}");
-        let body: Value = serde_json::from_str(text).unwrap_or(Value::Null);
         if result["isError"].as_bool().unwrap_or(false) {
+            let body: Value = serde_json::from_str(text).unwrap_or(Value::Null);
             return Err(body["error"].as_str().unwrap_or(text).to_string());
         }
-        Ok(body)
+        serde_json::from_str(text).map_err(|e| format!("malformed JSON in {tool} reply: {e}"))
     }
 }
 

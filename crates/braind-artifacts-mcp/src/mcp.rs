@@ -50,6 +50,25 @@ pub fn call(store: &Store, name: &str, args: &Value) -> Result<Value> {
         };
         ensure!(valid, "unexpected argument or type: {field}");
     }
+    if name == "artifacts_read" {
+        let key = Key::parse(args["id"].as_str().context("id required")?)?;
+        let shared = store.lock_shared()?;
+        if let Some(live) = store.live_readonly(&key, clock()?)? {
+            if !live {
+                return store.read(&key, clock()?, false);
+            }
+            let mut data = store.read(
+                &key,
+                clock()?,
+                args["include_text"].as_bool().unwrap_or(false),
+            )?;
+            if data.get("deleted").is_none() {
+                store.attach_comments(&key, &mut data, args["comments_from"].as_u64())?;
+            }
+            return Ok(data);
+        }
+        drop(shared);
+    }
     let _lock = store.lock()?;
     let key = if name == "artifacts_create" {
         let filename = args["name"].as_str().context("name required")?;

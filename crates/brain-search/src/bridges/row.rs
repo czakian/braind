@@ -316,8 +316,14 @@ impl Bridge for RowBridge {
         // The projection FOUND it; the LIVE row answers (§6). A deleted
         // row just drops out of the page; a pointer that no longer
         // parses as a row of this brain does too.
-        let Some(live) = live_row(store, &found.pointer).ok().flatten() else {
-            return Ok(None);
+        let live = match live_row(store, &found.pointer) {
+            Ok(Some(live)) => live,
+            Ok(None)
+            | Err(crate::SearchError::NotFound(_))
+            | Err(crate::SearchError::Invalid(_)) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
         };
         let (answered_by, projection_stale) = match how {
             RowFound::Projected(hit) => (

@@ -12,7 +12,7 @@ use crate::error::{Result, StoreError};
 /// Bumped whenever the DDL changes. Pre-launch there is no migration:
 /// an owned partition behind this version is refused (SchemaBehind) and
 /// recreated, never silently reinterpreted.
-pub const STATE_SCHEMA_VERSION: i32 = 10;
+pub const STATE_SCHEMA_VERSION: i32 = 11;
 pub const CATALOG_SCHEMA_VERSION: i32 = 2;
 
 /// SQLite `application_id` magics: ownership markers checked read-only
@@ -71,6 +71,10 @@ const STATE_MIGRATIONS: &[Option<&str>] = &[
     // backlog can tell a qualified completion from an ordinary
     // in-flight or never-published intent.
     Some(QUALIFIED_INTENTS_DDL),
+    // v10 → v11: index admission windows, archive sweep timestamps,
+    // and per-agent ack lookups so rate checks, retention sweeps,
+    // and checkpoint seeding never full-scan live or archived logs.
+    Some(BUS_QUERY_INDEX_DDL),
 ];
 const CATALOG_MIGRATIONS: &[Option<&str>] = &[None];
 
@@ -331,6 +335,20 @@ const QUALIFIED_INTENTS_DDL: &str = r#"
 ALTER TABLE main.pending_writes ADD COLUMN bus_qualified INTEGER NOT NULL DEFAULT 0;
 "#;
 
+/// Admission-window, retention-sweep, and per-agent ack indexes (state schema v11):
+/// keeps `Bus::append*` rate-window counts, `archive_sweep`, and `seed_sent_presented`
+/// indexed as live and archived event logs grow.
+const BUS_QUERY_INDEX_DDL: &str = r#"
+CREATE INDEX IF NOT EXISTS main.idx_bus_events_admitted
+  ON bus_events(COALESCE(admitted_at, created_at));
+CREATE INDEX IF NOT EXISTS main.idx_bus_archive_admitted
+  ON bus_events_archive(COALESCE(admitted_at, created_at));
+CREATE INDEX IF NOT EXISTS main.idx_bus_events_created
+  ON bus_events(created_at);
+CREATE INDEX IF NOT EXISTS main.idx_bus_acks_agent_state
+  ON bus_acks(agent_id, state, event_id);
+"#;
+
 /// Per-brain state.sqlite: the exact plane plus derived indexes.
 /// (`BUS_DDL` is appended at init — see `STATE_SPEC` — so the fresh
 /// schema and the v3→v4 migration execute the very same text.)
@@ -493,10 +511,22 @@ CREATE TABLE meta (
 /// writer; NORMAL synchronous is durable-enough under WAL (a crash loses at
 /// most the tail the app hasn't synced, never consistency).
 fn apply_pragmas(conn: &Connection) -> Result<()> {
-    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "busy_timeout", 5_000)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Ok(()) => break,
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.pragma_update(None, "busy_timeout", 5_000)?;
     Ok(())
 }
 
@@ -557,6 +587,7 @@ const STATE_SPEC: DbSpec = DbSpec {
         PENDING_EMISSIONS_DDL,
         ADMISSIONS_DDL,
         QUALIFIED_INTENTS_DDL,
+        BUS_QUERY_INDEX_DDL,
     ],
     migrations: STATE_MIGRATIONS,
     supported: STATE_SCHEMA_VERSION,

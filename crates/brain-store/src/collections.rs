@@ -239,7 +239,21 @@ fn bind_filter(col: &str, f: &Filter) -> Result<(String, Box<dyn rusqlite::ToSql
         // f64 would lose precision > 2^53).
         Value::Number(n) => match n.as_i64() {
             Some(i) => Box::new(i),
-            None => Box::new(n.as_f64().unwrap_or(0.0)),
+            None if n.is_u64() => {
+                return Err(invalid_doc(format!(
+                    "filter integer {n} for {:?} exceeds SQLite i64::MAX",
+                    f.field
+                )))
+            }
+            None => match n.as_f64() {
+                Some(fl) if fl.is_finite() => Box::new(fl),
+                _ => {
+                    return Err(invalid_doc(format!(
+                        "unrepresentable filter number {n} for {:?}",
+                        f.field
+                    )))
+                }
+            },
         },
         Value::Bool(b) => Box::new(*b as i64),
         other => {
@@ -384,10 +398,13 @@ impl Partition {
 
 fn row_to_doc(r: &rusqlite::Row<'_>) -> rusqlite::Result<Document> {
     let body: String = r.get(2)?;
+    let parsed: Value = serde_json::from_str(&body).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
+    })?;
     Ok(Document {
         collection: r.get(0)?,
         key: r.get(1)?,
-        body: serde_json::from_str(&body).unwrap_or(Value::Null),
+        body: parsed,
         created_at: r.get(3)?,
         updated_at: r.get(4)?,
     })
@@ -633,8 +650,7 @@ impl Collections<'_> {
             ))?;
             let docs: Vec<Document> = stmt
                 .query_map(params![info.name], row_to_doc)?
-                .filter_map(|r| r.ok())
-                .collect();
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             for d in docs {
                 if let Some(text) = info.schema.projection_text(&d.body) {
                     out.push((format!("{}:{}", d.collection, d.key), text));
@@ -1034,5 +1050,32 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, StoreError::UnknownVocab { .. }), "{err}");
+    }
+
+    #[test]
+    fn projection_texts_propagates_corrupt_document_json() {
+        let (_d, p) = partition();
+        let unindexed: CollectionSchema = serde_json::from_value(json!({
+            "fields": [{ "name": "title", "kind": "string", "required": true, "project": true }]
+        }))
+        .unwrap();
+        p.collections().declare("facts", &unindexed, "").unwrap();
+        p.collections()
+            .put("facts", "good", json!({ "title": "healthy row" }))
+            .unwrap();
+        p.collections()
+            .put("facts", "bad", json!({ "title": "to corrupt" }))
+            .unwrap();
+        p.conn()
+            .execute(
+                "UPDATE documents SET body = '{broken-json' WHERE collection = 'facts' AND key = 'bad'",
+                [],
+            )
+            .unwrap();
+        assert!(p.collections().get("facts", "bad").is_err());
+        assert!(
+            p.collections().projection_texts().is_err(),
+            "corrupt JSON must propagate rather than silently dropping projected rows"
+        );
     }
 }

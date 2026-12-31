@@ -894,8 +894,8 @@ mod grpc_t5j {
             (
                 "seeds/braind",
                 "skills/braind",
-                "how to use braind: the procedures behind the ten skills",
-                10usize,
+                "how to use braind: the procedures behind the eleven skills",
+                11usize,
             ),
             (
                 "seeds/review",

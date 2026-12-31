@@ -131,12 +131,31 @@ impl Store {
         }
         Ok(Self { root, config })
     }
-    // All file operations, including the clock sample used for admission, are
-    // serialized across stdio processes and the loopback web server.
+    // Mutations and lazy expiry take an exclusive lock; non-expired reads take
+    // a shared lock and upgrade only when an expired file needs retirement.
     pub fn lock(&self) -> Result<File> {
         let file = File::open(&self.root)?;
         file.lock()?;
         Ok(file)
+    }
+    pub fn lock_shared(&self) -> Result<File> {
+        let file = File::open(&self.root)?;
+        file.lock_shared()?;
+        Ok(file)
+    }
+    pub fn live_readonly(&self, key: &Key, now: u64) -> Result<Option<bool>> {
+        let p = self.path(key);
+        if !p.try_exists()? {
+            return Ok(Some(false));
+        }
+        ensure!(
+            p.parent().unwrap().symlink_metadata()?.is_dir() && p.symlink_metadata()?.is_file(),
+            "invalid artifact path"
+        );
+        if expired(key.created, now) {
+            return Ok(None);
+        }
+        Ok(Some(true))
     }
     pub(crate) fn path(&self, key: &Key) -> PathBuf {
         self.root.join("days").join(&key.day).join(&key.id)
@@ -201,13 +220,13 @@ impl Store {
         // Feedback belongs to this entire ID, including earlier revisions.
         // Remove it first so a partial failure still leaves a sweep target.
         let notes = self.comments_path(key);
-        if notes.try_exists()? {
+        if notes.symlink_metadata().is_ok() {
             fs::remove_file(&notes)?;
         }
         fs::remove_file(&p)?;
         File::open(parent)?.sync_all()?;
         ensure!(
-            !p.try_exists()? && !notes.try_exists()?,
+            p.symlink_metadata().is_err() && notes.symlink_metadata().is_err(),
             "file or feedback still present"
         );
         let receipt = json!({
@@ -278,6 +297,15 @@ impl Store {
                 // The exclusive lock rules out a concurrent publisher.
                 if name.starts_with(".publishing-") {
                     fs::remove_file(file.path())?;
+                    continue;
+                }
+                if let Some(id) = name.strip_prefix(".comments-") {
+                    let keep = Key::parse(id).is_ok_and(|k| {
+                        day == k.day.as_str() && !expired(k.created, now) && self.path(&k).is_file()
+                    });
+                    if !keep {
+                        fs::remove_file(file.path())?;
+                    }
                     continue;
                 }
                 let Ok(key) = Key::parse(name) else { continue };

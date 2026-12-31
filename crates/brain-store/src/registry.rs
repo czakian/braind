@@ -585,6 +585,13 @@ fn ensure_registry(conn: &mut Connection, path: &str) -> Result<()> {
         ensure_group_settled_column(conn)?;
         return apply_pragmas(conn);
     }
+    if found == 3 && app == REGISTRY_APP_ID {
+        tx.execute_batch(&format!(
+            "{GROUPS_DDL}\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
+        ))?;
+        tx.commit()?;
+        return apply_pragmas(conn);
+    }
     if found == 2 && app == REGISTRY_APP_ID {
         tx.execute_batch(&format!(
             "{ROLES_DDL}{GROUPS_DDL}\nPRAGMA user_version = {REGISTRY_SCHEMA_VERSION};"
@@ -837,12 +844,22 @@ fn row_to_role(r: &rusqlite::Row<'_>) -> rusqlite::Result<RoleBinding> {
     let bad = |e: StoreError| {
         rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
     };
+    let raw_gen: i64 = r.get(4)?;
+    let claim_generation = u64::try_from(raw_gen).map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            4,
+            rusqlite::types::Type::Integer,
+            Box::new(StoreError::InvalidDocument(format!(
+                "negative role claim_generation {raw_gen}"
+            ))),
+        )
+    })?;
     Ok(RoleBinding {
         role: r.get(0)?,
         agent_id: r.get(1)?,
         session_id: r.get(2)?,
         harness: r.get(3)?,
-        claim_generation: r.get::<_, i64>(4)? as u64,
+        claim_generation,
         lease_until: parse_ts(&r.get::<_, String>(5)?).map_err(bad)?,
         claimed_at: parse_ts(&r.get::<_, String>(6)?).map_err(bad)?,
     })
@@ -896,8 +913,15 @@ fn claim_role_on(
             )?;
         }
         Some(b) if !b.is_live(now) || force => {
+            let next_gen = b
+                .claim_generation
+                .checked_add(1)
+                .and_then(|g| i64::try_from(g).ok())
+                .ok_or_else(|| {
+                    StoreError::InvalidDocument("role claim_generation overflow".into())
+                })?;
             conn.execute("UPDATE role_bindings SET agent_id=?1, session_id=?2, harness=?3, claim_generation=?4, lease_until=?5, claimed_at=?6 WHERE role=?7",
-                params![agent_id, session_id, harness, (b.claim_generation + 1) as i64, fmt_ts(lease_until), fmt_ts(now), role])?;
+                params![agent_id, session_id, harness, next_gen, fmt_ts(lease_until), fmt_ts(now), role])?;
         }
         Some(b) => {
             return Err(StoreError::RoleHeld {
@@ -1069,7 +1093,13 @@ fn restored(conn: &Connection, session_id: &str) -> Result<Option<RestoredSessio
         )
         .optional()?;
     let (role, role_generation) = match witness {
-        Some((r, g)) => (r, g.map(|v| v as u64)),
+        Some((r, Some(v))) => (
+            r,
+            Some(u64::try_from(v).map_err(|_| {
+                StoreError::InvalidDocument(format!("negative session role_generation {v}"))
+            })?),
+        ),
+        Some((r, None)) => (r, None),
         None => (None, None),
     };
     Ok(Some(RestoredSession {
@@ -1251,9 +1281,12 @@ impl Registry {
         // Persist the fencing witness in the same transaction.
         match &registration.role_binding {
             Some(b) => {
+                let gen_i64 = i64::try_from(b.claim_generation).map_err(|_| {
+                    StoreError::InvalidDocument("role claim_generation overflow".into())
+                })?;
                 tx.execute(
                     "UPDATE session_state SET role=?1, role_generation=?2 WHERE session_id=?3",
-                    params![b.role, b.claim_generation as i64, state.session_id],
+                    params![b.role, gen_i64, state.session_id],
                 )?;
             }
             None => {
@@ -1389,10 +1422,13 @@ impl Registry {
             if agent.ended_at.is_some() {
                 return Err(StoreError::SessionEnded(state.session_id.clone()));
             }
-            if agent_id == Some(agent.agent_id.as_str()) {
-                if let Some((r, gen)) = role {
-                    check_role_on(&tx, r, &agent.agent_id, gen, state.updated_at)?;
+            if let Some((r, gen)) = role {
+                check_role_on(&tx, r, &agent.agent_id, gen, state.updated_at)?;
+                if let Some(aid) = agent_id.filter(|aid| *aid != agent.agent_id) {
+                    check_role_on(&tx, r, aid, gen, state.updated_at)?;
                 }
+            }
+            if agent_id == Some(agent.agent_id.as_str()) {
                 tx.execute(
                     "UPDATE agents SET last_heartbeat_at = MAX(last_heartbeat_at, ?1) \
                      WHERE agent_id = ?2 AND ended_at IS NULL",
@@ -1420,15 +1456,16 @@ impl Registry {
             }
         } else if let Some((r, gen)) = role {
             // No agents row (legacy/test sessions): still fence on the binding itself.
-            if let Some(aid) = agent_id {
-                check_role_on(&tx, r, aid, gen, state.updated_at)?;
-            }
+            check_role_on(&tx, r, agent_id.unwrap_or(""), gen, state.updated_at)?;
         }
         upsert_state_on(&tx, state)?;
         if let (Some((r, gen)), Some(_)) = (role, agent_id) {
+            let gen_i64 = i64::try_from(gen).map_err(|_| {
+                StoreError::InvalidDocument("role claim_generation overflow".into())
+            })?;
             tx.execute(
                 "UPDATE session_state SET role=?1, role_generation=?2 WHERE session_id=?3",
-                params![r, gen as i64, state.session_id],
+                params![r, gen_i64, state.session_id],
             )?;
             upsert_role_state_on(
                 &tx,
@@ -1804,7 +1841,11 @@ impl Registry {
                 name: name.into(),
                 scope_json: s,
                 checkpoint_blob: b,
-                next_generation: g.max(0) as u64,
+                next_generation: u64::try_from(g).map_err(|_| {
+                    StoreError::InvalidDocument(format!(
+                        "negative group next_generation {g} for {name:?}"
+                    ))
+                })?,
                 last_settled_json: ls,
                 updated_at: parse_ts(&at)?,
             })),
@@ -1828,10 +1869,14 @@ impl Registry {
         let mut out = Vec::new();
         for (n, s, b, g, ls, at) in rows {
             out.push(GroupCheckpointRow {
+                next_generation: u64::try_from(g).map_err(|_| {
+                    StoreError::InvalidDocument(format!(
+                        "negative group next_generation {g} for {n:?}"
+                    ))
+                })?,
                 name: n,
                 scope_json: s,
                 checkpoint_blob: b,
-                next_generation: g.max(0) as u64,
                 last_settled_json: ls,
                 updated_at: parse_ts(&at)?,
             });
@@ -1850,6 +1895,11 @@ impl Registry {
         last_settled_json: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<bool> {
+        let next_gen_i64 = i64::try_from(next_generation).map_err(|_| {
+            StoreError::InvalidDocument(format!(
+                "group next_generation overflow for {name:?}: {next_generation}"
+            ))
+        })?;
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let cur: Option<Option<Vec<u8>>> = tx
@@ -1870,7 +1920,7 @@ impl Registry {
         // Scope is immutable once created (A2): the DO UPDATE keeps
         // the stored scope_json, advancing only checkpoint/generation/
         // last_settled in this same transaction.
-        tx.execute("INSERT INTO group_state (name,scope_json,checkpoint_blob,next_generation,last_settled_json,updated_at) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(name) DO UPDATE SET checkpoint_blob=excluded.checkpoint_blob, next_generation=excluded.next_generation, last_settled_json=excluded.last_settled_json, updated_at=excluded.updated_at", params![name,scope_json,new_blob,next_generation as i64,last_settled_json,fmt_ts(now)])?;
+        tx.execute("INSERT INTO group_state (name,scope_json,checkpoint_blob,next_generation,last_settled_json,updated_at) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(name) DO UPDATE SET checkpoint_blob=excluded.checkpoint_blob, next_generation=excluded.next_generation, last_settled_json=excluded.last_settled_json, updated_at=excluded.updated_at", params![name,scope_json,new_blob,next_gen_i64,last_settled_json,fmt_ts(now)])?;
         tx.commit()?;
         Ok(true)
     }
@@ -3704,5 +3754,56 @@ CREATE INDEX idx_presence_agent ON presence_events(agent_id, id);
             .unwrap();
         assert_eq!(reg.role_bindings().unwrap().len(), 1);
         assert!(reg.role_for_agent(&a).unwrap().is_some());
+    }
+
+    #[test]
+    fn commit_session_fenced_enforces_role_owner_on_mismatched_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = open_at(home.path());
+        let a1 = reg.register(&labels("s1"), t(0)).unwrap();
+        let a2 = reg.register(&labels("s2"), t(0)).unwrap();
+        let binding = reg
+            .claim_role(
+                "r1",
+                &a2,
+                "s2",
+                None,
+                t(0),
+                Duration::from_secs(3600),
+                false,
+            )
+            .unwrap();
+
+        let mut st = blank_state("s1", t(1));
+        st.subscriptions = vec!["plan/".into()];
+        // Neither a1 nor a2 passed against s1 may commit role state owned by a2.
+        let err1 = reg
+            .commit_session_fenced(
+                &st,
+                Some(&a1),
+                Some(("r1", binding.claim_generation)),
+                Duration::from_secs(3600),
+            )
+            .unwrap_err();
+        assert!(matches!(err1, StoreError::RoleFenced { .. }), "{err1}");
+        let err2 = reg
+            .commit_session_fenced(
+                &st,
+                Some(&a2),
+                Some(("r1", binding.claim_generation)),
+                Duration::from_secs(3600),
+            )
+            .unwrap_err();
+        assert!(matches!(err2, StoreError::RoleFenced { .. }), "{err2}");
+        let err3 = reg
+            .commit_session_fenced(
+                &st,
+                None,
+                Some(("r1", binding.claim_generation)),
+                Duration::from_secs(3600),
+            )
+            .unwrap_err();
+        assert!(matches!(err3, StoreError::RoleFenced { .. }), "{err3}");
+        assert!(reg.role_state("r1").unwrap().is_none());
     }
 }

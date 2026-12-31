@@ -110,6 +110,9 @@ impl Reranker for NaiveMaxSim {
         candidates
             .iter()
             .map(|doc| {
+                if doc.tokens() > 0 && query.tokens() > 0 && doc.dim != query.dim {
+                    return f32::NAN;
+                }
                 (0..query.tokens())
                     .map(|qi| {
                         let q = query.row(qi);
@@ -191,6 +194,9 @@ impl Reranker for BlockedMaxSim {
         candidates
             .iter()
             .map(|doc| {
+                if doc.tokens() > 0 && query.tokens() > 0 && doc.dim != query.dim {
+                    return f32::NAN;
+                }
                 let dots = BlockedDots {
                     query,
                     document: doc,

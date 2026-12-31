@@ -1473,7 +1473,11 @@ impl ShimClient {
                 eprintln!("braind shim: {cause}");
                 Err(cause)
             }
-            Ok(reply) => Ok(serde_json::from_slice::<Value>(&reply.bytes).unwrap_or(Value::Null)),
+            Ok(reply) => serde_json::from_slice::<Value>(&reply.bytes).map_err(|e| {
+                let cause = format!("malformed registration reply JSON: {e}");
+                eprintln!("braind shim: {cause}");
+                cause
+            }),
             Err(e) => {
                 eprintln!("braind shim: agent registration failed: {e}");
                 Err(e)

@@ -38,26 +38,33 @@ head_sha=$(git rev-parse HEAD 2>/dev/null)
 [[ -n "$head_sha" ]] || exit 0
 state_dir="$HOME/.claude/state"
 mkdir -p "$state_dir" 2>/dev/null || exit 0
-repo_key=$(git rev-parse --show-toplevel 2>/dev/null | cksum | awk '{print $1}')
+repo_key=$(git rev-parse --show-toplevel 2>/dev/null | sha256sum 2>/dev/null | awk '{print substr($1,1,16)}')
+[[ -n "$repo_key" ]] || repo_key=$(git rev-parse --show-toplevel 2>/dev/null | cksum | awk '{print $1}')
 state_file="$state_dir/codex-review-last-sha.${repo_key:-norepo}"
+lock_file="$state_file.inflight"
 [[ "$(cat "$state_file" 2>/dev/null)" == "$head_sha" ]] && exit 0
+[[ "$(cat "$lock_file" 2>/dev/null)" == "$head_sha" ]] && exit 0
 
 # Resolve the newest installed codex-companion.mjs so a plugin version bump (the path
 # contains the version, e.g. .../codex/1.0.4/...) does not silently break the hook.
 companion=$(ls -1 "$HOME"/.claude/plugins/cache/openai-codex/codex/*/scripts/codex-companion.mjs 2>/dev/null | sort -V | tail -1)
 [[ -n "$companion" ]] || exit 0
 
-# Mark the sha BEFORE the (minutes-long) review so a second `git commit` attempt on
-# the same HEAD while this async hook is still running cannot start a duplicate.
-printf '%s\n' "$head_sha" > "$state_file" 2>/dev/null || exit 0
+# Guard concurrent runs on the same HEAD with an inflight marker that clears on
+# exit; only persist `$state_file` once Codex actually completes so a transient
+# failure does not permanently suppress review of the commit.
+printf '%s\n' "$head_sha" > "$lock_file" 2>/dev/null || exit 0
+trap 'rm -f "$lock_file" 2>/dev/null' EXIT
 
 # Review exactly the new commit's changes: HEAD~1 -> HEAD. Blocks within this background
 # hook until Codex returns (the timeout is enforced by the hook config in settings.json).
 review=$(node "$companion" review --base HEAD~1 --cwd "$cwd" 2>&1)
 status=$?
 
-# On failure or empty output, stay silent rather than waking the session with noise.
+# On failure or empty output, leave `$state_file` unset and stay silent rather than
+# waking the session with noise.
 [[ $status -eq 0 && -n "$review" ]] || exit 0
+printf '%s\n' "$head_sha" > "$state_file" 2>/dev/null || true
 
 sha=$(git rev-parse --short HEAD 2>/dev/null)
 subject=$(git log -1 --format=%s HEAD 2>/dev/null)

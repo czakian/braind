@@ -450,7 +450,11 @@ impl Record {
             evidence,
             links: Vec::new(),
             tier: Tier::default(),
-            confidence: confidence.clamp(0.0, 1.0),
+            confidence: if confidence.is_finite() {
+                confidence.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
             utility: 0.0,
             needs_evidence,
             created_at: now,

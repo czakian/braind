@@ -8,8 +8,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::budget::{BudgetGuard, BudgetLimits};
-use crate::error::{DecideError, Result};
 use crate::compare::{decide_many, validate_profile_list, MultiDecisionResponse};
+use crate::error::{DecideError, Result};
 use crate::providers::fixture::FixtureProvider;
 use crate::providers::gemini::{
     resolve_gemini_sources, GeminiDecisionsConfig, GeminiDecisionsProvider,
@@ -98,10 +98,14 @@ fn is_loopback_endpoint(url: &str) -> bool {
         .strip_prefix("http://")
         .or_else(|| url.strip_prefix("https://"))
         .unwrap_or(url);
-    let authority = rest.split('/').next().unwrap_or("");
-    authority.starts_with("127.0.0.1")
-        || authority.starts_with("localhost")
-        || authority.starts_with("[::1]")
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
 fn quota_scope_key(
@@ -143,12 +147,8 @@ impl DecisionRegistry {
                 &default_profile.api_key_env,
                 default_home,
             );
-            let scope = quota_scope_key(
-                default_profile.kind,
-                &endpoint,
-                &api_key_file,
-                &api_key_env,
-            );
+            let scope =
+                quota_scope_key(default_profile.kind, &endpoint, &api_key_file, &api_key_env);
             // If an explicit profile already registered this default Gemini quota scope
             // (e.g. `default = "careful"` with restrictive limits), inherit its limits for
             // the implicit fallback `"gemini"` profile instead of falsely conflicting.
@@ -156,8 +156,12 @@ impl DecisionRegistry {
             if let Some(existing) = shared_guards.get(&scope) {
                 effective_profile.budget = existing.limits();
             }
-            let provider =
-                build_provider("gemini", &effective_profile, default_home, &mut shared_guards)?;
+            let provider = build_provider(
+                "gemini",
+                &effective_profile,
+                default_home,
+                &mut shared_guards,
+            )?;
             providers.insert("gemini".into(), provider);
         }
 
@@ -173,12 +177,8 @@ impl DecisionRegistry {
                 &default_profile.api_key_env,
                 default_home,
             );
-            let scope = quota_scope_key(
-                default_profile.kind,
-                &endpoint,
-                &api_key_file,
-                &api_key_env,
-            );
+            let scope =
+                quota_scope_key(default_profile.kind, &endpoint, &api_key_file, &api_key_env);
             if let Some(existing) = shared_guards.get(&scope) {
                 default_profile.budget = existing.limits();
             }
@@ -327,16 +327,16 @@ fn build_provider(
                 .unwrap_or_else(|| "http://127.0.0.1:8000/v1".into());
             // Never auto-send OPENAI_API_KEY to loopback or custom unauthenticated endpoints;
             // only use explicit caller-specified credentials.
-            let (api_key_file, api_key_env) =
-                if p.api_key_file.is_some() || p.api_key_env.is_some() {
-                    (p.api_key_file.clone(), p.api_key_env.clone())
-                } else if base_url.starts_with("https://api.openai.com/")
-                    && !is_loopback_endpoint(&base_url)
-                {
-                    (None, Some("OPENAI_API_KEY".into()))
-                } else {
-                    (None, None)
-                };
+            let (api_key_file, api_key_env) = if p.api_key_file.is_some() || p.api_key_env.is_some()
+            {
+                (p.api_key_file.clone(), p.api_key_env.clone())
+            } else if base_url.starts_with("https://api.openai.com/")
+                && !is_loopback_endpoint(&base_url)
+            {
+                (None, Some("OPENAI_API_KEY".into()))
+            } else {
+                (None, None)
+            };
             let scope = quota_scope_key(p.kind, &base_url, &api_key_file, &api_key_env);
             let guard = shared_guard_for_scope(shared_guards, scope, name, p.budget)?;
             let cfg = OpenAiCompatConfig {

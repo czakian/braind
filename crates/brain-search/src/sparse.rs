@@ -66,6 +66,23 @@ pub fn bm25_scores(query: &str, docs: &[String]) -> Vec<Option<f32>> {
     let n = docs.len() as f32;
     let avgdl = doc_tokens.iter().map(|d| d.len() as f32).sum::<f32>() / n.max(1.0);
     let avgdl = if avgdl > 0.0 { avgdl } else { 1.0 };
+
+    // Precompute document frequency once per unique query term in O(D * avgdl)
+    // instead of rescanning the corpus per (doc, query_term).
+    let q_unique: std::collections::HashSet<&str> = q.iter().map(String::as_str).collect();
+    let mut dfs: std::collections::HashMap<&str, f32> =
+        std::collections::HashMap::with_capacity(q_unique.len());
+    let mut seen_in_doc: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for doc in &doc_tokens {
+        seen_in_doc.clear();
+        for tok in doc {
+            let s = tok.as_str();
+            if q_unique.contains(s) && seen_in_doc.insert(s) {
+                *dfs.entry(s).or_insert(0.0) += 1.0;
+            }
+        }
+    }
+
     doc_tokens
         .iter()
         .map(|doc| {
@@ -79,7 +96,7 @@ pub fn bm25_scores(query: &str, docs: &[String]) -> Vec<Option<f32>> {
                 if tf == 0.0 {
                     continue;
                 }
-                let df = doc_tokens.iter().filter(|d| d.contains(term)).count() as f32;
+                let df = dfs.get(term.as_str()).copied().unwrap_or(0.0);
                 let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
                 score += idf * (tf * (BM25_K1 + 1.0))
                     / (tf + BM25_K1 * (1.0 - BM25_B + BM25_B * dl / avgdl));
@@ -177,5 +194,19 @@ mod tests {
         assert!(z[0] > z[1] && z[1] > z[2], "{z:?}");
         // No hits at all: neutral everywhere.
         assert_eq!(zscore_pool(&[None, None]), vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn bm25_scores_multi_term_documents_across_varying_lengths() {
+        let docs = vec![
+            "alpha beta gamma".to_string(),
+            "alpha only filler words here and more filler words".to_string(),
+            "beta gamma".to_string(),
+            "unrelated document text".to_string(),
+        ];
+        let scores = bm25_scores("alpha beta gamma", &docs);
+        assert!(scores[0].unwrap() > scores[2].unwrap());
+        assert!(scores[2].unwrap() > scores[1].unwrap());
+        assert_eq!(scores[3], None);
     }
 }

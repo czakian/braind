@@ -478,9 +478,14 @@ fn tokenizer_error(samples: &[Sample], pair: &TokenizerPair) -> Value {
 /// ride inside the flat overhead today, so (d) overlaps it by design —
 /// it sizes what M3 can dedupe, it is not an additive fourth charge).
 fn decompose_pages(pages: &[Value]) -> Value {
+    use brain_core::chunk::TokenCounter;
     let (mut charged, mut excerpt, mut view_echo, mut leads, mut repeated) =
         (0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut excerpt_acc, mut view_echo_acc, mut leads_acc, mut repeated_acc) =
+        (0usize, 0usize, 0usize, 0usize);
     let (mut view_query_echo, mut view_result_echo, mut view_query_ref) = (0usize, 0usize, 0usize);
+    let (mut view_query_acc, mut view_result_acc, mut view_query_ref_acc) =
+        (0usize, 0usize, 0usize);
     let mut by_source: BTreeMap<String, usize> = BTreeMap::new();
     let mut envelopes = 0usize;
     for page in pages {
@@ -493,26 +498,40 @@ fn decompose_pages(pages: &[Value]) -> Value {
                 .entry(e["source"].as_str().unwrap_or("?").to_string())
                 .or_default() += 1;
             charged += e["cost"].as_u64().unwrap_or(0) as usize;
-            excerpt += est_tokens(e["excerpt"].as_str().unwrap_or(""));
+            let ex = e["excerpt"].as_str().unwrap_or("");
+            excerpt += est_tokens(ex);
+            excerpt_acc += TokenCounter::count_accounted(ex);
             if e["source"] == "view" {
                 if !e["query"].is_null() {
-                    let q = est_tokens(&serde_json::to_string(&e["query"]).unwrap_or_default());
+                    let qs = serde_json::to_string(&e["query"]).unwrap_or_default();
+                    let q = est_tokens(&qs);
+                    let qa = TokenCounter::count_accounted(&qs);
                     view_echo += q;
+                    view_echo_acc += qa;
                     view_query_echo += q;
+                    view_query_acc += qa;
                 }
                 if !e["result"].is_null() {
-                    let r = est_tokens(&serde_json::to_string(&e["result"]).unwrap_or_default());
+                    let rs = serde_json::to_string(&e["result"]).unwrap_or_default();
+                    let r = est_tokens(&rs);
+                    let ra = TokenCounter::count_accounted(&rs);
                     view_echo += r;
+                    view_echo_acc += ra;
                     view_result_echo += r;
+                    view_result_acc += ra;
                 }
                 if let Some(qr) = e["query_ref"].as_str() {
                     view_query_ref += est_tokens(qr);
+                    view_query_ref_acc += TokenCounter::count_accounted(qr);
                 }
             }
             if let Some(ls) = e["leads"].as_array() {
                 for l in ls {
-                    leads += est_tokens(l["target"].as_str().unwrap_or(""))
-                        + est_tokens(l["note"].as_str().unwrap_or(""))
+                    let tgt = l["target"].as_str().unwrap_or("");
+                    let note = l["note"].as_str().unwrap_or("");
+                    leads += est_tokens(tgt) + est_tokens(note) + 2;
+                    leads_acc += TokenCounter::count_accounted(tgt)
+                        + TokenCounter::count_accounted(note)
                         + 2;
                 }
             }
@@ -522,6 +541,7 @@ fn decompose_pages(pages: &[Value]) -> Value {
                 e["follow"]["ref"].as_str().unwrap_or(""),
             ] {
                 repeated += est_tokens(field);
+                repeated_acc += TokenCounter::count_accounted(field);
             }
         }
     }
@@ -538,13 +558,13 @@ fn decompose_pages(pages: &[Value]) -> Value {
         "by_source": by_source,
         "charged_cost_tokens_est": charged,
         "components": {
-            "excerpt": {"est_tokens": excerpt, "share_of_charged": share(excerpt)},
-            "view_query_result_echo": {"est_tokens": view_echo, "share_of_charged": share(view_echo)},
-            "view_query_echo": {"est_tokens": view_query_echo, "share_of_charged": share(view_query_echo)},
-            "view_result_echo": {"est_tokens": view_result_echo, "share_of_charged": share(view_result_echo)},
-            "view_query_ref": {"est_tokens": view_query_ref, "share_of_charged": share(view_query_ref)},
-            "leads": {"est_tokens": leads, "share_of_charged": share(leads)},
-            "repeated_ref_brain_follow_fields": {"est_tokens": repeated, "share_of_charged": share(repeated)},
+            "excerpt": {"est_tokens": excerpt, "accounted_tokens": excerpt_acc, "share_of_charged": share(excerpt_acc)},
+            "view_query_result_echo": {"est_tokens": view_echo, "accounted_tokens": view_echo_acc, "share_of_charged": share(view_echo_acc)},
+            "view_query_echo": {"est_tokens": view_query_echo, "accounted_tokens": view_query_acc, "share_of_charged": share(view_query_acc)},
+            "view_result_echo": {"est_tokens": view_result_echo, "accounted_tokens": view_result_acc, "share_of_charged": share(view_result_acc)},
+            "view_query_ref": {"est_tokens": view_query_ref, "accounted_tokens": view_query_ref_acc, "share_of_charged": share(view_query_ref_acc)},
+            "leads": {"est_tokens": leads, "accounted_tokens": leads_acc, "share_of_charged": share(leads_acc)},
+            "repeated_ref_brain_follow_fields": {"est_tokens": repeated, "accounted_tokens": repeated_acc, "share_of_charged": share(repeated_acc)},
         },
     })
 }
@@ -943,8 +963,12 @@ async fn perf_one(
         maxsim_blocked_ms.push(t.elapsed().as_secs_f64() * 1000.0);
     }
     let think_total: f64 = think_ms.iter().sum();
+    let active_maxsim_total: f64 = match brain_embed::MaxSimMode::from_env() {
+        brain_embed::MaxSimMode::Blocked => maxsim_blocked_ms.iter().sum(),
+        brain_embed::MaxSimMode::Naive => maxsim_ms.iter().sum(),
+    };
     let maxsim_share = if think_total > 0.0 {
-        maxsim_ms.iter().sum::<f64>() / think_total
+        active_maxsim_total / think_total
     } else {
         f64::NAN
     };
@@ -1146,7 +1170,14 @@ async fn scale_one(n: usize, seed: u64) -> Result<Value, BoxErr> {
             "latency": latency_stats(ms),
         }));
     }
+    struct AnnEnvGuard;
+    impl Drop for AnnEnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var("BRAIND_ANN");
+        }
+    }
     std::env::set_var("BRAIND_ANN", "on");
+    let ann_guard = AnnEnvGuard;
     // think end-to-end (ANN), then exact (env removed, index present).
     let brain = BrainName::parse("b")?;
     let stores = [brain_search::AttachedBrain {
@@ -1184,7 +1215,7 @@ async fn scale_one(n: usize, seed: u64) -> Result<Value, BoxErr> {
         .await?;
         think_ann_ms.push(t.elapsed().as_secs_f64() * 1000.0);
     }
-    std::env::remove_var("BRAIND_ANN");
+    drop(ann_guard);
     for q in queries.iter().take(3) {
         brain_search::think(
             &stores,

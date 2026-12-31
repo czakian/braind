@@ -928,14 +928,21 @@ fn sql_param(v: &serde_json::Value) -> Result<rusqlite::types::Value> {
     Ok(match v {
         serde_json::Value::Null => V::Null,
         serde_json::Value::Bool(b) => V::Integer(*b as i64),
-        serde_json::Value::Number(n) => match (n.as_i64(), n.as_f64()) {
-            (Some(i), _) => V::Integer(i),
-            (None, Some(f)) => V::Real(f),
-            _ => {
+        serde_json::Value::Number(n) => match n.as_i64() {
+            Some(i) => V::Integer(i),
+            None if n.is_u64() => {
                 return Err(StoreError::InvalidQuery(format!(
-                    "unrepresentable number {n}"
+                    "integer {n} exceeds SQLite i64::MAX"
                 )))
             }
+            None => match n.as_f64() {
+                Some(f) if f.is_finite() => V::Real(f),
+                _ => {
+                    return Err(StoreError::InvalidQuery(format!(
+                        "unrepresentable number {n}"
+                    )))
+                }
+            },
         },
         serde_json::Value::String(s) => V::Text(s.clone()),
         other => {
@@ -1421,8 +1428,9 @@ impl Partition {
                 // Charge the row BEFORE copying it out: the row cap alone
                 // lets wide, near-limit cells add up to gigabytes.
                 let cells: Vec<rusqlite::types::ValueRef<'_>> = (0..columns.len())
-                    .map(|i| row.get_ref(i).unwrap_or(rusqlite::types::ValueRef::Null))
-                    .collect();
+                    .map(|i| row.get_ref(i))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| StoreError::InvalidQuery(e.to_string()))?;
                 bytes += cells.iter().map(cell_bytes).sum::<usize>();
                 if bytes > max_bytes && truncate_on_budget && !out.is_empty() {
                     truncated = true;
@@ -1810,8 +1818,8 @@ impl Partition {
             std::collections::BTreeMap::new();
         for row in rows {
             let (from_entity, rel, a, b) = row?;
-            let covering = match chunk {
-                Some(i) if a >= 0 && a <= i as i64 && i as i64 <= b => Some((a as u32, b as u32)),
+            let covering = match (chunk, u32::try_from(a).ok(), u32::try_from(b).ok()) {
+                (Some(i), Some(au), Some(bu)) if au <= i && i <= bu => Some((au, bu)),
                 _ => None,
             };
             let slot = grouped.entry((from_entity, rel)).or_insert(None);

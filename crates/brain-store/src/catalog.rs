@@ -173,7 +173,8 @@ impl Catalog {
         let stale: Vec<String> = {
             let mut stmt = tx.prepare("SELECT name FROM brains")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            rows.filter_map(|r| r.ok())
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
                 .filter(|n| !present.contains(n))
                 .collect()
         };
@@ -199,9 +200,11 @@ impl Catalog {
         )?;
         let like = format!("{}/%", escape_like(prefix.as_str()));
         let rows = stmt.query_map(params![prefix.as_str(), like], |r| r.get::<_, String>(0))?;
-        rows.filter_map(|r| r.ok())
-            .map(|n| BrainName::parse(&n).map_err(StoreError::from))
-            .collect()
+        rows.map(|r| {
+            let n = r?;
+            BrainName::parse(&n).map_err(StoreError::from)
+        })
+        .collect()
     }
 
     pub fn list(&self) -> Result<Vec<BrainEntry>> {

@@ -27,8 +27,8 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 
 input=$(cat)
-session=$(printf '%s' "$input" | jq -r '.session_id // empty' 2>/dev/null)
-[[ -n "$session" ]] || session="nosession"
+session=$(printf '%s' "$input" | jq -r '.session_id // empty' 2>/dev/null | tr -cd 'A-Za-z0-9_.-')
+[[ -n "$session" && "$session" != "." && "$session" != ".." ]] || session="nosession"
 
 # State lives under ~/.claude/state, NOT ${TMPDIR:-/tmp}: a predictable
 # world-writable tmp path lets any local user pre-create the dir/symlinks and
@@ -96,18 +96,18 @@ if command -v timeout >/dev/null 2>&1; then cap=(timeout 840)
 elif command -v gtimeout >/dev/null 2>&1; then cap=(gtimeout 840)
 else cap=(); fi
 out=$("${cap[@]}" node "$companion" task --json "$prompt" --cwd "$cwd" 2>/dev/null)
+status=$?
 verdict=$(printf '%s' "$out" | jq -r '.rawOutput // empty' 2>/dev/null)
 
 emit() { printf '%s\n' "$1"; exit 0; }
 
-# Codex unavailable / timed out / empty -> fail open (do not block planning).
+# Codex unavailable / timed out / non-zero exit / non-verdict error string -> fail open.
 # No permissionDecision: neutral output preserves the native approval prompt;
 # "allow" would auto-approve the plan the review never looked at.
-if [[ -z "$verdict" ]]; then
+first_line=$(printf '%s' "$verdict" | sed -n '1p')
+if [[ $status -ne 0 || -z "$verdict" ]] || ! printf '%s' "$first_line" | grep -qiE '^[[:space:]]*(CONSENSUS|CONCERNS)\b'; then
   emit "$(jq -n '{systemMessage:"Codex adversarial plan review unavailable — proceeding without it."}')"
 fi
-
-first_line=$(printf '%s' "$verdict" | sed -n '1p')
 
 # ---- CONSENSUS -> let the native plan-approval prompt happen; reset counter ----
 if printf '%s' "$first_line" | grep -qiE '^[[:space:]]*CONSENSUS\b'; then

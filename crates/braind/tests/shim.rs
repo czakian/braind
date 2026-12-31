@@ -430,7 +430,7 @@ mod grpc_tests {
         }
         assert_eq!(
             replies[2]["result"]["tools"].as_array().unwrap().len(),
-            14,
+            12,
             "tools/list is answered locally even with the daemon down"
         );
     }

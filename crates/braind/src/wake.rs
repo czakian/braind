@@ -622,6 +622,7 @@ pub struct WakeDispatcher {
     pending_cap: usize,
     outcomes: VecDeque<WakeOutcomeRecord>,
     dropped_chat: usize,
+    dropped_protected: usize,
 }
 
 impl WakeDispatcher {
@@ -634,6 +635,7 @@ impl WakeDispatcher {
             pending_cap: 512,
             outcomes: VecDeque::new(),
             dropped_chat: 0,
+            dropped_protected: 0,
         }
     }
     pub fn adapter_name(&self) -> &'static str {
@@ -676,6 +678,9 @@ impl WakeDispatcher {
     }
     pub fn dropped_chat(&self) -> usize {
         self.dropped_chat
+    }
+    pub fn dropped_protected(&self) -> usize {
+        self.dropped_protected
     }
 
     fn record(
@@ -724,8 +729,15 @@ impl WakeDispatcher {
                 .any(|e| e.dedupe_key() == ev.dedupe_key())
             {
                 while self.pending_protected.len() >= self.pending_cap.max(1) {
-                    self.pending_protected.pop_front();
-                    self.dropped_chat += 1;
+                    if let Some(evicted) = self.pending_protected.pop_front() {
+                        self.dropped_protected += 1;
+                        tracing::warn!(
+                            event_id = %evicted.event_id,
+                            class = ?evicted.class,
+                            cap = self.pending_cap,
+                            "pending protected wake queue full; evicted oldest entry"
+                        );
+                    }
                 }
                 self.pending_protected.push_back(ev.clone());
             }
@@ -1273,6 +1285,32 @@ mod tests {
         assert_eq!(
             select_adapter(WakeMode::Seam, Some("codex"), Some("t1"), false),
             AdapterKind::Seam
+        );
+    }
+
+    #[test]
+    fn protected_queue_eviction_counts_separately_from_chat_drops() {
+        struct FailingAdapter;
+        impl WakeAdapter for FailingAdapter {
+            fn name(&self) -> &'static str {
+                "failing"
+            }
+            fn inject(&mut self, _ev: &BusEvent, _r: &str) -> InjectOutcome {
+                InjectOutcome::Failed("busy".into())
+            }
+        }
+        let mut d = WakeDispatcher::new(Box::new(FailingAdapter));
+        d.pending_cap = 2;
+        d.dispatch(&ev("p1", EventClass::Blocker, "inc1")).unwrap();
+        d.dispatch(&ev("p2", EventClass::Blocker, "inc1")).unwrap();
+        assert_eq!(d.dropped_protected(), 0);
+        assert_eq!(d.dropped_chat(), 0);
+        d.dispatch(&ev("p3", EventClass::Blocker, "inc1")).unwrap();
+        assert_eq!(d.dropped_protected(), 1);
+        assert_eq!(d.dropped_chat(), 0);
+        assert_eq!(
+            d.pending_protected_ids(),
+            vec!["p2".to_string(), "p3".to_string()]
         );
     }
 }

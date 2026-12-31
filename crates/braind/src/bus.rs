@@ -2080,6 +2080,15 @@ impl AppState {
         session: &Session,
         specs: &[NameSpec],
     ) -> Result<Vec<ScannedBrain>, BusError> {
+        self.scanned_brains_with_sources(session, specs, &[]).await
+    }
+
+    async fn scanned_brains_with_sources(
+        &self,
+        session: &Session,
+        specs: &[NameSpec],
+        extra_sources: &[BrainName],
+    ) -> Result<Vec<ScannedBrain>, BusError> {
         let mut names: Vec<BrainName> = Vec::new();
         for spec in specs {
             let expanded = match spec {
@@ -2102,14 +2111,27 @@ impl AppState {
                 }
             }
         }
+        for src in extra_sources {
+            let local = src.localize(&self.origin);
+            if !names.contains(&local) && self.partition_exists(&local).await {
+                names.push(local);
+            }
+        }
         let primary_len = names.len();
-        for entry in self
-            .catalog
-            .list()
-            .map_err(|e| BusError::Internal(e.to_string()))?
-        {
-            if !names.contains(&entry.name) {
-                names.push(entry.name);
+        // When `specs` is empty, tag/source matching is impossible; only
+        // attached brains (for addressed traffic to a registered agent)
+        // can ever satisfy delivery_eligibility.
+        if !specs.is_empty() || (session.agent_id.is_some() && !session.attachments.is_empty()) {
+            for entry in self
+                .catalog
+                .list()
+                .map_err(|e| BusError::Internal(e.to_string()))?
+            {
+                if (!specs.is_empty() || session.covers(&entry.name))
+                    && !names.contains(&entry.name)
+                {
+                    names.push(entry.name);
+                }
             }
         }
         let mut out = Vec::with_capacity(names.len());
@@ -2822,12 +2844,13 @@ impl AppState {
     /// generation iff this member is (or becomes) the assignee.
     /// Broadcast overlap is the caller's concern: it delivers the
     /// broadcast copy independently (A9), never instead of this gate.
-    fn group_gate_for(
+    fn group_gate_for_inner(
         &self,
         session_id: &str,
         session: &Session,
         ev: &SourcedEvent,
         name: &str,
+        membership_ensured: bool,
     ) -> Result<(bool, Option<u64>), BusError> {
         if ev.event.class == brain_store::EventClass::PresenceDelta {
             return Ok((false, None));
@@ -2843,22 +2866,15 @@ impl AppState {
         if self.role_fenced(session_id) {
             return Ok((false, None));
         }
-        self.ensure_group_membership(session_id)?;
+        if !membership_ensured {
+            self.ensure_group_membership(session_id)?;
+        }
         let member = agent_key(session_id, session);
         let now = chrono::Utc::now().timestamp();
-        // Pre-claim durable state for the CAS expected blob (read
-        // under the groups lock, so no settlement can land between
-        // the read and the claim), and a full registry backup so a
-        // failed claim-persist rolls the in-memory assignment back
-        // instead of leaking an unpersisted generation.
+        // Fast-path settled and already-assigned checks under the groups
+        // lock before touching SQLite or isolating rollback state.
         let mut guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
-        let pre_blob = self
-            .registry
-            .group_state(name)
-            .map_err(|e| BusError::Internal(e.to_string()))?
-            .and_then(|r| r.checkpoint_blob);
         let reg = guard.as_mut().expect("loaded");
-        let backup = reg.clone();
         // Re-fence under the groups lock (closes the entry TOCTOU).
         if self.role_fenced(session_id) {
             return Ok((false, None));
@@ -2870,15 +2886,28 @@ impl AppState {
             // Mirror peek_deliverable: a live lease and the full
             // (source, incarnation, event_id) identity must match;
             // an expired lease falls through to a fresh claim.
-            if out.lease_until > now
-                && out.assignee == member
-                && out.identity.event_id == ev.event.event_id
-                && out.identity.source == ev.source
-                && out.identity.incarnation == ev.incarnation.clone().unwrap_or_default()
-            {
-                return Ok((true, out.identity.generation));
+            if out.lease_until > now {
+                if out.assignee == member
+                    && out.identity.event_id == ev.event.event_id
+                    && out.identity.source == ev.source
+                    && out.identity.incarnation == ev.incarnation.clone().unwrap_or_default()
+                {
+                    return Ok((true, out.identity.generation));
+                }
+                return Ok((false, None));
             }
         }
+        // Pre-claim durable state for the CAS expected blob (read
+        // under the groups lock, so no settlement can land between
+        // the read and the claim), and a single-group backup so a
+        // failed claim-persist rolls the in-memory assignment back
+        // instead of leaking an unpersisted generation.
+        let pre_blob = self
+            .registry
+            .group_state(name)
+            .map_err(|e| BusError::Internal(e.to_string()))?
+            .and_then(|r| r.checkpoint_blob);
+        let backup = reg.isolate_group(name);
         match reg
             .claim_assignment(name, ev, &member, now, now + ASSIGNMENT_LEASE_SECS)
             .map_err(|e| BusError::Internal(e.to_string()))?
@@ -2913,13 +2942,10 @@ impl AppState {
         session: &Session,
         ev: &SourcedEvent,
     ) -> Result<bool, BusError> {
-        if ev.event.class == brain_store::EventClass::PresenceDelta {
-            return Ok(true);
-        }
         let matches = self.group_matches(session, ev);
         if matches.is_empty() {
             return Ok(true);
-        };
+        }
         if self.broadcast_match(session, ev) {
             return Ok(true);
         }
@@ -2932,6 +2958,11 @@ impl AppState {
                 session,
                 ev.event.recipient_agent_id.as_deref(),
             ));
+        }
+        // Presence deltas are broadcast-only and never delivered as
+        // group work in inbox_page or subscribe.
+        if ev.event.class == brain_store::EventClass::PresenceDelta {
+            return Ok(false);
         }
         let member = agent_key(session_id, session);
         let now = chrono::Utc::now().timestamp();
@@ -3108,7 +3139,7 @@ impl AppState {
             .group_state(&name)
             .map_err(|e| BusError::Internal(e.to_string()))?
             .and_then(|r| r.checkpoint_blob);
-        let backup = groups_guard.as_ref().expect("loaded").clone();
+        let backup = groups_guard.as_ref().expect("loaded").isolate_group(&name);
         let mut trial = backup.clone();
         for (ev, brain, _local) in &resolved {
             let map_err = |e: StoreError| match e {
@@ -3289,6 +3320,10 @@ impl AppState {
             }
             Err(e) => return Err(e),
         };
+        let has_groups = parse_group_specs(&session.subscriptions)
+            .map(|g| !g.is_empty())
+            .unwrap_or(false);
+        let mut group_membership_ensured = false;
         let mut page: Vec<(SourcedEvent, InboxItem)> = Vec::new();
         for (ev, item) in collected.into_iter() {
             if page.len() >= limit {
@@ -3300,11 +3335,20 @@ impl AppState {
             // deltas are broadcast-only, never group work.
             let matches = self.group_matches(&session, &ev);
             let is_presence = ev.event.class == brain_store::EventClass::PresenceDelta;
-            if !is_presence {
+            if !is_presence && !matches.is_empty() {
+                if has_groups && !group_membership_ensured && !self.role_fenced(session_id) {
+                    self.ensure_group_membership(session_id)?;
+                    group_membership_ensured = true;
+                }
                 for spec in &matches {
                     let name = group_spec_name(spec).expect("group");
-                    let (deliver, generation) =
-                        self.group_gate_for(session_id, &session, &ev, &name)?;
+                    let (deliver, generation) = self.group_gate_for_inner(
+                        session_id,
+                        &session,
+                        &ev,
+                        &name,
+                        group_membership_ensured,
+                    )?;
                     if deliver {
                         let mut group_item = item.clone();
                         group_item.settlement_target = Some(format!("group:{name}"));
@@ -3983,7 +4027,8 @@ impl EventSource for AppState {
             Some(c) => Some(Cursor::decode(c.as_bytes()).map_err(|e| map_store_err(e, &stored))?),
         };
         let mut specs = parse_specs(prefixes)?;
-        for spec in parse_group_specs(prefixes)? {
+        let group_specs = parse_group_specs(prefixes)?;
+        for spec in &group_specs {
             for f in &spec.filters {
                 let ns = NameSpec::parse(f)
                     .map_err(|e| BusError::Internal(format!("invalid group filter {f:?}: {e}")))?;
@@ -3992,7 +4037,13 @@ impl EventSource for AppState {
                 }
             }
         }
-        let scanned = self.scanned_brains(&session, &specs).await?;
+        let cursor_sources: Vec<BrainName> = supplied
+            .as_ref()
+            .map(|c| c.positions().keys().cloned().collect())
+            .unwrap_or_default();
+        let scanned = self
+            .scanned_brains_with_sources(&session, &specs, &cursor_sources)
+            .await?;
         let base = match supplied {
             None => Cursor::new(),
             Some(decoded) => {
@@ -4114,8 +4165,23 @@ impl EventSource for AppState {
         // (shared with the inbox path).
         self.seed_checkpoint_evidence(session_id, &key, &stored)
             .await?;
-        // Ephemeral groups (re)created here start at the live tail.
-        let _ = self.ensure_group_membership_at_tail(session_id).await;
+        // Ephemeral groups (re)created here start at the live tail,
+        // derived directly from the sources already scanned above.
+        let group_membership_ensured = if !group_specs.is_empty() {
+            let mut tail = Cursor::new();
+            for sb in &scanned {
+                if let (Ok(head), Ok(inc)) = (
+                    sb.brain.partition.bus().head_seq(),
+                    sb.brain.partition.bus().source_incarnation(),
+                ) {
+                    tail = tail.with_recovery_position(&sb.brain.canonical, head, &inc);
+                }
+            }
+            self.ensure_group_membership_with_tail(session_id, &tail)
+                .is_ok()
+        } else {
+            false
+        };
         // Same group replay base as the inbox: an unsettled group
         // copy below the personal cursor still delivers on stream.
         let requested_base = base.clone();
@@ -4131,8 +4197,13 @@ impl EventSource for AppState {
             if !is_presence {
                 for spec in &matches {
                     let name = group_spec_name(spec).expect("group");
-                    let (deliver, generation) =
-                        self.group_gate_for(session_id, &session, &ev, &name)?;
+                    let (deliver, generation) = self.group_gate_for_inner(
+                        session_id,
+                        &session,
+                        &ev,
+                        &name,
+                        group_membership_ensured,
+                    )?;
                     if deliver {
                         deliveries.push((ev.clone(), Some(format!("group:{name}")), generation));
                     }

@@ -8,7 +8,7 @@
 //! typed-pointer envelope under a token budget. The pipeline never
 //! matches on a source.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use brain_core::{BrainName, Pointer};
 use brain_embed::codec::colbert_from_f16_bytes;
@@ -516,43 +516,61 @@ async fn historical_think(
         }
     }
     // Bounded excerpts through the one embed-text composition (M4):
-    // chunk the body, take the first chunk — never the whole body.
-    let first_chunks: Vec<String> = docs
-        .iter()
-        .map(|(_, r, _)| {
-            brain_core::chunk::chunk(
-                &r.body,
-                brain_core::chunk::ContentType::Markdown,
-                brain_core::chunk::DEFAULT_MAX_TOKENS,
-            )
-            .into_iter()
-            .next()
-            .map(|c| c.text)
-            .unwrap_or_default()
-        })
-        .collect();
-    let texts: Vec<String> = docs
-        .iter()
-        .zip(&first_chunks)
-        .map(|((_, r, _), c)| brain_embed::embed_text_current(&r.title, "", c))
-        .collect();
+    // chunk every live-at-as_of body and score all chunks, retaining the
+    // best-scoring chunk per entity so content past chunk 0 is reachable.
+    let mut chunk_entries: Vec<(usize, u32, String, String)> = Vec::new();
+    let mut texts: Vec<String> = Vec::new();
+    for (doc_idx, (_, r, _)) in docs.iter().enumerate() {
+        let mut chunks = brain_core::chunk::chunk(
+            &r.body,
+            brain_core::chunk::ContentType::Markdown,
+            brain_core::chunk::DEFAULT_MAX_TOKENS,
+        );
+        if chunks.is_empty() {
+            chunks.push(brain_core::chunk::Chunk {
+                index: 0,
+                breadcrumb: String::new(),
+                text: String::new(),
+            });
+        }
+        for c in chunks {
+            let composed = brain_embed::embed_text_current(&r.title, &c.breadcrumb, &c.text);
+            if composed.trim().is_empty() {
+                continue;
+            }
+            texts.push(composed);
+            chunk_entries.push((doc_idx, c.index as u32, c.breadcrumb, c.text));
+        }
+    }
     let vecs = if texts.is_empty() {
         Vec::new()
     } else {
         embedder.embed_docs(&texts).await?
     };
-    let mut envelopes: Vec<Envelope> = Vec::new();
-    for (((brain_idx, row, stale), vec), excerpt) in docs.into_iter().zip(vecs).zip(first_chunks) {
-        let store = &stores[brain_idx];
+    let mut best_per_doc: Vec<Option<(f32, u32, String, String)>> = vec![None; docs.len()];
+    for ((doc_idx, chunk_idx, breadcrumb, excerpt), vec) in chunk_entries.into_iter().zip(vecs) {
         let score = cosine(&query_vec, &vec);
         if !score.is_finite() {
             continue;
         }
+        if best_per_doc[doc_idx]
+            .as_ref()
+            .is_none_or(|(prev, _, _, _)| score > *prev)
+        {
+            best_per_doc[doc_idx] = Some((score, chunk_idx, breadcrumb, excerpt));
+        }
+    }
+    let mut envelopes: Vec<Envelope> = Vec::new();
+    for ((brain_idx, row, stale), best) in docs.into_iter().zip(best_per_doc) {
+        let Some((score, chunk_index, breadcrumb, excerpt)) = best else {
+            continue;
+        };
+        let store = &stores[brain_idx];
         let record_ptr = Pointer::record(store.brain.clone(), &row.entity_id);
         let chunk_ptr = Pointer::chunk(
             store.brain.clone(),
             &row.entity_id,
-            brain_core::ChunkRange::single(0),
+            brain_core::ChunkRange::single(chunk_index),
         );
         let raw = serde_json::from_value::<brain_core::record::Kind>(serde_json::Value::String(
             row.kind.clone(),
@@ -597,8 +615,8 @@ async fn historical_think(
                 stale,
                 raw,
                 needs_evidence: row.needs_evidence,
-                breadcrumb: String::new(),
-                chunk_index: 0,
+                breadcrumb,
+                chunk_index: chunk_index as usize,
             },
         });
     }
@@ -737,7 +755,6 @@ async fn detect_abstention(
     }
     let mut refs: Vec<String> = Vec::new();
     let (mut shadowed, mut tombstoned) = (false, false);
-    let mut any_current_answers = false;
     for store in stores {
         let records = store.knowledge.scan_records().await?;
         let mut by_entity: BTreeMap<String, Vec<brain_store::RecordRow>> = BTreeMap::new();
@@ -759,7 +776,7 @@ async fn detect_abstention(
                     if row_in_scope(cur, args, floor)
                         && doc_matches(query, &format!("{} {}", cur.title, cur.body))
                     {
-                        any_current_answers = true;
+                        return Ok(None);
                     }
                 }
             }
@@ -778,7 +795,7 @@ async fn detect_abstention(
             }
         }
     }
-    if refs.is_empty() || any_current_answers {
+    if refs.is_empty() {
         return Ok(None);
     }
     refs.sort();
@@ -905,19 +922,23 @@ async fn semantic_candidates(
     channels.insert("dense".to_string(), dense_count.min(blend.top_k));
     if args.sparse {
         let mut sparse_count = 0usize;
+        let mut by_ptr: HashMap<(usize, Pointer), usize> = candidates
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| ((c.brain_idx, c.found.pointer.clone()), idx))
+            .collect();
+        let mut added_sparse: Vec<Candidate> = Vec::new();
         for (brain_idx, store) in stores.iter().enumerate() {
             for bridge in bridges() {
                 for found in bridge.find_lexical(store, &args.query, &spec).await? {
                     sparse_count += 1;
-                    if let Some(existing) = candidates
-                        .iter_mut()
-                        .find(|c| c.brain_idx == brain_idx && c.found.pointer == found.pointer)
-                    {
-                        if existing.found.sparse.is_none() {
-                            existing.found.sparse = found.sparse;
+                    let key = (brain_idx, found.pointer.clone());
+                    if let Some(&idx) = by_ptr.get(&key) {
+                        if candidates[idx].found.sparse.is_none() {
+                            candidates[idx].found.sparse = found.sparse;
                         }
                     } else {
-                        candidates.push(Candidate {
+                        added_sparse.push(Candidate {
                             brain_idx,
                             bridge,
                             found,
@@ -926,6 +947,22 @@ async fn semantic_candidates(
                         });
                     }
                 }
+            }
+        }
+        if added_sparse.len() > blend.top_k {
+            added_sparse.sort_by(|a, b| {
+                b.found
+                    .sparse
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.found.sparse.unwrap_or(0.0))
+            });
+            added_sparse.truncate(blend.top_k);
+        }
+        for c in added_sparse {
+            let key = (c.brain_idx, c.found.pointer.clone());
+            if let std::collections::hash_map::Entry::Vacant(e) = by_ptr.entry(key) {
+                e.insert(candidates.len());
+                candidates.push(c);
             }
         }
         channels.insert("sparse".to_string(), sparse_count);
@@ -937,7 +974,26 @@ async fn semantic_candidates(
     let mut mats: Vec<Option<TokenMatrix>> = Vec::with_capacity(candidates.len());
     for c in &candidates {
         mats.push(match &c.found.matrix {
-            Some((bytes, tokens)) => Some(colbert_from_f16_bytes(bytes, *tokens)?),
+            Some((bytes, tokens)) => match colbert_from_f16_bytes(bytes, *tokens) {
+                Ok(m) if m.dim == query_tokens.dim => Some(m),
+                Ok(m) => {
+                    tracing::warn!(
+                        pointer = %c.found.pointer,
+                        expected_dim = query_tokens.dim,
+                        found_dim = m.dim,
+                        "ignoring colbert matrix with mismatched dimension"
+                    );
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        pointer = %c.found.pointer,
+                        error = %e,
+                        "ignoring malformed colbert blob"
+                    );
+                    None
+                }
+            },
             None => None,
         });
     }
@@ -1018,12 +1074,21 @@ async fn semantic_candidates(
             0.0
         };
         let (confidence, utility) = c.bridge.priors(&stores[c.brain_idx], &c.found)?;
+        let confidence = if confidence.is_finite() {
+            confidence
+        } else {
+            0.0
+        };
+        let utility = if utility.is_finite() { utility } else { 0.0 };
         c.blended = blend.w_maxsim * z
             + blend.w_dense * zd
             + blend.w_sparse * sparse_z[idx]
             + blend.w_confidence * confidence
             + blend.w_recency * recency(&c.found.at, now)
             + blend.w_utility * utility;
+        if !c.blended.is_finite() {
+            c.blended = 0.0;
+        }
     }
 
     // Best candidate per (brain, group), then rank.
@@ -2932,5 +2997,132 @@ mod tests {
         .await
         .unwrap();
         assert!(punct.abstention.is_none());
+    }
+
+    #[tokio::test]
+    async fn historical_as_of_scores_later_chunks_and_lexical_skips_superseded_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, k) = setup(&dir.path().join("b")).await;
+        let e = HashEmbedder::new(DIM);
+
+        let mut multi_chunk_body = String::from("# Intro\n\n");
+        for i in 0..140 {
+            multi_chunk_body.push_str(&format!("filler paragraph word_{i} padding text. "));
+        }
+        multi_chunk_body.push_str("\n\n# DeepSection\n\nquartz_periscope_anchor target detail.");
+        learn_timed(
+            &p,
+            &k,
+            &e,
+            "deep1",
+            "v1",
+            "multi chunk record",
+            &multi_chunk_body,
+            "2024-01-10T00:00:00.000000Z",
+            false,
+        )
+        .await;
+        // Supersede deep1 later so historical `as_of` exercises its snapshot chunker.
+        learn_timed(
+            &p,
+            &k,
+            &e,
+            "deep1",
+            "v2",
+            "multi chunk record",
+            "short replacement body",
+            "2024-03-01T00:00:00.000000Z",
+            false,
+        )
+        .await;
+
+        let stores = [store(&p, &k)];
+        let hist = think(
+            &stores,
+            &e,
+            &e,
+            &AttachedViews(&stores),
+            &ThinkArgs {
+                query: "quartz_periscope_anchor".into(),
+                as_of: Some("2024-02-01T00:00:00.000000Z".parse().unwrap()),
+                sparse: true,
+                n: Some(5),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(hist.results[0].record().unwrap().to_string(), "b:deep1");
+        match &hist.results[0].payload {
+            Payload::Chunk { chunk_index, .. } => {
+                assert!(
+                    *chunk_index >= 1,
+                    "expected match from later chunk, got {chunk_index}"
+                );
+            }
+            other => panic!("expected chunk payload, got {other:?}"),
+        }
+
+        // Write multiple superseded revisions bearing a distinct lexical token, plus one live record.
+        for rev in 0..8 {
+            learn_timed(
+                &p,
+                &k,
+                &e,
+                "churn",
+                &format!("c{rev}"),
+                "churning note",
+                "cobalt_azimuth_beacon historical draft",
+                &format!("2024-01-{:02}T00:00:00.000000Z", rev + 1),
+                false,
+            )
+            .await;
+        }
+        learn_timed(
+            &p,
+            &k,
+            &e,
+            "churn",
+            "c_final",
+            "churning note",
+            "unrelated current wording",
+            "2024-02-15T00:00:00.000000Z",
+            false,
+        )
+        .await;
+        learn_timed(
+            &p,
+            &k,
+            &e,
+            "live_beacon",
+            "lb1",
+            "active beacon",
+            "cobalt_azimuth_beacon active specification",
+            "2024-02-20T00:00:00.000000Z",
+            false,
+        )
+        .await;
+
+        let live = think(
+            &stores,
+            &e,
+            &e,
+            &AttachedViews(&stores),
+            &ThinkArgs {
+                query: "cobalt_azimuth_beacon".into(),
+                sparse: true,
+                blend: Some(BlendConfig::default().with_top_k(2)),
+                n: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            live.results
+                .iter()
+                .any(|r| r.record().unwrap().to_string() == "b:live_beacon"),
+            "live lexical match should not be crowded out by superseded revisions"
+        );
     }
 }

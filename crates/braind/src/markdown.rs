@@ -300,7 +300,14 @@ pub async fn import_markdown(
                 .await
             {
                 Ok(v) => current_from_follow(&v, target),
-                Err(_) => None,
+                Err(e)
+                    if e.contains("no record ")
+                        || e.contains("brain not found")
+                        || e.contains("not found:") =>
+                {
+                    None
+                }
+                Err(e) => return Err(fail(e)),
             },
             _ => None,
         };

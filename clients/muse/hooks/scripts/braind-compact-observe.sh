@@ -25,8 +25,9 @@ sid=$(printf '%s' "$input" | timeout 3 jq -r '.session_id // empty | if type=="s
 
 home="${BRAIND_HOME:-$HOME/.braind}"
 timeout 2 mkdir -p "$home/hooks" 2>/dev/null || exit 0
-ts=$(timeout 2 date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || exit 0
-line=$(timeout 3 jq -nc --arg ts "$ts" \
+ts=$(timeout 2 date -u +%s 2>/dev/null) || exit 0
+[[ "$ts" =~ ^[0-9]+$ ]] || exit 0
+line=$(timeout 3 jq -nc --argjson ts "$ts" \
   --arg event "$event" --arg trigger "$trigger" --arg sid "$sid" \
   '{ts:$ts, event:$event, trigger:$trigger, session_id:$sid}' 2>/dev/null) || exit 0
 [[ -n "$line" ]] || exit 0

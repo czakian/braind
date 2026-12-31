@@ -1,14 +1,21 @@
 use crate::store::{clock, Key, Store};
 use anyhow::Result;
 use axum::{
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{Path, State},
     http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::get,
     Router,
 };
-use std::{sync::Arc, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path as FsPath,
+    sync::Arc,
+    time::Duration,
+};
 
 fn kind(name: &str) -> &'static str {
     match name
@@ -50,10 +57,40 @@ fn missing() -> Response {
     r
 }
 
-fn frame(store: &Store, key: &Key, mime: &str) -> Result<Response> {
+fn inject_bridge_script(mut html: String) -> String {
+    let snippet = format!("<script>{}</script>", include_str!("bridge.js"));
+    let lower = html.to_ascii_lowercase();
+    if let Some(idx) = lower.rfind("</body>").or_else(|| lower.rfind("</html>")) {
+        html.insert_str(idx, &snippet);
+        return html;
+    }
+    if lower
+        .rfind("<!--")
+        .is_some_and(|open| lower[open..].find("-->").is_none())
+    {
+        html.push_str("-->");
+    }
+    for close in ["</script>", "</style>", "</textarea>", "</title>"] {
+        let open_pat = &close.replacen("</", "<", 1)[..close.len() - 2];
+        if lower
+            .rfind(open_pat)
+            .is_some_and(|open| lower[open..].find(close).is_none())
+        {
+            html.push_str(close);
+        }
+    }
+    html.push_str(&snippet);
+    html
+}
+
+fn frame(store: &Store, key: &Key, mime: &str, preloaded: Option<Vec<u8>>) -> Result<Response> {
     let id = &key.id;
-    let mut content = if mime.starts_with("text/html") {
-        String::from_utf8_lossy(&store.bytes(key)?).into_owned()
+    let content = if mime.starts_with("text/html") {
+        let raw = match preloaded {
+            Some(b) => b,
+            None => store.bytes(key)?,
+        };
+        inject_bridge_script(String::from_utf8_lossy(&raw).into_owned())
     } else {
         let src = format!("/file/{id}");
         let item = if mime.starts_with("image/") {
@@ -63,7 +100,11 @@ fn frame(store: &Store, key: &Key, mime: &str) -> Result<Response> {
         } else if mime.starts_with("audio/") {
             format!(r#"<audio controls src="{src}"></audio>"#)
         } else if mime.starts_with("text/") {
-            let text = String::from_utf8_lossy(&store.bytes(key)?)
+            let raw = match preloaded {
+                Some(b) => b,
+                None => store.bytes(key)?,
+            };
+            let text = String::from_utf8_lossy(&raw)
                 .replace('&', "&amp;")
                 .replace('<', "&lt;")
                 .replace('>', "&gt;");
@@ -76,13 +117,10 @@ fn frame(store: &Store, key: &Key, mime: &str) -> Result<Response> {
         } else {
             "<p>Use Save file to open this file locally.</p>".to_string()
         };
-        format!(
+        inject_bridge_script(format!(
             r#"<!doctype html><meta charset="utf-8"><style>body{{margin:0;background:#101722;color:#f1f4fc;font:15px system-ui;display:grid;place-items:center;min-height:100dvh}}article{{width:min(94vw,80ch);white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.55 monospace;padding-block:2rem}}article p{{margin:0;min-height:1.55em}}img,video{{max-width:100%;max-height:100dvh}}</style><body>{item}</body>"#
-        )
+        ))
     };
-    content.push_str("<script>");
-    content.push_str(include_str!("bridge.js"));
-    content.push_str("</script>");
     let mut r = Html(content).into_response();
     let media = if mime.starts_with("text/html") {
         ""
@@ -94,31 +132,39 @@ fn frame(store: &Store, key: &Key, mime: &str) -> Result<Response> {
     Ok(r)
 }
 
-fn ranged(bytes: Vec<u8>, range: Option<&str>) -> Result<Response> {
-    let Some(request) = range.filter(|_| !bytes.is_empty()) else {
-        return Ok(bytes.into_response());
-    };
-    let len = bytes.len() as u64;
-    let parsed = http_range_header::parse_range_header(request).and_then(|r| r.validate(len));
-    let Ok(parts) = parsed else {
-        let mut r = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
-        r.headers_mut()
-            .insert(header::CONTENT_RANGE, format!("bytes */{len}").parse()?);
-        return Ok(r);
-    };
-    let [part] = parts.as_slice() else {
-        return Ok(bytes.into_response());
-    };
-    let (start, end) = (*part.start() as usize, *part.end() as usize);
-    let mut r = (
-        StatusCode::PARTIAL_CONTENT,
-        Bytes::from(bytes).slice(start..=end),
-    )
-        .into_response();
-    r.headers_mut().insert(
-        header::CONTENT_RANGE,
-        format!("bytes {start}-{end}/{len}").parse()?,
-    );
+fn ranged_file(path: &FsPath, range: Option<&str>) -> Result<Response> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(Bytes::new().into_response());
+    }
+    if let Some(request) = range {
+        let parsed = http_range_header::parse_range_header(request).and_then(|r| r.validate(len));
+        let Ok(parts) = parsed else {
+            let mut r = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            r.headers_mut()
+                .insert(header::CONTENT_RANGE, format!("bytes */{len}").parse()?);
+            return Ok(r);
+        };
+        if let [part] = parts.as_slice() {
+            let (start, end) = (*part.start(), *part.end());
+            let slice_len = end - start + 1;
+            file.seek(SeekFrom::Start(start))?;
+            let mut buf = Vec::with_capacity(slice_len as usize);
+            file.take(slice_len).read_to_end(&mut buf)?;
+            let mut r = (StatusCode::PARTIAL_CONTENT, Bytes::from(buf)).into_response();
+            r.headers_mut().insert(
+                header::CONTENT_RANGE,
+                format!("bytes {start}-{end}/{len}").parse()?,
+            );
+            return Ok(r);
+        }
+    }
+    let mut buf = Vec::with_capacity(len as usize);
+    file.read_to_end(&mut buf)?;
+    let mut r = Body::from(buf).into_response();
+    r.headers_mut()
+        .insert(header::CONTENT_LENGTH, len.to_string().parse()?);
     Ok(r)
 }
 
@@ -132,10 +178,19 @@ pub fn serve(
     let Ok(key) = Key::parse(id) else {
         return Ok(missing());
     };
-    let _guard = store.lock()?;
-    if !store.live(&key, clock()?)? {
-        return Ok(missing());
-    }
+    let shared = store.lock_shared()?;
+    let _exclusive = match store.live_readonly(&key, clock()?)? {
+        Some(false) => return Ok(missing()),
+        Some(true) => None,
+        None => {
+            drop(shared);
+            let ex = store.lock()?;
+            if !store.live(&key, clock()?)? {
+                return Ok(missing());
+            }
+            Some(ex)
+        }
+    };
     let mime = kind(key.name());
     if route == "a" {
         let expiry = key.expires()?;
@@ -147,12 +202,20 @@ pub fn serve(
         return Ok(page(html));
     }
     if route == "frame" {
+        if mime.starts_with("text/") {
+            let bytes = store.bytes(&key)?;
+            let rev = format!("{:x}", Sha256::digest(&bytes));
+            if revision != Some(rev.as_str()) {
+                return Ok(StatusCode::CONFLICT.into_response());
+            }
+            return frame(store, &key, mime, Some(bytes));
+        }
         if revision != Some(&store.revision(&key)?) {
             return Ok(StatusCode::CONFLICT.into_response());
         }
-        return frame(store, &key, mime);
+        return frame(store, &key, mime, None);
     }
-    let mut r = ranged(store.bytes(&key)?, range)?;
+    let mut r = ranged_file(&store.path(&key), range)?;
     r.headers_mut()
         .insert(header::ACCEPT_RANGES, "bytes".parse()?);
     r.headers_mut().insert(header::CONTENT_TYPE, mime.parse()?);

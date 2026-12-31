@@ -681,80 +681,79 @@ impl BraindService {
                 Status::invalid_argument(format!("args_json is not valid JSON: {e}"))
             })?
         };
-        let (result_json, is_error) = if let Some(reason) =
-            crate::tools::check_remote_policy(&self.app, name, &args)
-        {
-            (json!({ "error": reason }).to_string(), true)
-        } else if req.request_id.is_empty() {
-            self.run_dispatch(&req.session_id, name, args).await
-        } else {
-            let hash = receipt_payload_hash(name, &args);
-            let claim = self
-                .app
-                .registry
-                .receipt_claim(
-                    &req.session_id,
-                    &req.request_id,
-                    name,
-                    &hash,
-                    chrono::Utc::now(),
-                )
-                .map_err(receipt_store_status("claim failed"))?;
-            match claim {
-                ReceiptClaim::Fresh => {
-                    let pair = self.run_dispatch(&req.session_id, name, args).await;
-                    // The completion commits before the first chunk
-                    // streams below; if it cannot land, the result is
-                    // withheld (the claim stays the indeterminate
-                    // signal) rather than streamed unreceipted.
-                    let completed = self
-                        .app
-                        .registry
-                        .receipt_complete(
-                            &req.session_id,
-                            &req.request_id,
-                            &pair.0,
-                            pair.1,
-                            chrono::Utc::now(),
-                        )
-                        .map_err(receipt_store_status("completion failed"))?;
-                    if !completed {
-                        return Err(Status::internal(format!(
-                            "receipt for request_id {} lost its claim before completion",
+        let (result_json, is_error) =
+            if let Some(reason) = crate::tools::check_remote_policy(&self.app, name, &args) {
+                (json!({ "error": reason }).to_string(), true)
+            } else if req.request_id.is_empty() {
+                self.run_dispatch(&req.session_id, name, args).await
+            } else {
+                let hash = receipt_payload_hash(name, &args);
+                let claim = self
+                    .app
+                    .registry
+                    .receipt_claim(
+                        &req.session_id,
+                        &req.request_id,
+                        name,
+                        &hash,
+                        chrono::Utc::now(),
+                    )
+                    .map_err(receipt_store_status("claim failed"))?;
+                match claim {
+                    ReceiptClaim::Fresh => {
+                        let pair = self.run_dispatch(&req.session_id, name, args).await;
+                        // The completion commits before the first chunk
+                        // streams below; if it cannot land, the result is
+                        // withheld (the claim stays the indeterminate
+                        // signal) rather than streamed unreceipted.
+                        let completed = self
+                            .app
+                            .registry
+                            .receipt_complete(
+                                &req.session_id,
+                                &req.request_id,
+                                &pair.0,
+                                pair.1,
+                                chrono::Utc::now(),
+                            )
+                            .map_err(receipt_store_status("completion failed"))?;
+                        if !completed {
+                            return Err(Status::internal(format!(
+                                "receipt for request_id {} lost its claim before completion",
+                                req.request_id
+                            )));
+                        }
+                        pair
+                    }
+                    ReceiptClaim::Completed(stored) => {
+                        let result_json = stored.result_json.ok_or_else(|| {
+                            Status::internal(format!(
+                                "completed receipt for request_id {} has no stored result",
+                                req.request_id
+                            ))
+                        })?;
+                        let is_error = stored.is_error.ok_or_else(|| {
+                            Status::internal(format!(
+                                "completed receipt for request_id {} has no stored is_error",
+                                req.request_id
+                            ))
+                        })?;
+                        (result_json, is_error)
+                    }
+                    ReceiptClaim::InFlight(_) => {
+                        return Err(Status::aborted(format!(
+                            "outcome indeterminate for request_id {}: retry later",
                             req.request_id
                         )));
                     }
-                    pair
-                }
-                ReceiptClaim::Completed(stored) => {
-                    let result_json = stored.result_json.ok_or_else(|| {
-                        Status::internal(format!(
-                            "completed receipt for request_id {} has no stored result",
-                            req.request_id
-                        ))
-                    })?;
-                    let is_error = stored.is_error.ok_or_else(|| {
-                        Status::internal(format!(
-                            "completed receipt for request_id {} has no stored is_error",
-                            req.request_id
-                        ))
-                    })?;
-                    (result_json, is_error)
-                }
-                ReceiptClaim::InFlight(_) => {
-                    return Err(Status::aborted(format!(
-                        "outcome indeterminate for request_id {}: retry later",
-                        req.request_id
-                    )));
-                }
-                ReceiptClaim::Mismatch(_) => {
-                    return Err(Status::already_exists(format!(
+                    ReceiptClaim::Mismatch(_) => {
+                        return Err(Status::already_exists(format!(
                         "request_id {} was already used in this session with a different payload",
                         req.request_id
                     )));
+                    }
                 }
-            }
-        };
+            };
         // T3c (item 33): stamp the terminal bus fields — the
         // session's agent and its rendered unacked digest, computed
         // AFTER the dispatch settles so both a fresh result and a
@@ -766,13 +765,16 @@ impl BraindService {
         // unusable stored cursor, i.e. a resync the Session stream
         // surfaces loudly) never fails the verb: it logs, and the
         // digest stays absent rather than wrong.
-        let session = self.app.session(&req.session_id);
+        let session = self.app.session_snapshot(&req.session_id);
         let agent_id = session.agent_id.clone().unwrap_or_default();
         let digest = if session.subscriptions.is_empty() && session.agent_id.is_none() {
             String::new()
         } else {
             match self.app.envelope_digest(&req.session_id).await {
                 Ok(d) => crate::bus::render_envelope_digest(&d),
+                Err(crate::bus::BusError::ResyncRequired { reason, .. }) => {
+                    crate::bus::render_resync_envelope(&reason)
+                }
                 Err(e) => {
                     tracing::warn!(
                         session = %req.session_id, verb = name, error = %e,

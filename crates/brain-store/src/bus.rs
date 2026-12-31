@@ -1275,6 +1275,9 @@ pub struct SentIds {
     // evidence from a retired log can never satisfy an ack
     // against its replacement at the same `(source, seq)`.
     slots: HashMap<String, (BrainName, i64, Option<String>)>,
+    // Highest durable presented position already seeded per `(source, incarnation)`,
+    // avoiding repeated SQLite scans across unchanged checkpoint polls.
+    seeded_upto: HashMap<(BrainName, String), i64>,
 }
 
 impl SentIds {
@@ -1287,6 +1290,7 @@ impl SentIds {
             session_id,
             agent_id,
             slots: HashMap::new(),
+            seeded_upto: HashMap::new(),
         }
     }
 
@@ -1345,6 +1349,7 @@ impl SentIds {
     /// retired incarnation's identity evidence.
     pub fn forget_source(&mut self, source: &BrainName) {
         self.slots.retain(|_, (src, _, _)| src != source);
+        self.seeded_upto.retain(|(src, _), _| src != source);
     }
 
     // (source, seq, id, incarnation) tuples in, all-or-nothing.
@@ -2211,6 +2216,16 @@ impl GroupRegistry {
             g.last_settled = None;
         }
         true
+    }
+
+    /// Clone only `group`'s entry into a standalone registry for
+    /// single-group trial/rollback without copying unrelated groups.
+    pub fn isolate_group(&self, group: &str) -> GroupRegistry {
+        let mut groups = std::collections::BTreeMap::new();
+        if let Some(g) = self.groups.get(group) {
+            groups.insert(group.to_string(), g.clone());
+        }
+        GroupRegistry { groups }
     }
 
     /// Replace one group's full in-memory state with `other`'s copy
@@ -3176,14 +3191,45 @@ fn with_tags(conn: &Connection, mut ev: Event) -> Result<Event> {
     Ok(ev)
 }
 
+fn attach_tags(conn: &Connection, events: &mut [Event]) -> Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    const BATCH: usize = 250;
+    for chunk in events.chunks_mut(BATCH) {
+        let placeholders: Vec<String> = (1..=chunk.len()).map(|i| format!("?{i}")).collect();
+        let sql = format!(
+            "SELECT event_id, tag FROM bus_event_tags WHERE event_id IN ({}) ORDER BY event_id, tag",
+            placeholders.join(", ")
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut by_id: HashMap<String, Vec<String>> = HashMap::with_capacity(chunk.len());
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(chunk.iter().map(|e| e.event_id.as_str())),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )?;
+        for row in rows {
+            let (id, tag) = row?;
+            by_id.entry(id).or_default().push(tag);
+        }
+        for ev in chunk.iter_mut() {
+            if let Some(tags) = by_id.remove(&ev.event_id) {
+                ev.tags = tags;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// [`Bus::after`] against a caller-held connection/transaction.
 fn after_in(conn: &Connection, after_seq: i64, limit: usize) -> Result<Vec<Event>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {EVENT_COLS} FROM bus_events WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2"
     ))?;
     let rows = stmt.query_map(params![after_seq, limit as i64], |r| row_to_event(r, None))?;
-    let events: Vec<Event> = rows.collect::<rusqlite::Result<_>>()?;
-    events.into_iter().map(|ev| with_tags(conn, ev)).collect()
+    let mut events: Vec<Event> = rows.collect::<rusqlite::Result<_>>()?;
+    attach_tags(conn, &mut events)?;
+    Ok(events)
 }
 
 /// [`Bus::head_seq`] against a caller-held connection/transaction.
@@ -3213,6 +3259,7 @@ fn head_in(conn: &Connection) -> Result<i64> {
 fn archived_any_eligible(
     conn: &Connection,
     source: &BrainName,
+    incarnation: Option<&str>,
     pos: i64,
     floor_seq: i64,
     pred: &dyn Fn(&SourcedEvent) -> bool,
@@ -3228,7 +3275,7 @@ fn archived_any_eligible(
         let sourced = SourcedEvent {
             source: source.clone(),
             event: with_tags(conn, ev)?,
-            incarnation: None,
+            incarnation: incarnation.map(str::to_string),
         };
         if pred(&sourced) {
             return Ok(true);
@@ -4481,7 +4528,14 @@ impl Bus<'_> {
         if pos < floor_seq {
             let blocked = match eligible {
                 None => true,
-                Some(pred) => archived_any_eligible(&tx, &source, pos, floor_seq, pred)?,
+                Some(pred) => archived_any_eligible(
+                    &tx,
+                    &source,
+                    incarnation.as_deref(),
+                    pos,
+                    floor_seq,
+                    pred,
+                )?,
             };
             if blocked {
                 return Err(StoreError::ResyncRequired {
@@ -4491,6 +4545,9 @@ impl Bus<'_> {
                     head_seq: head_in(&tx)?,
                 });
             }
+        }
+        if pos >= head_in(&tx)? {
+            return Ok(Vec::new());
         }
         Ok(after_in(&tx, pos, limit)?
             .into_iter()
@@ -4528,6 +4585,7 @@ impl Bus<'_> {
         let incarnation = Some(self.source_incarnation()?);
         let mut conn = self.p.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let mut archived_events = Vec::new();
         {
             let mut stmt = tx.prepare(&format!(
                 "SELECT {EVENT_COLS}, archived_at FROM bus_events_archive \
@@ -4536,24 +4594,33 @@ impl Bus<'_> {
             let mut rows = stmt.query(params![after_seq, upto_seq])?;
             while let Some(row) = rows.next()? {
                 let archived_at = Some(row.get::<_, String>(10)?);
-                let ev = with_tags(&tx, row_to_event(row, archived_at)?)?;
-                let seq = ev.seq;
-                let sourced = SourcedEvent {
-                    source: source.clone(),
-                    event: ev,
-                    incarnation: incarnation.clone(),
-                };
-                if !eligible(&sourced) {
-                    out.insert(seq);
-                }
+                archived_events.push(row_to_event(row, archived_at)?);
             }
         }
-        let mut stmt = tx.prepare(&format!(
-            "SELECT {EVENT_COLS} FROM bus_events WHERE seq > ?1 AND seq < ?2 ORDER BY seq"
-        ))?;
-        let mut rows = stmt.query(params![after_seq, upto_seq])?;
-        while let Some(row) = rows.next()? {
-            let ev = with_tags(&tx, row_to_event(row, None)?)?;
+        attach_tags(&tx, &mut archived_events)?;
+        for ev in archived_events {
+            let seq = ev.seq;
+            let sourced = SourcedEvent {
+                source: source.clone(),
+                event: ev,
+                incarnation: incarnation.clone(),
+            };
+            if !eligible(&sourced) {
+                out.insert(seq);
+            }
+        }
+        let mut live_events = Vec::new();
+        {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {EVENT_COLS} FROM bus_events WHERE seq > ?1 AND seq < ?2 ORDER BY seq"
+            ))?;
+            let mut rows = stmt.query(params![after_seq, upto_seq])?;
+            while let Some(row) = rows.next()? {
+                live_events.push(row_to_event(row, None)?);
+            }
+        }
+        attach_tags(&tx, &mut live_events)?;
+        for ev in live_events {
             let seq = ev.seq;
             let sourced = SourcedEvent {
                 source: source.clone(),
@@ -4593,20 +4660,26 @@ impl Bus<'_> {
         if pos >= floor_seq {
             return Ok(None);
         }
-        let mut stmt = tx.prepare(&format!(
-            "SELECT {EVENT_COLS}, archived_at FROM bus_events_archive \
-             WHERE seq > ?1 AND seq <= ?2 ORDER BY seq ASC"
-        ))?;
-        let mut rows = stmt.query(params![pos, floor_seq])?;
+        let mut archived_events = Vec::new();
+        {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {EVENT_COLS}, archived_at FROM bus_events_archive \
+                 WHERE seq > ?1 AND seq <= ?2 ORDER BY seq ASC"
+            ))?;
+            let mut rows = stmt.query(params![pos, floor_seq])?;
+            while let Some(row) = rows.next()? {
+                let archived_at = Some(row.get::<_, String>(10)?);
+                archived_events.push(row_to_event(row, archived_at)?);
+            }
+        }
+        attach_tags(&tx, &mut archived_events)?;
         let mut eligible_archived = 0u64;
         let mut followable_ids = Vec::new();
-        while let Some(row) = rows.next()? {
-            let archived_at = Some(row.get::<_, String>(10)?);
-            let ev = with_tags(&tx, row_to_event(row, archived_at)?)?;
+        for ev in archived_events {
             let sourced = SourcedEvent {
                 source: source.clone(),
                 event: ev,
-                incarnation: None,
+                incarnation: Some(incarnation.clone()),
             };
             if eligible(&sourced) {
                 eligible_archived += 1;
@@ -4623,8 +4696,6 @@ impl Bus<'_> {
         // lower seqs stay live, and replay from the floor would skip
         // them (item 69 F1). Any live row counts, eligible or not -
         // an ineligible one only costs a re-read.
-        drop(rows);
-        drop(stmt);
         let oldest_live: Option<i64> = tx.query_row(
             "SELECT MIN(seq) FROM bus_events WHERE seq > ?1 AND seq < ?2",
             params![pos, floor_seq],
@@ -4958,11 +5029,20 @@ impl Bus<'_> {
     /// instead of redelivering it as if new.
     pub fn seed_sent_presented(&self, cursor: &Cursor, sent: &mut SentIds) -> Result<()> {
         let (source, pos) = self.effective_position_for(cursor, &sent.committed_agent_ids())?;
+        if pos <= 0 {
+            return Ok(());
+        }
         // Seeded identity was earned against THIS log: stamp
         // its incarnation, so a committed-retry token seeded
         // here is bound exactly like a freshly delivered one.
         // Captured before `conn()` — it takes the same Mutex.
-        let incarnation = Some(self.source_incarnation()?);
+        let raw_incarnation = self.source_incarnation()?;
+        let seed_key = (source.clone(), raw_incarnation.clone());
+        let already = sent.seeded_upto.get(&seed_key).copied().unwrap_or(0);
+        if already >= pos {
+            return Ok(());
+        }
+        let incarnation = Some(raw_incarnation);
         let conn = self.p.conn();
         let mut slots: Vec<(BrainName, i64, String, Option<String>)> = Vec::new();
         // The session's own receipt keys (bound agent + its legacy
@@ -4973,10 +5053,10 @@ impl Bus<'_> {
                 let mut stmt = conn.prepare(&format!(
                     "SELECT e.seq, e.event_id FROM {table} e \
                      JOIN bus_acks a ON a.event_id = e.event_id \
-                     WHERE a.agent_id = ?1 AND a.state = 'presented' AND e.seq <= ?2 \
+                     WHERE a.agent_id = ?1 AND a.state = 'presented' AND e.seq > ?2 AND e.seq <= ?3 \
                      ORDER BY e.seq ASC"
                 ))?;
-                let rows = stmt.query_map(params![agent, pos], |r| {
+                let rows = stmt.query_map(params![agent, already, pos], |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
                 })?;
                 for row in rows {
@@ -4985,7 +5065,9 @@ impl Bus<'_> {
                 }
             }
         }
-        sent.insert_slots(&slots)
+        sent.insert_slots(&slots)?;
+        sent.seeded_upto.insert(seed_key, pos);
+        Ok(())
     }
 
     /// The read-ack: a SEPARATE `read` row (blocker/delegation read
@@ -6208,7 +6290,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, schema::STATE_SCHEMA_VERSION);
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
         // The manifest self-description migrates in the same transaction:
         // fresh and upgraded partitions answer schema version alike.
         let manifest_version: String = p
@@ -6219,7 +6301,21 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(manifest_version, "10");
+        assert_eq!(manifest_version, "11");
+        let idx_count: i64 = p
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN (
+                    'idx_bus_events_admitted',
+                    'idx_bus_archive_admitted',
+                    'idx_bus_events_created',
+                    'idx_bus_acks_agent_state'
+                )",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_count, 4);
         assert_eq!(p.ledger().get(item.id).unwrap().item.title, "survives");
         assert_eq!(p.bus().count().unwrap(), 0);
         assert_eq!(p.bus().head_seq().unwrap(), 0);
@@ -12411,5 +12507,47 @@ mod tests {
         assert_ne!(closeout_event_id(&bundle, "inc-two"), again);
         let other = BrainName::parse("tester/testhost/plan/other").unwrap();
         assert_ne!(closeout_event_id(&other, "inc-one"), again);
+    }
+
+    #[test]
+    fn seed_sent_presented_tracks_watermarks_and_resets_on_forget_source() {
+        let (_d, p) = partition();
+        p.bus()
+            .append(&NewEvent::new(E1, EventClass::Chat, "first"))
+            .unwrap();
+        let page1 = p.bus().page_after(&Cursor::new(), 10).unwrap();
+        let source = page1[0].source.clone();
+        let mut live_sent = SentIds::new("sess-1", "agent-1");
+        live_sent.mark_sent_events(&page1).unwrap();
+        let v1 = Cursor::new().validate_ack(&page1, &live_sent).unwrap();
+        p.bus().record_presented(&v1).unwrap();
+        let c1 = v1.next_cursor();
+
+        let mut seeded = SentIds::new("sess-1", "agent-1");
+        p.bus().seed_sent_presented(&c1, &mut seeded).unwrap();
+        assert!(seeded.contains(E1));
+        assert_eq!(seeded.len(), 1);
+        // Re-seeding at the same position is an idempotent fast-path no-op.
+        p.bus().seed_sent_presented(&c1, &mut seeded).unwrap();
+        assert_eq!(seeded.len(), 1);
+
+        // Appending and presenting a second event advances only the delta (seq > 1).
+        p.bus()
+            .append(&NewEvent::new(E2, EventClass::Chat, "second"))
+            .unwrap();
+        let page2 = p.bus().page_after(&c1, 10).unwrap();
+        live_sent.mark_sent_events(&page2).unwrap();
+        let v2 = c1.validate_ack(&page2, &live_sent).unwrap();
+        p.bus().record_presented(&v2).unwrap();
+        let c2 = v2.next_cursor();
+        p.bus().seed_sent_presented(&c2, &mut seeded).unwrap();
+        assert!(seeded.contains(E1) && seeded.contains(E2));
+        assert_eq!(seeded.len(), 2);
+
+        // Forgetting the source clears both slots and seeded watermarks so re-seeding restores cleanly.
+        seeded.forget_source(&source);
+        assert!(seeded.is_empty());
+        p.bus().seed_sent_presented(&c2, &mut seeded).unwrap();
+        assert_eq!(seeded.len(), 2);
     }
 }

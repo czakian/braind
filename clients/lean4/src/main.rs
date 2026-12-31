@@ -69,7 +69,9 @@ fn registered(config: &Path, expected: &Path) -> Result<bool> {
 }
 
 fn non_empty_env_path(key: &str) -> Option<PathBuf> {
-    env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from)
+    env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 fn client_paths(home: &Path, client: &str) -> (PathBuf, PathBuf) {
@@ -79,20 +81,16 @@ fn client_paths(home: &Path, client: &str) -> (PathBuf, PathBuf) {
             (root.join("config.toml"), root.join("skills"))
         }
         "agy" => {
-            let cfg_dir = non_empty_env_path("AGY_CONFIG_DIR")
-                .unwrap_or_else(|| home.join(".gemini/config"));
+            let cfg_dir =
+                non_empty_env_path("AGY_CONFIG_DIR").unwrap_or_else(|| home.join(".gemini/config"));
             let skills_dir =
                 non_empty_env_path("AGY_SKILLS_DIR").unwrap_or_else(|| cfg_dir.join("skills"));
             (cfg_dir.join("mcp_config.json"), skills_dir)
         }
         "claude" => (home.join(".claude.json"), home.join(".claude/skills")),
         "muse" => {
-            let xdg = non_empty_env_path("XDG_CONFIG_HOME")
-                .unwrap_or_else(|| home.join(".config"));
-            (
-                xdg.join("muse/settings.json"),
-                xdg.join("muse/skills"),
-            )
+            let xdg = non_empty_env_path("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+            (xdg.join("muse/settings.json"), xdg.join("muse/skills"))
         }
         _ => unreachable!("unsupported client {client}"),
     }
@@ -115,7 +113,11 @@ fn check_payload(path: &Path, expected: &[u8], marker: &Path, replace: bool) -> 
         bail!("refusing to replace directory {}", path.display());
     }
     if meta.file_type().is_symlink() {
-        ensure!(replace, "unmanaged symlinked skill payload {}", path.display());
+        ensure!(
+            replace,
+            "unmanaged symlinked skill payload {}",
+            path.display()
+        );
         return Ok(());
     }
     let current = fs::read(path)?;
@@ -132,6 +134,21 @@ fn check_payload(path: &Path, expected: &[u8], marker: &Path, replace: bool) -> 
         "unmanaged or edited lean4 skill payload at {}; pass --replace or --no-skills",
         path.display()
     );
+    Ok(())
+}
+
+fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = dest.parent().context("missing parent directory")?;
+    let stem = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("payload");
+    let tmp = dir.join(format!(".{stem}.tmp-{}", std::process::id()));
+    fs::write(&tmp, bytes)?;
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -152,8 +169,8 @@ fn write_payload(path: &Path, expected: &[u8], marker: &Path, replace: bool) -> 
             }
         }
     }
-    fs::write(path, expected)?;
-    fs::write(marker, expected)?;
+    atomic_write(path, expected)?;
+    atomic_write(marker, expected)?;
     Ok(())
 }
 
@@ -172,7 +189,9 @@ fn main() -> Result<()> {
             "--no-mcp" => no_mcp = true,
             "--no-skills" => no_skills = true,
             "--replace" => replace = true,
-            other => bail!("unknown flag {other}; use --check, --install [--no-mcp] [--no-skills] [--replace], --dry-run or --verify-braind"),
+            other => bail!(
+                "unknown flag {other}; use --check, --install [--no-mcp] [--no-skills] [--replace], --dry-run or --verify-braind"
+            ),
         }
     }
     let mode = mode.unwrap_or_else(|| "--install".into());

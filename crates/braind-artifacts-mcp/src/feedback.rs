@@ -52,10 +52,10 @@ impl Draft {
                 "paragraph" | "image" | "video" | "audio" | "canvas" | "element"
             )
             && !a.tag.is_empty()
-            && a.tag.len() <= 40
+            && a.tag.len() <= 64
             && a.tag
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
             && (0.0..=1.0).contains(&a.x)
             && (0.0..=1.0).contains(&a.y)
             && a.width > 0
@@ -75,7 +75,10 @@ impl Store {
             .with_file_name(format!(".comments-{}", key.id))
     }
     pub fn revision(&self, key: &Key) -> Result<String> {
-        Ok(format!("{:x}", Sha256::digest(self.bytes(key)?)))
+        let mut f = File::open(self.path(key))?;
+        let mut hasher = Sha256::new();
+        std::io::copy(&mut f, &mut hasher)?;
+        Ok(format!("{:x}", hasher.finalize()))
     }
     fn comments(&self, key: &Key) -> Result<Vec<Value>> {
         let p = self.comments_path(key);
@@ -110,6 +113,18 @@ impl Store {
         let Ok(key) = Key::parse(&id) else {
             return Ok(StatusCode::NOT_FOUND.into_response());
         };
+        if post.is_none() {
+            let guard = self.lock_shared()?;
+            match self.live_readonly(&key, clock()?)? {
+                Some(false) => return Ok(StatusCode::NOT_FOUND.into_response()),
+                Some(true) => {
+                    let all = self.comments(&key)?;
+                    let rev = self.revision(&key)?;
+                    return Ok(Json(json!({"revision":rev,"comments":all})).into_response());
+                }
+                None => drop(guard),
+            }
+        }
         let _lock = self.lock()?;
         if !self.live(&key, clock()?)? {
             return Ok(StatusCode::NOT_FOUND.into_response());
@@ -159,7 +174,7 @@ pub async fn post(
     State(s): State<Arc<Store>>,
     Path(id): Path<String>,
     headers: HeaderMap,
-    Json(draft): Json<Draft>,
+    body: axum::body::Bytes,
 ) -> Response {
     // Only the outer first-party review page submits. No CORS or null-origin frames.
     if headers.get("x-artifact-review").is_none_or(|v| v != "1")
@@ -170,5 +185,8 @@ pub async fn post(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let Ok(draft) = serde_json::from_slice::<Draft>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     dispatch(s, id, Some(draft)).await
 }

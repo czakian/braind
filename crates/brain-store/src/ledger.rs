@@ -244,8 +244,7 @@ fn creates_cycle(conn: &Connection, item: i64, requires: i64) -> Result<bool> {
         }
         let next: Vec<i64> = stmt
             .query_map(params![cur], |r| r.get(0))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         for n in next {
             if n == item {
                 return Ok(true);
@@ -920,8 +919,7 @@ impl Ledger<'_> {
             .prepare("SELECT requires_id FROM item_deps WHERE item_id = ?1 ORDER BY requires_id")?;
         let requires: Vec<i64> = stmt
             .query_map(params![id], |r| r.get(0))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut stmt =
             conn.prepare("SELECT ref_type, ref, at FROM item_refs WHERE item_id = ?1 ORDER BY at")?;
         let refs: Vec<ItemRef> = stmt
@@ -932,8 +930,7 @@ impl Ledger<'_> {
                     at: r.get(2)?,
                 })
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut stmt = conn.prepare(
             "SELECT at, actor, from_status, to_status, note FROM item_events
              WHERE item_id = ?1 ORDER BY id DESC LIMIT 20",
@@ -948,8 +945,7 @@ impl Ledger<'_> {
                     note: r.get(4)?,
                 })
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(ItemDetail {
             item,
             requires,

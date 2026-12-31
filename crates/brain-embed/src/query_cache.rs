@@ -29,8 +29,11 @@ impl<T: Clone> QueryCache<T> {
         let key: [u8; 32] = Sha256::digest(text.as_bytes()).into();
         let cell = {
             let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((_, value)) = entries.iter().find(|(k, _)| *k == key) {
-                value.clone()
+            if let Some(pos) = entries.iter().position(|(k, _)| *k == key) {
+                let entry = entries.remove(pos).expect("matched position");
+                let value = entry.1.clone();
+                entries.push_back(entry);
+                value
             } else {
                 if entries.len() == CAPACITY {
                     entries.pop_front();
@@ -70,5 +73,20 @@ mod tests {
         }
         assert_eq!(c.get("a", async { Ok(4) }).await.unwrap(), 4);
         assert_eq!(c.0.lock().unwrap().len(), CAPACITY);
+    }
+
+    #[tokio::test]
+    async fn promotes_recent_hits_ahead_of_older_entries() {
+        let c = QueryCache::default();
+        assert_eq!(c.get("hot", async { Ok(10) }).await.unwrap(), 10);
+        assert_eq!(c.get("cold", async { Ok(20) }).await.unwrap(), 20);
+        // Touch "hot" so it moves past "cold" in recency order.
+        assert_eq!(c.get("hot", async { Ok(99) }).await.unwrap(), 10);
+        for i in 0..(CAPACITY - 1) {
+            c.get(&format!("fill-{i}"), async { Ok(i) }).await.unwrap();
+        }
+        // "hot" remains cached; "cold" was evicted and recomputes.
+        assert_eq!(c.get("hot", async { Ok(99) }).await.unwrap(), 10);
+        assert_eq!(c.get("cold", async { Ok(21) }).await.unwrap(), 21);
     }
 }

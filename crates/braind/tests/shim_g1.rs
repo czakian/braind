@@ -407,7 +407,7 @@ async fn run_main_script(p: &mut EdgeProc, replies: &mut Vec<String>) {
         .await;
     assert_eq!(
         r["result"]["tools"].as_array().unwrap().len(),
-        14,
+        12,
         "{kind} tools/list"
     );
 

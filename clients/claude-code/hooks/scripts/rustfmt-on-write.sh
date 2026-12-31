@@ -8,7 +8,11 @@
 # write", never to a nonzero hook exit that blocks the tool action.
 set -uo pipefail
 
-input="$(cat)"
+if command -v timeout >/dev/null 2>&1; then
+  input="$(timeout 3 cat 2>/dev/null)" || exit 0
+else
+  input="$(cat)"
+fi
 
 command -v jq >/dev/null 2>&1 || exit 0
 path="$(printf '%s' "$input" | jq -r '.tool_input.file_path // empty' 2>/dev/null)" || exit 0
@@ -38,5 +42,9 @@ esac
 
 # Match the workspace edition; failure (e.g. a mid-edit unparseable file) is
 # ignored so a transient syntax error never blocks the edit loop.
-rustfmt --edition 2021 "$path" >/dev/null 2>&1 || true
+if command -v timeout >/dev/null 2>&1; then
+  timeout 5 rustfmt --edition 2021 -- "$canon" >/dev/null 2>&1 || true
+else
+  rustfmt --edition 2021 -- "$canon" >/dev/null 2>&1 || true
+fi
 exit 0

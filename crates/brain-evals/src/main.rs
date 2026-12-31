@@ -120,7 +120,11 @@ async fn main() {
                 route_gate = Some(floor("--route-gate", "routed-rate floor", &mut args_iter))
             }
             "--decide-gate" => {
-                decide_gate = Some(floor("--decide-gate", "decide+triage pass-rate floor", &mut args_iter))
+                decide_gate = Some(floor(
+                    "--decide-gate",
+                    "decide+triage pass-rate floor",
+                    &mut args_iter,
+                ))
             }
             "--live-decide" => live_decide = true,
             // Load the frozen snapshot under crates/brain-evals/fixtures instead
@@ -137,7 +141,10 @@ async fn main() {
             // partition store is the only retrieval path (matched v0 to
             // four decimals before the switch; that number is the floor).
             "--lance" => {}
-            _ => {}
+            other => {
+                eprintln!("brain-evals: unknown argument {other:?}");
+                std::process::exit(2);
+            }
         }
     }
 
@@ -891,7 +898,12 @@ async fn main() {
     for t in &decide.triage_cases {
         println!(
             "  triage {:<28} cov={:?} aeneas={:?} elision={:?} mand={:?} {}",
-            t.id, t.coverage, t.aeneas_fit, t.check_elision_payoff, t.mandatory_obligations, t.passed
+            t.id,
+            t.coverage,
+            t.aeneas_fit,
+            t.check_elision_payoff,
+            t.mandatory_obligations,
+            t.passed
         );
     }
     println!(

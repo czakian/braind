@@ -425,11 +425,14 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
                 v["claim"] = claim;
             }
             if let Some(epoch) = item.proposal_epoch {
-                let evidence: Value = item
-                    .proposal_evidence_json
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .unwrap_or_else(|| json!([]));
+                let evidence: Value = match item.proposal_evidence_json.as_deref() {
+                    Some(s) => serde_json::from_str(s).map_err(|e| {
+                        refuse(format!(
+                            "stored proposal evidence on item {id} is malformed: {e}"
+                        ))
+                    })?,
+                    None => json!([]),
+                };
                 v["proposal"] = json!({
                     "epoch": epoch,
                     "evidence": evidence,
@@ -525,11 +528,20 @@ pub async fn plan(state: &AppState, session_id: &str, args: Value) -> Result<Val
                     // wall clock; absent, the empty lease asks
                     // docket_transition for the [bus] default (D2).
                     let lease_until = match a.lease_secs {
-                        Some(secs) => (chrono::Utc::now()
-                            + chrono::Duration::seconds(
-                                i64::try_from(secs).unwrap_or(i64::MAX),
-                            ))
-                        .to_rfc3339(),
+                        Some(secs) => {
+                            let secs_i64 = i64::try_from(secs).map_err(|_| {
+                                refuse(format!("lease_secs {secs} exceeds supported duration"))
+                            })?;
+                            let delta = chrono::TimeDelta::try_seconds(secs_i64).ok_or_else(|| {
+                                refuse(format!("lease_secs {secs} exceeds supported duration"))
+                            })?;
+                            chrono::Utc::now()
+                                .checked_add_signed(delta)
+                                .ok_or_else(|| {
+                                    refuse(format!("lease_secs {secs} overflows UTC timestamp"))
+                                })?
+                                .to_rfc3339()
+                        }
                         None => String::new(),
                     };
                     Transition::Claim {

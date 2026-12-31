@@ -149,7 +149,7 @@ textarea{margin:10px 0;padding:12px;resize:vertical;min-height:100px;width:100%;
     el('submit').disabled=true;
     try{
       const r=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json','X-Artifact-Review':'1'},body:JSON.stringify({anchor,revision,body:msg.value.trim()})});
-      if(!r.ok){notice(r.status===409?'The file changed. Copy your draft and reload.':r.status===404?'This link expired or was withdrawn.':'Could not post this comment. Your draft is still here.');return}
+      if(!r.ok){notice(r.status===409?'The file changed. Copy your draft and reload.':r.status===404?'This link expired or was withdrawn.':r.status===429?'This artifact reached the 250-comment limit.':'Could not post this comment. Your draft is still here.');return}
       notes=(await r.json()).comments;reset();render();focus(notes.at(-1).number);
     }catch{notice('Unable to reach the server. Your draft is still here.')}
     finally{el('submit').disabled=false}

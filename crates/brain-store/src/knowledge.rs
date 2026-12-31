@@ -126,15 +126,26 @@ pub fn index_edges(links: &[(String, String)], evidence_json: &str) -> Vec<Edge>
             Err(_) => Edge::new(rel.clone(), to_ref.clone()),
         });
     }
-    if let Ok(evidence) = serde_json::from_str::<Vec<brain_core::record::Evidence>>(evidence_json) {
-        for e in evidence {
-            if e.etype != brain_core::record::EvidenceType::Record {
-                continue;
-            }
-            if let Ok(p) = brain_core::Pointer::parse(&e.reference) {
-                push(edge_target(CITES, p));
+    match serde_json::from_str::<Vec<brain_core::record::Evidence>>(evidence_json) {
+        Ok(evidence) => {
+            for e in evidence {
+                if e.etype != brain_core::record::EvidenceType::Record {
+                    continue;
+                }
+                match brain_core::Pointer::parse(&e.reference) {
+                    Ok(p) => push(edge_target(CITES, p)),
+                    Err(err) => tracing::warn!(
+                        reference = %e.reference,
+                        error = %err,
+                        "skipping unparseable record citation pointer in link_index"
+                    ),
+                }
             }
         }
+        Err(err) => tracing::warn!(
+            error = %err,
+            "skipping malformed evidence JSON while building link_index edges"
+        ),
     }
     edges
 }
@@ -1212,6 +1223,105 @@ impl Knowledge {
                     confidence: confidence.value(i),
                     distance: distance.value(i),
                 });
+            }
+        }
+        Ok(out)
+    }
+
+    /// M5 lexical leg: chunk metadata + text without reading dense/colbert
+    /// vector payloads, plus a targeted batch loader for the winning top-k
+    /// ColBERT matrices.
+    pub async fn scan_chunks_lexical(&self, spec: &SearchSpec) -> Result<Vec<ChunkHit>> {
+        let mut q = self.chunks.query().select(Select::columns(&[
+            "entity_id",
+            "version_id",
+            "chunk_index",
+            "breadcrumb",
+            "text",
+            "colbert_tokens",
+            "created_at",
+            "tier",
+            "kind",
+            "confidence",
+        ]));
+        if let Some(pred) = build_predicate(spec)? {
+            q = q.only_if(pred);
+        }
+        let mut stream = q.execute().await?;
+        let mut out = Vec::new();
+        while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
+            let entity = column::<StringArray>(&batch, "entity_id")?;
+            let version = column::<StringArray>(&batch, "version_id")?;
+            let idx = column::<lancedb::arrow::arrow_array::Int32Array>(&batch, "chunk_index")?;
+            let breadcrumb = column::<StringArray>(&batch, "breadcrumb")?;
+            let text = column::<StringArray>(&batch, "text")?;
+            let tokens =
+                column::<lancedb::arrow::arrow_array::Int32Array>(&batch, "colbert_tokens")?;
+            let created = column::<StringArray>(&batch, "created_at")?;
+            let tier = column::<StringArray>(&batch, "tier")?;
+            let kind = column::<StringArray>(&batch, "kind")?;
+            let confidence =
+                column::<lancedb::arrow::arrow_array::Float32Array>(&batch, "confidence")?;
+            for i in 0..batch.num_rows() {
+                out.push(ChunkHit {
+                    entity_id: entity.value(i).to_string(),
+                    version_id: version.value(i).to_string(),
+                    chunk_index: idx.value(i),
+                    breadcrumb: breadcrumb.value(i).to_string(),
+                    text: text.value(i).to_string(),
+                    colbert: None,
+                    colbert_tokens: tokens.value(i),
+                    created_at: created.value(i).to_string(),
+                    tier: tier.value(i).to_string(),
+                    kind: kind.value(i).to_string(),
+                    confidence: confidence.value(i),
+                    distance: 2.0,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Load `colbert` blobs for a bounded set of `(version_id, chunk_index)` hits.
+    pub async fn fetch_chunk_colbert(
+        &self,
+        keys: &[(String, i32)],
+    ) -> Result<std::collections::HashMap<(String, i32), Vec<u8>>> {
+        let mut out = std::collections::HashMap::new();
+        if keys.is_empty() {
+            return Ok(out);
+        }
+        let wanted: std::collections::HashSet<(String, i32)> = keys.iter().cloned().collect();
+        let mut version_ids: Vec<&str> = keys.iter().map(|(v, _)| v.as_str()).collect();
+        version_ids.sort_unstable();
+        version_ids.dedup();
+        for batch_ids in version_ids.chunks(100) {
+            let quoted: Vec<String> = batch_ids
+                .iter()
+                .map(|v| Ok(format!("'{}'", safe_id(v)?)))
+                .collect::<Result<_>>()?;
+            let pred = format!("version_id IN ({})", quoted.join(", "));
+            let mut stream = self
+                .chunks
+                .query()
+                .only_if(pred)
+                .select(Select::columns(&["version_id", "chunk_index", "colbert"]))
+                .execute()
+                .await?;
+            while let Some(batch) = stream.try_next().await.map_err(arrow_err)? {
+                let version = column::<StringArray>(&batch, "version_id")?;
+                let idx = column::<lancedb::arrow::arrow_array::Int32Array>(&batch, "chunk_index")?;
+                let colbert =
+                    column::<lancedb::arrow::arrow_array::BinaryArray>(&batch, "colbert")?;
+                for i in 0..batch.num_rows() {
+                    if colbert.is_null(i) {
+                        continue;
+                    }
+                    let key = (version.value(i).to_string(), idx.value(i));
+                    if wanted.contains(&key) {
+                        out.insert(key, colbert.value(i).to_vec());
+                    }
+                }
             }
         }
         Ok(out)
@@ -2592,7 +2702,11 @@ mod tests {
         // stamped owned at v7.
         let raw = rusqlite::Connection::open(path.join(crate::partition::STATE_DB)).unwrap();
         raw.execute_batch(
-            "DROP TABLE pending_emissions; \
+            "DROP INDEX IF EXISTS idx_bus_events_admitted; \
+             DROP INDEX IF EXISTS idx_bus_archive_admitted; \
+             DROP INDEX IF EXISTS idx_bus_events_created; \
+             DROP INDEX IF EXISTS idx_bus_acks_agent_state; \
+             DROP TABLE pending_emissions; \
              ALTER TABLE bus_events DROP COLUMN admitted_at; \
              ALTER TABLE bus_events_archive DROP COLUMN admitted_at; \
              ALTER TABLE pending_writes DROP COLUMN bus_qualified; \

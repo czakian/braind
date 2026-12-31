@@ -144,7 +144,7 @@ struct TriageArgs {
     /// True if the target participates in a mutually recursive contract.
     #[serde(default)]
     mut_rec_contract: bool,
-    /// Optional extra atomic Boolean questions (up to 5).
+    /// Optional extra atomic Boolean questions (up to 32).
     #[serde(default)]
     agent_questions: BTreeMap<String, AgentBooleanSpec>,
     /// Single decision provider profile (exclusive with `profiles`).

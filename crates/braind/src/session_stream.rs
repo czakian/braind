@@ -562,6 +562,7 @@ async fn pump(
     let mut source_rx: Option<crate::bus::BusEventReceiver> = None;
     let mut need_subscribe = true;
     let mut resync_streak = 0u32;
+    let mut empty_polls = 0u32;
     let mut finish: Option<Finish> = None;
     let mut tick = tokio::time::interval(POLL_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -716,9 +717,10 @@ async fn pump(
                     }
                 }
             }
-            msg = inbound.next(), if inbound_open => {
+                    msg = inbound.next(), if inbound_open => {
                 match msg {
                     Some(Ok(frame)) => {
+                        empty_polls = 0;
                         handle_client_frame(
                             &app, &session_id, frame, &mut queue, &mut subs,
                             &mut source_rx, &mut need_subscribe, &mut finish,
@@ -737,6 +739,7 @@ async fn pump(
             }, if source_open => {
                 match event {
                     Some(Ok(delivered)) => {
+                        empty_polls = 0;
                         if seen.first_seen(&delivered) {
                             let token = delivered.incarnation.clone();
                             if let PushOutcome::WouldBlock(event) =
@@ -769,12 +772,22 @@ async fn pump(
                     }
                     // Finite replay exhausted: the poll tick
                     // re-subscribes for the live tail.
-                    None => source_rx = None,
+                    None => {
+                        source_rx = None;
+                        empty_polls = empty_polls.saturating_add(1);
+                    }
                 }
             }
             _ = tick.tick() => {
                 if source_rx.is_none() && finish.is_none() {
-                    need_subscribe = true;
+                    // Stay responsive at 50 ms immediately after activity,
+                    // easing idle streams to 200 ms (every 4th 50 ms tick).
+                    let stride = if empty_polls >= 4 { 4 } else { 1 };
+                    if empty_polls % stride == 0 {
+                        need_subscribe = true;
+                    } else {
+                        empty_polls = empty_polls.saturating_add(1);
+                    }
                 }
                 // The poll itself writes nothing (item 65 F9);
                 // liveness refreshes on a pace of TTL/4 instead.

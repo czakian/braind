@@ -753,36 +753,45 @@ impl AppState {
             }
         }
         heal(&partition, &knowledge).await?;
+        let brain = Arc::new(OpenBrain {
+            name: name.clone(),
+            canonical,
+            partition,
+            knowledge,
+            projection_dirty: ProjectionDirty::default(),
+            write: Arc::new(Mutex::new(())),
+        });
+        // Hold this brain's writer lock before publishing the handle so
+        // projection reconciliation runs outside the global open-map lock
+        // while still serializing ahead of writers on this brain.
+        let write_guard = brain.write_lock().await;
+        open.insert(name.clone(), brain.clone());
+        drop(open);
+
         // The ledger's projections are a derived index (§6): reconcile them
         // against the rows by description hash so a crash or embed failure
         // mid-projection heals here. An embed outage must not refuse the
         // open — the brain stays readable and the next write retries.
-        let projection_dirty = ProjectionDirty::default();
-        match self.projector.reconcile(&partition, &knowledge).await {
+        match self
+            .projector
+            .reconcile(&brain.partition, &brain.knowledge)
+            .await
+        {
             Ok(r) => {
                 if r.changed > 0 {
                     tracing::info!(brain = %name, changed = r.changed, "reconciled row projections");
                 }
                 if r.failed > 0 {
                     tracing::warn!(brain = %name, failed = r.failed, "some row projections still deferred");
-                    projection_dirty.mark();
+                    brain.projection_dirty.mark();
                 }
             }
             Err(e) => {
                 tracing::warn!(brain = %name, error = %e, "projection reconcile failed at open; deferred");
-                projection_dirty.mark();
+                brain.projection_dirty.mark();
             }
         }
-        let brain = Arc::new(OpenBrain {
-            name: name.clone(),
-            canonical,
-            partition,
-            knowledge,
-            projection_dirty,
-            write: Arc::new(Mutex::new(())),
-        });
-        open.insert(name.clone(), brain.clone());
-        drop(open);
+        drop(write_guard);
         Ok((brain, true))
     }
 
@@ -2354,6 +2363,24 @@ impl AppState {
         for r in self.registry.role_bindings()? {
             roles.entry(r.agent_id.clone()).or_default().push(r);
         }
+        let live_wake: HashMap<String, (bool, Option<String>)> = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            self.expire_locked(&mut sessions, now);
+            sessions
+                .iter()
+                .map(|(sid, s)| (sid.clone(), (s.wake_capable, s.wake_adapter.clone())))
+                .collect()
+        };
+        let last_outcomes: HashMap<String, String> = {
+            let outcomes = self.wake_outcomes.lock().unwrap_or_else(|p| p.into_inner());
+            outcomes
+                .iter()
+                .filter_map(|(sid, list)| {
+                    list.back()
+                        .map(|r| (sid.clone(), r.outcome.as_str().to_string()))
+                })
+                .collect()
+        };
         self.registry
             .roster_rows()?
             .into_iter()
@@ -2376,20 +2403,19 @@ impl AppState {
                     None => (Vec::new(), None, Vec::new()),
                 };
                 let (wake_capable, wake_adapter, wake_last_outcome) = {
-                    let snap = self.session_snapshot(&agent.session_id);
-                    let last = self
-                        .wake_outcomes_for(&agent.session_id)
-                        .last()
-                        .map(|r| r.outcome.as_str().to_string());
+                    let (snap_capable, snap_adapter) = live_wake
+                        .get(&agent.session_id)
+                        .cloned()
+                        .unwrap_or((false, None));
+                    let last = last_outcomes.get(&agent.session_id).cloned();
                     // Roster truth (A6): seam-only sessions cannot
                     // be woken, even though their session record
                     // stays wake-eligible for DeferredToSeam.
-                    let capable = snap.wake_capable
-                        && snap
-                            .wake_adapter
+                    let capable = snap_capable
+                        && snap_adapter
                             .as_deref()
                             .is_some_and(|a| !a.is_empty() && a != "seam");
-                    (capable, snap.wake_adapter.clone(), last)
+                    (capable, snap_adapter, last)
                 };
                 Ok(RosterEntry {
                     agent,

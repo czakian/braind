@@ -305,13 +305,14 @@ impl BudgetGuard {
         if actual_tokens > reserved_tokens {
             let extra = actual_tokens - reserved_tokens;
             st.total_tokens_used = st.total_tokens_used.saturating_add(extra);
+        } else if actual_tokens < reserved_tokens {
+            let refund = reserved_tokens - actual_tokens;
+            st.total_tokens_used = st.total_tokens_used.saturating_sub(refund);
         }
         // Update the reservation's OWN minute entry if it is still within its 60s window
         // (leaving unrelated windows untouched).
         if let Some(entry) = st.minute_entries.iter_mut().find(|e| e.id == entry_id) {
-            if actual_tokens > entry.tokens {
-                entry.tokens = actual_tokens;
-            }
+            entry.tokens = actual_tokens;
         }
     }
 }
@@ -344,12 +345,17 @@ pub struct OwnedBudgetReservation {
 
 impl OwnedBudgetReservation {
     pub fn commit_actual(self, actual_tokens: u64) {
-        self.guard
-            .reconcile_at(self.entry_id, self.reserved_tokens, actual_tokens, Instant::now());
+        self.guard.reconcile_at(
+            self.entry_id,
+            self.reserved_tokens,
+            actual_tokens,
+            Instant::now(),
+        );
     }
 
     pub(crate) fn rollback_before_send(self) {
-        self.guard.rollback_entry(self.entry_id, self.reserved_tokens);
+        self.guard
+            .rollback_entry(self.entry_id, self.reserved_tokens);
     }
 }
 
@@ -385,7 +391,9 @@ mod tests {
         });
         let t0 = Instant::now();
         // Call at t = 59.9s occupies the sliding 60s window.
-        let r1 = guard.reserve_at(t0 + Duration::from_millis(59_900), 60).unwrap();
+        let r1 = guard
+            .reserve_at(t0 + Duration::from_millis(59_900), 60)
+            .unwrap();
         // Call at t = 60.1s MUST still be blocked (true sliding window, not fixed reset!).
         assert!(matches!(
             guard.reserve_at(t0 + Duration::from_millis(60_100), 10),
@@ -430,5 +438,26 @@ mod tests {
         let snap = guard.snapshot();
         assert_eq!(snap.tpm_used, 80);
         assert_eq!(snap.total_tokens_used, 80);
+    }
+
+    #[test]
+    fn reconcile_refunds_overestimated_reservation_in_window_and_total() {
+        let guard = BudgetGuard::new(BudgetLimits {
+            max_rpm: 10,
+            max_tpm: 100,
+            max_rpd: 10,
+            max_total_tokens: 100,
+        });
+        let t0 = Instant::now();
+        let r1 = guard.reserve_at(t0, 80).unwrap();
+        r1.commit_actual_at(30, t0 + Duration::from_secs(1));
+        let snap = guard.snapshot_at(t0 + Duration::from_secs(1));
+        assert_eq!(snap.tpm_used, 30);
+        assert_eq!(snap.total_tokens_used, 30);
+        // The refunded 50 tokens are immediately reusable within the same window and total budget.
+        let _r2 = guard.reserve_at(t0 + Duration::from_secs(2), 70).unwrap();
+        let snap2 = guard.snapshot_at(t0 + Duration::from_secs(2));
+        assert_eq!(snap2.tpm_used, 100);
+        assert_eq!(snap2.total_tokens_used, 100);
     }
 }

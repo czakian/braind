@@ -102,6 +102,9 @@ pub struct MultiDecisionResponse {
 /// `(p >= 0.5) <==> (prob_to_bps(p) >= 5_000)` so `AgreedTrue` / `AgreedFalse`
 /// can never contradict `answer` or `unanimous`.
 pub fn prob_to_bps(prob: f64) -> u16 {
+    if !prob.is_finite() {
+        return 0;
+    }
     let clamped = prob.clamp(0.0, 1.0);
     let rounded = (clamped * 10_000.0).round() as u16;
     if clamped < 0.5 {
@@ -216,7 +219,8 @@ pub async fn decide_many(
                 );
                 match valid {
                     Ok(()) => {
-                        if results.insert(scheduled_name.clone(), resp).is_some() && first_err.is_none()
+                        if results.insert(scheduled_name.clone(), resp).is_some()
+                            && first_err.is_none()
                         {
                             first_err = Some(DecideError::ProviderWire {
                                 provider: scheduled_name,
@@ -294,31 +298,35 @@ pub async fn decide_many(
                         }
                     }
                 }
-                let first_val = *answers.get(first_name).ok_or_else(|| DecideError::ProviderWire {
-                    provider: first_name.clone(),
-                    detail: format!("question {qid:?}: missing first boolean answer"),
-                })?;
+                let first_val =
+                    *answers
+                        .get(first_name)
+                        .ok_or_else(|| DecideError::ProviderWire {
+                            provider: first_name.clone(),
+                            detail: format!("question {qid:?}: missing first boolean answer"),
+                        })?;
                 let unanimous = answers.values().all(|&v| v == first_val);
                 let max_spread = spread_f64(probabilities.values().copied());
-                let pair_verdict = if profile_order.len() == 2 {
-                    let p0 = prob_to_bps(*probabilities.get(&profile_order[0]).ok_or_else(|| {
-                        DecideError::ProviderWire {
-                            provider: profile_order[0].clone(),
-                            detail: format!("question {qid:?}: missing boolean probability"),
-                        }
-                    })?);
-                    let p1 = prob_to_bps(*probabilities.get(&profile_order[1]).ok_or_else(|| {
-                        DecideError::ProviderWire {
-                            provider: profile_order[1].clone(),
-                            detail: format!("question {qid:?}: missing boolean probability"),
-                        }
-                    })?);
-                    adjudicate_boolean_pair(p0, p1, DEFAULT_PAIR_MAX_SPREAD_BPS)
-                        .ok()
-                        .map(PairVerdictWire::from)
-                } else {
-                    None
-                };
+                let pair_verdict =
+                    if profile_order.len() == 2 {
+                        let p0 = prob_to_bps(*probabilities.get(&profile_order[0]).ok_or_else(
+                            || DecideError::ProviderWire {
+                                provider: profile_order[0].clone(),
+                                detail: format!("question {qid:?}: missing boolean probability"),
+                            },
+                        )?);
+                        let p1 = prob_to_bps(*probabilities.get(&profile_order[1]).ok_or_else(
+                            || DecideError::ProviderWire {
+                                provider: profile_order[1].clone(),
+                                detail: format!("question {qid:?}: missing boolean probability"),
+                            },
+                        )?);
+                        adjudicate_boolean_pair(p0, p1, DEFAULT_PAIR_MAX_SPREAD_BPS)
+                            .ok()
+                            .map(PairVerdictWire::from)
+                    } else {
+                        None
+                    };
                 if unanimous {
                     unanimous_count += 1;
                 }
@@ -361,10 +369,13 @@ pub async fn decide_many(
                         }
                     }
                 }
-                let first_sel = selected.get(first_name).ok_or_else(|| DecideError::ProviderWire {
-                    provider: first_name.clone(),
-                    detail: format!("question {qid:?}: missing first choice answer"),
-                })?;
+                let first_sel =
+                    selected
+                        .get(first_name)
+                        .ok_or_else(|| DecideError::ProviderWire {
+                            provider: first_name.clone(),
+                            detail: format!("question {qid:?}: missing first choice answer"),
+                        })?;
                 let unanimous = selected.values().all(|v| v == first_sel);
                 let mut max_spread = 0.0f64;
                 for opt in option_keys {
@@ -415,10 +426,13 @@ pub async fn decide_many(
                         }
                     }
                 }
-                let first_lvl = *top_levels.get(first_name).ok_or_else(|| DecideError::ProviderWire {
-                    provider: first_name.clone(),
-                    detail: format!("question {qid:?}: missing first rubric answer"),
-                })?;
+                let first_lvl =
+                    *top_levels
+                        .get(first_name)
+                        .ok_or_else(|| DecideError::ProviderWire {
+                            provider: first_name.clone(),
+                            detail: format!("question {qid:?}: missing first rubric answer"),
+                        })?;
                 let unanimous = top_levels.values().all(|&v| v == first_lvl);
                 let max_spread = spread_f64(normalized_scores.values().copied());
                 if unanimous {

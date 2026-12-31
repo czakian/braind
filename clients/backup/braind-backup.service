@@ -1,0 +1,15 @@
+[Unit]
+Description=Back up every brain that changed (braind backup)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# BRAIND_BACKUP_STORE=<rclone path>, and optionally BRAIND_HOME.
+EnvironmentFile=%h/.config/braind/backup.env
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/braind backup --repo %h/.local/share/braind-backup --store ${BRAIND_BACKUP_STORE}
+# A login or network that hangs must end as a failure.
+TimeoutStartSec=2h
+Nice=10
+IOSchedulingClass=idle

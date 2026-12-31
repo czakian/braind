@@ -37,10 +37,10 @@ pub use collections::{
 };
 pub use error::{Result, StoreError};
 pub use knowledge::{
-    hard_forget, heal, maintain, maintain_at, publish, publish_historical,
+    compact_if_fragmented, hard_forget, heal, maintain, maintain_at, publish, publish_historical,
     reconcile_pending_writes, unresolved_published_intents, ChunkHit, ChunkRow, ChunkText,
     ChunkVector, Footprint, HardForget, Knowledge, MaintenanceReport, RecordRow, SearchSpec,
-    StateHit, StateRow, TableFootprint, UnembeddedChunk,
+    StateHit, StateRow, TableFootprint, UnembeddedChunk, MAINTENANCE_FRAGMENT_THRESHOLD,
 };
 pub use ledger::{Item, ItemDetail, ItemFilter, ItemUpdate, Ledger, LedgerCloseout, NewItem};
 pub use partition::{

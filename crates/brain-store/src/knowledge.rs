@@ -34,8 +34,8 @@ mod maintenance;
 mod write_lookup;
 
 pub use maintenance::{
-    hard_forget, maintain, maintain_at, Footprint, HardForget, MaintenanceReport, TableFootprint,
-    MAINTENANCE_FRAGMENT_THRESHOLD,
+    compact_if_fragmented, hard_forget, maintain, maintain_at, Footprint, HardForget,
+    MaintenanceReport, TableFootprint, MAINTENANCE_FRAGMENT_THRESHOLD,
 };
 
 /// Knowledge format (stamped in the manifest): bump whenever the pushdown
@@ -2057,12 +2057,10 @@ async fn publish_inner(
 /// Recovery at open (DESIGN-v1 §8). A pending write intent is NOT assumed
 /// to be an orphan: the authoritative records table decides — a published
 /// version has its publication completed; only an unpublished one has its
-/// chunks deleted. Then every pending hard forget is completed, and a
-/// fragmented semantic plane is compacted.
+/// chunks deleted. Then every pending hard forget is completed.
 pub async fn heal(partition: &Partition, knowledge: &Knowledge) -> Result<()> {
     heal_inner(partition, knowledge, true).await?;
     maintenance::finish_hard_forgets(partition, knowledge).await?;
-    maintenance::compact_if_fragmented(partition, knowledge).await;
     Ok(())
 }
 
@@ -4041,8 +4039,10 @@ mod tests {
         })
     }
 
+    // Recovery runs while other brains wait, so it leaves the backlog alone;
+    // the step the daemon runs after it clears the backlog.
     #[tokio::test]
-    async fn open_compacts_a_fragmented_partition() {
+    async fn a_fragmented_partition_is_compacted_after_recovery_not_in_it() {
         let dir = tempfile::tempdir().unwrap();
         let (p, k) = setup(&dir.path().join("b")).await;
         heal(&p, &k).await.unwrap(); // stamps the empty partition's format
@@ -4055,9 +4055,10 @@ mod tests {
                 .unwrap();
             k.append_record(&row).await.unwrap();
         }
+        heal(&p, &k).await.unwrap();
         assert_eq!(table_files(&p, "records", "data"), 140);
 
-        heal(&p, &k).await.unwrap();
+        compact_if_fragmented(&p, &k).await;
         for table in ["records", "chunks"] {
             assert_eq!(table_files(&p, table, "data"), 1, "{table}");
             assert_eq!(table_files(&p, table, "_versions"), 1, "{table}");

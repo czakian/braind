@@ -29,6 +29,9 @@ USAGE:
   braind index (<brain>... | --all) [--rebuild]  build/refresh the IVF vector index (daemon stopped; BRAIND_ANN=on uses it)
   braind maintain (<brain>... | --all) compact and prune a partition's vector tables, finishing
                                       interrupted writes and hard forgets first (daemon stopped)
+  braind backup --repo <checkout> --store <rclone-path>
+                                      archive every brain that changed into a git repository, as
+                                      Git LFS files kept in the store (runs beside the daemon)
   braind corpus import <path>... --brain <name> [--create] [--description <text>] [--update]
                        [--transport auto|grpc|http] [--remote <url>]
                                       import seed markdown through the running daemon
@@ -310,6 +313,26 @@ async fn main() {
                 };
             }
             print_json(&reports);
+        }
+        "backup" => {
+            let mut args = args;
+            let mut required = |flag: &str| {
+                args.value(flag)
+                    .unwrap_or_else(|| die(format!("backup needs {flag}\n\n{USAGE}")))
+            };
+            let options = braind::backup::BackupOptions {
+                repo: required("--repo").into(),
+                store: required("--store"),
+            };
+            if let Some(extra) = args.positional().first() {
+                die(format!("backup takes no argument {extra:?}\n\n{USAGE}"));
+            }
+            let report = braind::backup::backup(&BraindHome::new(&home), &options)
+                .unwrap_or_else(|e| die(e));
+            print_json(&report);
+            if !report.failed.is_empty() {
+                die(format!("{} brains were not backed up", report.failed.len()));
+            }
         }
         "corpus" => corpus(home, args).await,
         "markdown" => markdown(home, args).await,

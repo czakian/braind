@@ -17,7 +17,7 @@ use super::{
 };
 use crate::partition::LANCE_STAGING_DIR;
 
-/// Fragments in any one table beyond which [`heal`] compacts at open. Every
+/// Fragments in any one table beyond which an open compacts it. Every
 /// write adds one, and a search scans them all; compaction rewrites a whole
 /// table, so it is not worth doing for a few.
 pub const MAINTENANCE_FRAGMENT_THRESHOLD: usize = 128;
@@ -195,8 +195,11 @@ pub async fn maintain_at(brains_dir: &Path, dir: &Path) -> Result<MaintenanceRep
     Ok(MaintenanceReport { before, ..report })
 }
 
-/// Compaction at open. It only saves work later, so a failure is logged.
-pub(super) async fn compact_if_fragmented(partition: &Partition, knowledge: &Knowledge) {
+/// Compact and prune if any table has passed
+/// [`MAINTENANCE_FRAGMENT_THRESHOLD`]. It only saves work later, so a failure
+/// is logged. A long backlog takes minutes, so it is not part of [`heal`]: the
+/// caller holds the brain's write lock and nothing other brains wait for.
+pub async fn compact_if_fragmented(partition: &Partition, knowledge: &Knowledge) {
     let compact = async {
         for table in knowledge.tables() {
             if fragments(table).await? > MAINTENANCE_FRAGMENT_THRESHOLD {

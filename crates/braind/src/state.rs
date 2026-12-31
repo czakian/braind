@@ -75,6 +75,24 @@ async fn run_after_classify_pause(brain: &BrainName) {
     }
 }
 
+#[cfg(test)]
+static BEFORE_COMPACTION_PAUSE: std::sync::Mutex<AfterClassifyPause> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// One-shot test seam: hold one named brain's open where its tables are
+/// compacted, standing in for a backlog that takes minutes.
+#[cfg(test)]
+async fn run_before_compaction_pause(brain: &BrainName) {
+    let pair = BEFORE_COMPACTION_PAUSE
+        .lock()
+        .unwrap()
+        .remove(&brain.to_string());
+    if let Some((paused, resume)) = pair {
+        let _ = paused.send(());
+        let _ = resume.await;
+    }
+}
+
 /// One on-disk partition classification for the delete gate
 /// (64a6 F1/F2): the proven kind, the file-bound identity the
 /// kind decision belongs to, and the preserved failure when a
@@ -820,6 +838,12 @@ impl AppState {
         let write_guard = brain.write_lock().await;
         open.insert(name.clone(), brain.clone());
         drop(open);
+
+        // A long backlog of table versions takes minutes to compact, so it
+        // holds this brain's writer lock only: other brains stay usable.
+        #[cfg(test)]
+        run_before_compaction_pause(name).await;
+        brain_store::compact_if_fragmented(&brain.partition, &brain.knowledge).await;
 
         // Chunks a write could not embed are repaired the same way; like
         // the reconcile below, it never refuses the open.
@@ -2591,6 +2615,65 @@ mod tests {
         config.origin.user = Some("tester".into());
         config.origin.host = Some("testhost".into());
         AppState::open(BraindHome::new(home), config, embedder.clone(), embedder).unwrap()
+    }
+
+    // Compacting a long backlog takes minutes. It holds up the brain being
+    // opened, and no other.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compacting_one_brain_at_open_leaves_the_others_available() {
+        let home = tempfile::tempdir().unwrap();
+        let (big, small) = (
+            BrainName::parse("backlog").unwrap(),
+            BrainName::parse("quiet").unwrap(),
+        );
+        let fragments = |b: Arc<OpenBrain>| async move {
+            b.knowledge.footprint().await.unwrap().state_index.fragments
+        };
+        {
+            let st = open_state(home.path());
+            for name in [&big, &small] {
+                st.create_brain(name, "a brain for the compaction test")
+                    .await
+                    .unwrap();
+            }
+            let b = st.brain(&big).await.unwrap();
+            for i in 0..=brain_store::MAINTENANCE_FRAGMENT_THRESHOLD {
+                b.knowledge
+                    .upsert_state_projection(&brain_store::StateRow {
+                        row_ref: format!("items:{i}"),
+                        text: format!("item {i}"),
+                        dense: Some(vec![0.5; 64]),
+                        colbert: None,
+                        colbert_tokens: 0,
+                        description_hash: "h".into(),
+                        embedded_at: "2026-01-01T00:00:00Z".into(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            assert!(fragments(b).await > brain_store::MAINTENANCE_FRAGMENT_THRESHOLD);
+        }
+
+        let st = open_state(home.path());
+        let (paused_tx, paused) = tokio::sync::oneshot::channel();
+        let (resume, resume_rx) = tokio::sync::oneshot::channel();
+        BEFORE_COMPACTION_PAUSE
+            .lock()
+            .unwrap()
+            .insert(big.to_string(), (paused_tx, resume_rx));
+        let opening = tokio::spawn({
+            let (st, big) = (st.clone(), big.clone());
+            async move { st.brain(&big).await.map(|_| ()) }
+        });
+        paused.await.unwrap();
+        let other = tokio::time::timeout(std::time::Duration::from_secs(5), st.brain(&small)).await;
+        resume.send(()).unwrap();
+        opening.await.unwrap().unwrap();
+        other
+            .expect("another brain's open waits for this one's compaction")
+            .unwrap();
+        // The backlog itself is gone once the open returns.
+        assert!(fragments(st.brain(&big).await.unwrap()).await < 10);
     }
 
     fn attach_alpha(s: &mut Session) {

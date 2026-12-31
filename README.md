@@ -104,7 +104,7 @@ The v1 design ([docs/DESIGN-v1.md](docs/DESIGN-v1.md)), revised 2026-09-07:
 | Reviewer skills for Claude Code, Codex, agy and Muse: one canonical `agent-review` skill (JSON request/result) with `codex-review` / `claude-review` / `gemini-review` / `muse-review` aliases, multi-turn headless runner, central config, `seeds/review` procedures (`install.sh --agents`; [clients/review/](clients/review/)) | ✅ |
 | Storage (SQLite + Lance), catalog, thin daemon runtime, plan ledger, collections + read-only SQL, view descriptors | ✅ v1 |
 | Shared global instructions: repo-root `AGENTS.md` installed to `~/.agents/AGENTS.md` on every `install.sh` run and symlinked into Muse/Claude Code (`~/.claude/CLAUDE.md`), Codex (`~/.codex/AGENTS.md`) and agy (`~/.gemini/config/AGENTS.md`) ([clients/agents/](clients/agents/)) | ✅ |
-| CLI: `braind migrate` (v0 import), `braind reembed`, `braind maintain` (compact and prune Lance tables, daemon stopped), `braind corpus import`, standalone `braind decide` and `braind verify`; `install.sh`; `seeds/braind` procedures | ✅ v1 (P6) |
+| CLI: `braind migrate` (v0 import), `braind reembed`, `braind maintain` (compact and prune Lance tables, daemon stopped), `braind backup` (whole brains as Git LFS archives on an rclone remote, nightly; [clients/backup/](clients/backup/)), `braind corpus import`, standalone `braind decide` and `braind verify`; `install.sh`; `seeds/braind` procedures | ✅ v1 (P6) |
 | Client cutover: the ten skills, plugin pointed at the v1 daemon | 🔜 P7 |
 
 ## Development

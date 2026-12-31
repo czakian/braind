@@ -17,6 +17,7 @@ brain-store.workspace = true
 brain-verify.workspace = true
 chrono.workspace = true
 indexmap = { version = "2", features = ["serde"] }
+rusqlite.workspace = true
 prost = { version = "0.14", optional = true }
 schemars.workspace = true
 serde.workspace = true
@@ -58,6 +59,5 @@ tonic-prost-build = { version = "0.14", optional = true }
 
 [dev-dependencies]
 futures.workspace = true
-rusqlite.workspace = true
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

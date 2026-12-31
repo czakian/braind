@@ -196,6 +196,8 @@ moves the `lance_version` stamp with them. It runs under the brain's write
 lock, with reads of that brain held off while files are removed: after a
 hard forget, at open once any table passes 128 fragments, and on demand
 with `braind maintain (<brain>... | --all)` while the daemon is stopped.
+At open it starts after the brain's handle is published, so a long backlog
+delays that brain and no other.
 
 ## 5. Lance schemas (semantic plane)
 
